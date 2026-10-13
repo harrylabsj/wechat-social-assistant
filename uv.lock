@@ -1,0 +1,8 @@
+version = 1
+revision = 3
+requires-python = ">=3.11"
+
+[[package]]
+name = "wechat-social-assistant"
+version = "1.4.5"
+source = { editable = "." }
