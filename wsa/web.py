@@ -1,20 +1,12 @@
-"""Local CRM dashboard for extracted WeChat contacts.
-
-The dashboard deliberately uses a small stdlib HTTP server instead of adding a
-web framework or a frontend build.  It binds to loopback only and opens the
-SQLite database in read-only mode for every view.  The page is
-contact-centric: it shows which contacts were extracted and, for each
-contact, a time-ordered timeline of distilled conversation summaries.  Raw
-OCR observations stay in SQLite as evidence and are not rendered as the
-primary view.  The single write route (`POST /api/enrichment`) lets the user
-maintain a contact's 分类/标签/备注 in `contact_enrichments`; everything else
-(capture, correction, deletion, messaging) still goes through the explicit
-CLI/MCP confirmation paths.
+"""Loopback-only WeChat library and CRM. Search uses read-only projections.
+User-initiated imports, captures, profile edits and draft changes require a
+same-origin request with the server's per-session token.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from dataclasses import replace
 from contextlib import closing
 from collections import defaultdict
 import json
@@ -32,6 +24,9 @@ from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from .connectors import connector_statuses
+from .identity import change, links
+from .library import Library, IMAGE_LIMIT
+from .library_page import LIBRARY_HTML, LIBRARY_JS, LIBRARY_CSS
 from .enrichment import update_contact_enrichment_fields
 from .outreach import UPDATE_CONFIRMATION_TEXT, outreach_to_dict, update_outreach_draft
 from .parser import extract_signals
@@ -42,7 +37,7 @@ from .profiles import (
     speaker_message_map,
 )
 from .settings import capture_storage_roots, resolve_captures_dir
-from .status import _process_rows, detect_watch_processes
+from .status import _process_rows, watch_process_details
 from .suggestions import build_suggestions
 
 
@@ -339,7 +334,7 @@ def _connector_payload() -> list[dict[str, Any]]:
 
 def _watch_payload(db_path: Path) -> dict[str, Any]:
     try:
-        pids = detect_watch_processes(_process_rows(), current_pid=os.getpid(), db_path=db_path)
+        pids = watch_process_details(process_rows=_process_rows(), current_pid=os.getpid(), db_path=db_path)
     except Exception:  # pragma: no cover - ps/platform-specific defensive boundary
         pids = ()
     return {"running": bool(pids), "process_count": len(pids)}
@@ -481,7 +476,7 @@ def _crm_enrichment_map(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
         except (TypeError, ValueError):
             continue
         if isinstance(fields, dict):
-            result[_crm_normalize_name(row["person_name"])] = {
+            result[row["person_name"]] = {
                 str(key): str(value) for key, value in fields.items() if value
             }
     return result
@@ -504,25 +499,11 @@ def save_contact_meta(
     """
 
     db = Path(db_path).expanduser().resolve(strict=False)
-    name = " ".join(str(person_name or "").split()).strip()
+    name = str(person_name or "").strip()
     if not name or len(name) > 100:
         raise ValueError("person_name is required")
     if not db.is_file():
         raise FileNotFoundError(f"database not found: {db}")
-    with closing(_read_connection(db)) as conn:
-        people_names = (
-            [str(row["name"]) for row in conn.execute("select name from people").fetchall()]
-            if _table_exists(conn, "people")
-            else []
-        )
-    # The CRM view normalizes OCR spacing in display names; write the metadata
-    # back onto the real people row when exactly one normalized match exists.
-    if name not in people_names:
-        normalized = _crm_normalize_name(name)
-        matches = [candidate for candidate in people_names if _crm_normalize_name(candidate) == normalized]
-        if len(matches) == 1:
-            name = matches[0]
-
     def _merge_dashboard_fields(existing: dict[str, str]) -> dict[str, str]:
         merged = dict(existing)
         for key in CONTACT_META_FIELDS:
@@ -564,7 +545,7 @@ def _outreach_payload(db: Path, *, status: str | None = None) -> list[dict[str, 
     return [dict(row) for row in rows]
 
 
-CRM_CAPTURE_SCAN_LIMIT = 5000
+CRM_CAPTURE_SCAN_LIMIT = -1
 
 
 def _crm_capture_rows(conn: sqlite3.Connection, *, limit: int = CRM_CAPTURE_SCAN_LIMIT) -> list[sqlite3.Row]:
@@ -597,16 +578,10 @@ def _crm_suggestion_payload(suggestion: Any) -> dict[str, Any]:
 def _crm_merge_contacts(
     contacts: list[dict[str, Any]], *, timeline_limit: int
 ) -> list[dict[str, Any]]:
-    """Merge direct-chat and group-speaker entries that share one name.
-
-    OCR spacing variants (“寧 NING” / “寧NING”) and the same person appearing
-    both as a chat title and as a group speaker should surface as a single
-    CRM contact with one combined timeline.
-    """
-
+    """Only combine direct timelines after explicit identity linking."""
     merged: dict[str, dict[str, Any]] = {}
     for contact in contacts:
-        key = _crm_normalize_name(contact["name"]) or str(contact["name"])
+        key = contact["name"]
         existing = merged.get(key)
         if existing is None:
             contact["name"] = key
@@ -614,6 +589,9 @@ def _crm_merge_contacts(
             merged[key] = contact
             continue
         existing["kinds"].add(contact["kind"])
+        existing["interaction_count"] += contact["interaction_count"]
+        existing["last_interaction_at"] = max(existing["last_interaction_at"] or "",
+                                               contact["last_interaction_at"] or "") or None
         if contact["kind"] == "direct":
             existing["kind"] = "direct"
         seen = {int(event["capture_id"]) for event in existing["timeline"]}
@@ -643,8 +621,7 @@ def _crm_merge_contacts(
             contact["kind_label"] = "直接联系人"
         else:
             contact["kind_label"] = "群聊联系人"
-        contact["interaction_count"] = len(contact["timeline"])
-        contact["last_interaction_at"] = contact["timeline"][0]["captured_at"]
+        contact["last_seen_at"] = contact["timeline"][0]["captured_at"]
         contact["summary"] = contact["timeline"][0]["summary"]
         contact["source_chats"] = sorted(contact["source_chats"])
     return result
@@ -654,8 +631,9 @@ def build_crm_view(
     db_path: Path | str,
     *,
     captures_dir: Path | str | None = None,
-    limit: int = 100,
+    limit: int | None = 100,
     timeline_limit: int = 12,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """Build the relationship-first view used by the dashboard.
 
@@ -686,6 +664,7 @@ def build_crm_view(
             capture_rows = _crm_capture_rows(conn)
             signal_by_capture = _crm_signal_rows(conn)
             enrichment_map = _crm_enrichment_map(conn)
+            linked = links(conn)
     except (OSError, sqlite3.DatabaseError, ValueError):
         return payload
 
@@ -705,7 +684,7 @@ def build_crm_view(
     except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
         suggestions = {}
 
-    bounded_limit = max(1, min(200, int(limit)))
+    bounded_limit = None if limit is None else max(1, min(200, int(limit)))
     bounded_timeline = max(1, min(30, int(timeline_limit)))
     now = datetime.now().astimezone()
     contacts: list[dict[str, Any]] = []
@@ -714,23 +693,36 @@ def build_crm_view(
     # Group speakers are only surfaced when they already exist in the local
     # contact list: a direct-chat title or a manual enrichment record.
     known_names = {
-        _crm_normalize_name(str(row["chat_name"] or ""))
+        str(row["chat_name"] or "")
         for row in capture_rows
         if not is_group_chat_name(str(row["chat_name"] or ""))
     } | set(enrichment_map.keys())
 
+    # Never attribute the same nickname in different groups to a direct contact.
+    scoped = []
+    solo_speakers = set()
+    by_chat = defaultdict(list)
+    for row in capture_rows:
+        by_chat[row["chat_name"]].append(row)
     for profile in profiles:
+        if profile.kind == "speaker":
+            if len(profile.source_chats) == 1 and profile.name not in by_chat and profile.name in enrichment_map:
+                solo_speakers.add(profile.name)
+            scoped.extend(replace(profile, source_chats=(group,), last_interaction_at=None,
+                                  organizations=(), identity_hints=()) for group in profile.source_chats)
+        else:
+            scoped.append(profile)
+    for profile in scoped:
         if profile.kind not in {"direct", "speaker"} or _crm_noise_name(
             profile.name, kind=profile.kind, extra=local_noise
         ):
             continue
-        if profile.kind == "speaker" and _crm_normalize_name(profile.name) not in known_names:
+        if profile.kind == "speaker" and profile.name not in known_names:
             continue
         if profile.kind == "direct":
-            rows = [row for row in capture_rows if row["chat_name"] == profile.name]
+            rows = by_chat[profile.name]
         else:
-            source_chats = set(profile.source_chats)
-            rows = [row for row in capture_rows if row["chat_name"] in source_chats]
+            rows = by_chat[profile.source_chats[0]]
 
         timeline: list[dict[str, Any]] = []
         seen_captures: set[int] = set()
@@ -745,7 +737,7 @@ def build_crm_view(
                 messages = speaker_message_map(lines, chat_name=source_chat).get(profile.name, [])
                 # Do not attribute a whole group transcript to every speaker
                 # when the OCR parser could not establish a speaker boundary.
-                if not messages and profile.name not in str(row["clean_text"] or ""):
+                if not messages:
                     continue
             summary = _crm_summary(
                 row["clean_text"],
@@ -755,14 +747,9 @@ def build_crm_view(
             )
             if not summary:
                 continue
-            signals = list(signal_by_capture.get(capture_id, ()))
+            signals = [] if speaker else list(signal_by_capture.get(capture_id, ()))
             if speaker:
-                speaker_text = "\n".join(
-                    speaker_message_map(
-                        [line.strip() for line in str(row["clean_text"] or "").splitlines() if line.strip()],
-                        chat_name=source_chat,
-                    ).get(profile.name, [])
-                )
+                speaker_text = "\n".join(messages)
                 inferred = extract_signals(speaker_text)
             else:
                 inferred = extract_signals(str(row["clean_text"] or ""))
@@ -788,6 +775,7 @@ def build_crm_view(
         timeline.sort(key=lambda item: (str(item["captured_at"] or ""), item["capture_id"]), reverse=True)
         if not timeline:
             continue
+        total_events = len(timeline)
         timeline = timeline[:bounded_timeline]
         source_chats = sorted({str(item["source_chat"]) for item in timeline if item.get("source_chat")})
         contact_signals: list[dict[str, str]] = []
@@ -795,7 +783,7 @@ def build_crm_view(
             for signal in event.get("signals", []):
                 if signal not in contact_signals:
                     contact_signals.append(signal)
-        suggestion = suggestions.get(profile.name)
+        suggestion = suggestions.get(profile.name) if profile.kind == "direct" else None
         next_action = _crm_suggestion_payload(suggestion) if suggestion else {
             "action": "保持联系",
             "why": "已有互动记录，可按关系节奏继续关注",
@@ -803,14 +791,16 @@ def build_crm_view(
             "score": 0,
             "evidence_captured_at": None,
         }
-        last_interaction = timeline[0]["captured_at"]
+        last_interaction = profile.last_interaction_at
         contacts.append(
             {
-                "name": profile.name,
+                "name": (linked.get(profile.name, profile.name) if profile.kind == "direct"
+                         else profile.name if profile.name in solo_speakers
+                         else f"{profile.name}〈群内 · {profile.source_chats[0]}〉"),
                 "kind": profile.kind,
                 "kind_label": "直接联系人" if profile.kind == "direct" else "群聊联系人",
                 "last_interaction_at": last_interaction,
-                "interaction_count": len(timeline),
+                "interaction_count": total_events,
                 "source_chats": source_chats,
                 "summary": timeline[0]["summary"],
                 "signals": contact_signals[:8],
@@ -823,15 +813,14 @@ def build_crm_view(
 
     contacts = _crm_merge_contacts(contacts, timeline_limit=bounded_timeline)
     for contact in contacts:
-        fields = enrichment_map.get(_crm_normalize_name(contact["name"]), {})
+        fields = enrichment_map.get(contact["name"], {})
         contact["category"] = fields.get("category", "")
         contact["tags"] = fields.get("tags", "")
         contact["notes"] = fields.get("notes", "")
     contacts.sort(
-        key=lambda item: (str(item.get("last_interaction_at") or ""), str(item.get("name") or "")),
+        key=lambda item: (str(item.get("last_seen_at") or ""), str(item.get("name") or "")),
         reverse=True,
     )
-    contacts = contacts[:bounded_limit]
     if not contacts and capture_rows:
         payload["notices"].append(
             {
@@ -843,11 +832,15 @@ def build_crm_view(
                 ),
             }
         )
-    payload["contacts"] = contacts
+    if bounded_limit is None:
+        bounded_limit = len(contacts)
+    start = max(0, int(offset))
+    payload["contacts"] = contacts[start:start+bounded_limit]
+    payload["more"] = len(contacts) > start + bounded_limit
     payload["stats"] = {
         "contacts": len(contacts),
         "interactions": sum(int(item["interaction_count"]) for item in contacts),
-        "active_7d": sum(1 for item in contacts if (_crm_parse_age(item["last_interaction_at"], now=now) or 9999) <= 7),
+        "active_7d": sum(1 for item in contacts if (age := _crm_parse_age(item["last_interaction_at"], now=now)) is not None and age < 7),
         "followups": sum(1 for item in contacts if int(item["next_action"].get("score", 0)) >= 45),
         "captures": len(capture_rows),
     }
@@ -1160,9 +1153,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, handler, *, db_path: Path, captures_dir: Path, log_file: Path):
+    def __init__(self, address, handler, *, db_path: Path, captures_dir: Path, log_file: Path, history=()):
         super().__init__(address, handler)
         self.db_path = db_path
+        self.library = Library(db_path, history)
         self.captures_dir = captures_dir
         self.log_file = log_file
         # Binding to loopback keeps other machines out; it does nothing about
@@ -1229,6 +1223,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         self.server.db_path,
                         captures_dir=self.server.captures_dir,
                         limit=limit,
+                        offset=int(query.get("offset", ["0"])[0]),
                     )
                 )
                 return
@@ -1272,18 +1267,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(500, str(exc))
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler contract
-        """The dashboard's write routes: contact profile and outreach drafts.
-
-        Both are local user clicks on the loopback panel, which is the
-        confirmation; the MCP-facing domain functions still receive explicit
-        confirmation fields so the audit semantics stay identical.
-        """
+        """Local actions and search. Keep private keywords out of URL logs."""
 
         parsed = urlparse(self.path)
         if not self._trusted_origin():
             self._send_error_json(403, "cross-origin request rejected")
             return
-        if parsed.path not in {"/api/enrichment", "/api/outreach"}:
+        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity"}:
             self._send_error_json(404, "not found")
             return
         # A JSON content type cannot be produced by a CORS "simple request",
@@ -1301,7 +1291,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        if not 0 < length <= 65536:
+        maximum = (IMAGE_LIMIT * 4 // 3 + 4096) if parsed.path == "/api/intake" else 65536
+        if not 0 < length <= maximum:
             self._send_error_json(400, "invalid request body")
             return
         try:
@@ -1313,7 +1304,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "invalid JSON body")
             return
         try:
-            if parsed.path == "/api/enrichment":
+            if parsed.path == "/api/identity":
+                result = change(self.server.db_path, payload)
+            elif parsed.path == "/api/library":
+                if payload.get("action") == "evidence":
+                    result = self.server.library.evidence(payload)
+                else:
+                    result = self.server.library.search(payload)
+            elif parsed.path == "/api/intake":
+                result = self.server.library.accept(payload)
+            elif parsed.path == "/api/enrichment":
                 result = save_contact_meta(
                     self.server.db_path,
                     person_name=str(payload.get("person_name") or ""),
@@ -1330,7 +1330,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     confirmation_text=UPDATE_CONFIRMATION_TEXT,
                 )
                 result = {"draft": outreach_to_dict(draft)}
-        except (ValueError, FileNotFoundError) as exc:
+        except (ValueError, TypeError, FileNotFoundError, RuntimeError) as exc:
             self._send_error_json(400, str(exc))
             return
         except (OSError, sqlite3.DatabaseError) as exc:
@@ -1398,22 +1398,23 @@ def serve_dashboard(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     open_browser: bool = True,
+    history: tuple[Path, ...] = (),
 ) -> int:
     """Run the loopback-only dashboard until Ctrl-C."""
 
     if host not in LOCAL_HOSTS:
         raise ValueError("wsa ui only binds to localhost (127.0.0.1, localhost, or ::1)")
-    if not 1 <= int(port) <= 65535:
-        raise ValueError("port must be between 1 and 65535")
+    if not 0 <= int(port) <= 65535:
+        raise ValueError("port must be between 0 and 65535")
     db = Path(db_path).expanduser().resolve(strict=False)
     capture_root = resolve_captures_dir(db, captures_dir)
     log = Path(log_file or db.parent / "watch.log").expanduser().resolve(strict=False)
     server_class = IPv6DashboardHTTPServer if host == "::1" else DashboardHTTPServer
-    server = server_class((host, int(port)), DashboardHandler, db_path=db, captures_dir=capture_root, log_file=log)
+    server = server_class((host, int(port)), DashboardHandler, db_path=db, captures_dir=capture_root, log_file=log, history=history)
     host_for_url = f"[{host}]" if ":" in host else host
     url = f"http://{host_for_url}:{server.server_port}/"
     print(f"WSA dashboard: {url}")
-    print("只读本地面板；按 Ctrl-C 停止。")
+    print("本地查阅面板已启动。按 Ctrl-C 停止。")
     if open_browser:
         try:
             webbrowser.open(url)
@@ -1433,7 +1434,7 @@ INDEX_HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>WSA 关系面板</title>
+  <title>微信助手 · 查聊天记录</title>
   <style>
     :root { color-scheme: dark; --bg:#0d1117; --panel:#151c25; --panel-2:#1b2531; --line:#2a3746; --text:#e8eef5; --muted:#95a6b8; --accent:#67d5bd; --blue:#7bb6ff; --warn:#f3bd64; --bad:#ff8d8d; }
     * { box-sizing:border-box; }
@@ -1496,24 +1497,28 @@ INDEX_HTML = r"""<!doctype html>
     .draft-actions button { font-size:12px; padding:5px 10px; }
     .error { color:var(--bad); } .footer { color:var(--muted); margin-top:20px; font-size:12px; }
     @media (max-width:980px) { .layout { grid-template-columns:1fr; } .cards { grid-template-columns:repeat(2,1fr); } .right { text-align:left; } }
+  """ + LIBRARY_CSS + r"""
   </style>
 </head>
 <body>
 <main>
+""" + LIBRARY_HTML + r"""
+  <section id="crm" hidden>
   <header>
     <div><div class="eyebrow">Wechat Social Assistant · local CRM</div><h1>关系面板</h1><p class="muted">提取到哪些联系人，以及围绕每个联系人在什么时间谈了什么（本地 OCR 提炼）。</p></div>
     <div class="right"><div id="watchStatus" class="pill"><span class="status-dot"></span>读取中</div><p id="updatedAt" class="muted small" style="margin-top:7px">—</p><div class="toolbar" style="justify-content:flex-end;margin-top:9px"><button id="refresh">刷新</button></div></div>
   </header>
   <section class="grid cards">
-    <div class="card"><div class="label">已提取联系人</div><div id="statContacts" class="value">—</div></div>
-    <div class="card"><div class="label">谈话记录</div><div id="statInteractions" class="value">—</div></div>
+    <div class="card"><div class="label">主库联系人</div><div id="statContacts" class="value">—</div></div>
+    <div class="card"><div class="label">主库时间线片段</div><div id="statInteractions" class="value">—</div></div>
     <div class="card"><div class="label">近 7 天活跃</div><div id="statActive" class="value good">—</div></div>
     <div class="card"><div class="label">建议跟进</div><div id="statFollowups" class="value warn">—</div></div>
   </section>
   <div id="crmNotice" class="notice" style="display:none"></div>
   <section class="grid layout">
     <section class="panel">
-      <div class="list-head"><h2>联系人</h2><input id="contactSearch" type="search" placeholder="搜索姓名 / 内容…" /></div>
+      <div class="list-head"><h2>联系人</h2><input id="contactSearch" type="search" placeholder="筛选本页摘要…" /></div>
+      <div class="lib-tools" style="margin-bottom:10px"><button id="crmPrev">上一页</button><span id="crmPage" class="muted"></span><button id="crmNext">下一页</button></div>
       <div id="contactList" class="contact-list"><p class="muted">读取中…</p></div>
     </section>
     <section class="panel" id="detailPanel"><div class="empty-detail">从左侧选择一个联系人，查看谈话时间线。</div></section>
@@ -1523,7 +1528,8 @@ INDEX_HTML = r"""<!doctype html>
     <p class="muted small" style="margin-top:4px">宿主 Agent 生成的个性化草稿。批准后由你手动发送；标记 computer_use 且已批准的草稿，可由具备电脑操作能力的宿主代为输入微信。WSA 永远不自动发送。</p>
     <div id="draftList" class="draft-list"><p class="muted">读取中…</p></div>
   </section>
-  <p class="footer">证据与谈话记录只读；本页仅可维护联系人档案（分类 / 标签 / 备注），写入本地数据库。采集、删除等操作仍通过 CLI/MCP 的显式确认完成。内容为本地 OCR 提炼，可能不完整或存在个别误识别。</p>
+  <p class="footer">关系面板仅使用主库的摘要。全部记录请到查阅页搜索。</p>
+  </section>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -1534,6 +1540,13 @@ const DASHBOARD_TOKEN='__WSA_DASHBOARD_TOKEN__';
 const text = (value) => value == null ? '' : String(value);
 const fmtTime = (value) => { if (!value) return '—'; const date = new Date(value); return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', {hour12:false}); };
 let crmData = null;
+let crmOffset = 0, crmSequence = 0;
+function moveCrm(step){
+ if(editingMeta&&!confirm('切换页面会放弃未保存的编辑，继续吗？'))return;
+ editingMeta=false;selectedName=null;crmOffset=Math.max(0,crmOffset+step);
+ searchText='';$('contactSearch').value='';refresh();
+}
+$('crmPrev').onclick=()=>moveCrm(-100);$('crmNext').onclick=()=>moveCrm(100);
 let selectedName = null;
 let searchText = '';
 let editingMeta = false;
@@ -1567,7 +1580,7 @@ function renderList() {
     (contact.source_chats||[]).filter((chat)=>chat!==contact.name).forEach((chat)=>meta.appendChild(pill(`来自群聊：${chat}`, 'blue')));
     if(contact.category) meta.appendChild(pill(contact.category, 'good'));
     (String(contact.tags||'').split(/[,，]/).map((tag)=>tag.trim()).filter(Boolean)).slice(0,3).forEach((tag)=>meta.appendChild(pill(`#${tag}`)));
-    const time=document.createElement('span'); time.className='muted small'; time.textContent=fmtTime(contact.last_interaction_at); meta.appendChild(time);
+    const time=document.createElement('span'); time.className='muted small'; time.textContent='采集于 '+fmtTime(contact.last_seen_at); meta.appendChild(time);
     const snippet=document.createElement('div'); snippet.className='contact-snippet'; snippet.textContent=text(contact.summary||'');
     item.append(top, meta, snippet);
     item.addEventListener('click',()=>{ selectedName=contact.name; editingMeta=false; renderList(); renderDetail(); });
@@ -1646,12 +1659,22 @@ function renderDetail() {
     timeline.appendChild(card);
   });
   panel.appendChild(timeline);
+  if(contact.interaction_count>contact.timeline.length){
+    const all=document.createElement('button');all.textContent='去查阅页搜索全部记录';
+    all.onclick=()=>{$('libraryTab').click();$('libQuery').value=contact.name;$('libQuery').dispatchEvent(new Event('input'));};
+    panel.appendChild(all);
+  }
 }
 async function refresh() {
   try {
-    const [response,outreachResponse]=await Promise.all([fetch('/api/crm?limit=100',{cache:'no-store'}),fetch('/api/outreach',{cache:'no-store'})]);
+    const version=++crmSequence;
+    const [response,outreachResponse]=await Promise.all([fetch('/api/crm?limit=100&offset='+crmOffset,{cache:'no-store'}),fetch('/api/outreach',{cache:'no-store'})]);
     if(!response.ok) throw new Error('面板接口不可用');
-    crmData=await response.json();
+    const latest=await response.json();
+    if(version!==crmSequence)return;
+    crmData=latest;
+    $('crmPage').textContent='第 '+(crmOffset/100+1)+' 页';
+    $('crmPrev').disabled=!crmOffset;$('crmNext').disabled=!crmData.more;
     renderOutreach(outreachResponse.ok ? (await outreachResponse.json()).drafts||[] : []);
     renderStats(); renderNotice();
     const running=Boolean((crmData.watch||{}).running);
@@ -1711,11 +1734,11 @@ async function draftAction(id, action) {
 }
 $('refresh').addEventListener('click',refresh);
 $('contactSearch').addEventListener('input',(event)=>{ searchText=event.target.value.trim(); renderList(); });
-refresh();
+""" + LIBRARY_JS + r"""
 // A background tab does not need a full CRM rebuild every 10s; refresh
 // once when it becomes visible again instead.
-setInterval(()=>{ if(!document.hidden) refresh(); },10000);
-document.addEventListener('visibilitychange',()=>{ if(!document.hidden) refresh(); });
+setInterval(()=>{ if(!document.hidden && !$("crm").hidden) refresh(); },10000);
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden && !$("crm").hidden) refresh(); });
 </script>
 </body>
 </html>

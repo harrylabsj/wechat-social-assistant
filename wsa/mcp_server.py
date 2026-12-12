@@ -1711,7 +1711,7 @@ def _tool_record_ocr_review(arguments: dict[str, Any]) -> dict[str, Any]:
 def _crm_contacts(db_path: Path, *, timeline_limit: int = 3) -> list[dict[str, Any]]:
     if not db_path.exists():
         return []
-    view = build_crm_view(db_path, timeline_limit=timeline_limit)
+    view = build_crm_view(db_path, timeline_limit=timeline_limit, limit=None)
     return [contact for contact in view.get("contacts", []) if isinstance(contact, dict)]
 
 

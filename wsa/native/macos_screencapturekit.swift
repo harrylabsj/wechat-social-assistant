@@ -69,8 +69,9 @@ struct ScreenCaptureKitReader {
             print("trusted")
             return
         }
-        guard let output = arguments.first, !output.isEmpty else {
-            fputs("usage: macos_screencapturekit OUTPUT_PATH\n", stderr)
+        guard let output = arguments.first, !output.isEmpty, arguments.count == 2,
+              let windowID = UInt32(arguments[1]) else {
+            fputs("usage: macos_screencapturekit OUTPUT_PATH WINDOW_ID\n", stderr)
             exit(64)
         }
         guard CGPreflightScreenCaptureAccess() else {
@@ -78,27 +79,22 @@ struct ScreenCaptureKitReader {
             exit(2)
         }
         do {
-            try await captureFrontmostWindow(to: URL(fileURLWithPath: output))
+            try await captureFrontmostWindow(to: URL(fileURLWithPath: output), windowID: windowID)
         } catch {
             fputs("\(error.localizedDescription)\n", stderr)
             exit(1)
         }
     }
 
-    static func captureFrontmostWindow(to outputURL: URL) async throws {
+    static func captureFrontmostWindow(to outputURL: URL, windowID: CGWindowID) async throws {
         guard let frontmost = NSWorkspace.shared.frontmostApplication else {
             throw NSError(domain: "wsa.screencapturekit", code: 4, userInfo: [NSLocalizedDescriptionKey: "frontmost application unavailable"])
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let windows = content.windows.filter {
-            $0.owningApplication?.processID == frontmost.processIdentifier
-                && $0.isOnScreen
-                && $0.frame.width > 10
-                && $0.frame.height > 10
-        }
-        guard let window = windows.sorted(by: { lhs, rhs in
-            (lhs.frame.width * lhs.frame.height) > (rhs.frame.width * rhs.frame.height)
-        }).first else {
+        guard let window = content.windows.first(where: {
+            $0.windowID == windowID && $0.owningApplication?.processID == frontmost.processIdentifier
+                && $0.isOnScreen && $0.frame.width > 10 && $0.frame.height > 10
+        }) else {
             throw NSError(domain: "wsa.screencapturekit", code: 5, userInfo: [NSLocalizedDescriptionKey: "frontmost window unavailable to ScreenCaptureKit"])
         }
 

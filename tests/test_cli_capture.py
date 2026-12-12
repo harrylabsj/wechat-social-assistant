@@ -178,7 +178,8 @@ class CaptureCommandTests(unittest.TestCase):
             db_path = root / "data" / "social.db"
             image_path = root / "data" / "captures" / "manual-duplicate.png"
 
-            with contextlib.redirect_stdout(io.StringIO()):
+            with patch("wsa.cli.now_iso", return_value="2026-05-27T09:59:30+08:00"), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 main(
                     [
                         "--db",

@@ -243,6 +243,54 @@ class WebDashboardTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(_loopback_bind_available(), "sandbox does not allow loopback socket binding")
+    def test_library_and_intake_use_local_token_and_fixed_database(self):
+        from urllib.error import HTTPError
+        from urllib.request import Request
+
+        with DashboardHTTPServer(
+            ("127.0.0.1", 0), DashboardHandler, db_path=self.db,
+            captures_dir=self.captures, log_file=self.root / "watch.log",
+        ) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def call(route, body, token):
+                request = Request(
+                    f"http://127.0.0.1:{server.server_port}/api/{route}",
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json", "X-WSA-Token": token},
+                )
+                with urlopen(request, timeout=3) as response:
+                    return json.load(response)
+
+            try:
+                for route in ("intake", "library", "identity"):
+                    with self.assertRaises(HTTPError) as err:
+                        call(route, {}, "")
+                    self.assertEqual(err.exception.code, 403)
+                    err.exception.close()
+                other = self.root / "other.db"
+                result = call("intake", {"kind": "text", "name": "测试甲", "content": "报表已更新",
+                                         "db": str(other)}, server.csrf_token)
+                self.assertTrue(result["inserted"])
+                self.assertFalse(other.exists())
+                items = call("library", {"query": "报表"}, server.csrf_token)["items"]
+                self.assertEqual(len(items), 1)
+                detail = call("library", {"action": "evidence", "source": 0, "id": items[0]["id"]},
+                              server.csrf_token)
+                self.assertEqual(detail["original"], "报表已更新")
+                call("intake", {"kind":"text", "name":"测试乙", "content":"另一个样本"}, server.csrf_token)
+                call("identity", dict(items[0], action="link", name="测试乙", confirmed=True), server.csrf_token)
+                linked = call("library", {"query":"报表"}, server.csrf_token)["items"][0]
+                self.assertEqual((linked["name"], linked["owner"]), ("测试乙", "测试甲"))
+                call("identity", dict(linked, action="unlink", confirmed=True), server.csrf_token)
+                after = call("library", {"query":"报表"}, server.csrf_token)["items"][0]
+                self.assertEqual(after["name"], "测试甲")
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+
+    @unittest.skipUnless(_loopback_bind_available(), "sandbox does not allow loopback socket binding")
     def test_http_routes_serve_dashboard_and_managed_image(self):
         image = self.captures / "route-test.png"
         image.write_bytes(b"route-image")

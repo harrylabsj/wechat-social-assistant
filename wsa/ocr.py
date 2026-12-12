@@ -100,20 +100,36 @@ def capture_screenshot(
     crop: str | None = None,
     crop_preset: str = "none",
     backend: str = "legacy",
+    allowed_apps: tuple[str, ...] = (),
+    window_id: int | None = None,
 ) -> Path:
     """Capture through the selected perception connector."""
 
     from .connectors import CaptureRequest, capture_connector
 
-    return capture_connector(mode).capture(
+    if mode == "window":
+        current = frontmost_window_id(allowed_apps)
+        if window_id is not None and current != window_id:
+            raise CaptureError("目标窗口已切换，已停止采集。")
+        window_id = current
+    captured = capture_connector(mode).capture(
         CaptureRequest(
             output_path=Path(output_path),
             mode=mode,
             crop=crop,
             crop_preset=crop_preset,
             backend=backend,
+            window_id=window_id,
         )
     )
+    if mode == "window":
+        try:
+            if frontmost_window_id(allowed_apps) != window_id:
+                raise CaptureError("窗口已切换，已丢弃此次采集。")
+        except CaptureError:
+            captured.unlink(missing_ok=True)
+            raise
+    return captured
 
 
 def accessibility_text_capture(*, stable_frames: int = 1, stable_interval: float = 0.12):
@@ -156,6 +172,7 @@ def _capture_screenshot_legacy(
     mode: str = "screen",
     crop: str | None = None,
     crop_preset: str = "none",
+    window_id: int | None = None,
 ) -> Path:
     path = Path(output_path)
     secure_directory(path.parent)
@@ -164,7 +181,7 @@ def _capture_screenshot_legacy(
         # ``-W`` opens an interactive picker and cannot be used safely by a
         # background watcher. Resolve the already-frontmost WeChat window to
         # an ID and capture only that window.
-        args.extend(["-l", str(frontmost_window_id())])
+        args.extend(["-l", str(window_id or frontmost_window_id())])
     elif mode != "screen":
         raise ValueError("mode must be 'screen' or 'window'")
     args.append(str(path))
@@ -283,14 +300,14 @@ def _compile_swift(source: Path, binary: Path) -> Path:
     return binary
 
 
-def frontmost_window_id() -> int:
+def frontmost_window_id(allowed_apps: tuple[str, ...] = ()) -> int:
     if platform.system() != "Darwin":
         raise CaptureError("window capture currently supports macOS only.")
     try:
         binary = ensure_frontmost_window_helper()
     except Exception as exc:
         raise CaptureError(f"frontmost window helper unavailable: {exc}") from exc
-    result = _run([str(binary)], timeout=HELPER_TIMEOUT_SECONDS)
+    result = _run([str(binary), *allowed_apps], timeout=HELPER_TIMEOUT_SECONDS)
     if result.returncode != 0:
         raise CaptureError(result.stderr.strip() or "frontmost window lookup failed")
     try:

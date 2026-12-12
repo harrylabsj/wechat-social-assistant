@@ -48,7 +48,7 @@ from .ocr import (
     ocr_image,
 )
 from .obsidian_memory import import_obsidian_enrichments
-from .parser import TIME_RE, is_noise_line
+from .layout import clean_title as _clean_window_title, split_window
 from .profiles import build_profiles, extract_speakers, render_profiles_markdown, signal_label
 from .privacy import (
     DEFAULT_PASSPHRASE_ENV,
@@ -89,6 +89,7 @@ from .status import (
     status_quality_notes,
     stop_watch_processes,
     watch_process_details,
+    watch_registration,
 )
 from .store import (
     EmptyCaptureError,
@@ -109,7 +110,6 @@ from .timefmt import format_display_time
 from .web import DEFAULT_PORT, serve_dashboard
 from .wechat_archive import (
     default_wechat_archive_manifest,
-    delete_wechat_archive_sources,
     import_wechat_archive_manifest,
     render_wechat_archive_import_markdown,
 )
@@ -181,6 +181,11 @@ def main(argv: list[str] | None = None) -> int:
     except EmptyCaptureError as exc:
         print(f"ingest error: {exc}", file=sys.stderr)
         return 2
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        if args.command not in {"import-wechat-archive", "cockpit", "ingest"}:
+            raise
+        print(f"操作失败。{exc}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("\nstopped", file=sys.stderr)
         return 130
@@ -232,6 +237,8 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("--text-file", type=Path, help="Text file to ingest.")
     ingest.add_argument("--source", default="manual")
     ingest.add_argument("--image-path")
+    ingest.add_argument("--message-at", help="已知的消息时间，ISO 8601 格式。")
+    ingest.add_argument("--distinct", action="store_true", help="即使正文相同也保留为另一条记录。")
     ingest.set_defaults(func=cmd_ingest)
 
     capture = sub.add_parser(
@@ -457,8 +464,9 @@ def build_parser() -> argparse.ArgumentParser:
     ui = sub.add_parser(
         "ui",
         aliases=["web"],
-        help="Start the loopback-only read-only collection quality dashboard.",
+        help="Search local records, import images and capture WeChat on loopback.",
     )
+    ui.add_argument("--history-db", type=Path, action="append", default=[], help="另附只读的微信助手数据库，可重复指定。")
     ui.add_argument("--host", default="127.0.0.1", help="Loopback host only (default: 127.0.0.1).")
     ui.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Dashboard port (default: {DEFAULT_PORT}).")
     ui.add_argument("--captures-dir", type=Path, help="Screenshot directory. Defaults to configured iCloud/local path.")
@@ -503,6 +511,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop running wsa watch processes. Use --dry-run to preview.",
     )
     stop_watch.add_argument("--dry-run", action="store_true", help="Only list matching watch processes.")
+    stop_watch.add_argument("--pid", type=int, help="只停止当前资料库的指定任务。")
     stop_watch.set_defaults(func=cmd_stop_watch)
 
     watch_interval = sub.add_parser(
@@ -692,6 +701,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         source=args.source,
         captured_at=now_iso(),
         image_path=args.image_path,
+        message_at=args.message_at,
+        distinct=args.distinct,
         image_managed=False,
     )
     status = "inserted" if result.inserted else "duplicate"
@@ -760,6 +771,7 @@ def _capture_once(args: argparse.Namespace) -> CaptureOutcome:
                     mode="window",
                     crop=getattr(args, "crop", None),
                     crop_preset=getattr(args, "crop_preset", "none"),
+                    allowed_apps=tuple(getattr(args, "app", None) or ()),
                     backend=getattr(args, "capture_backend", "legacy"),
                 )
                 ocr_result = ocr_image(image_path)
@@ -781,6 +793,7 @@ def _capture_once(args: argparse.Namespace) -> CaptureOutcome:
                 mode=args.mode,
                 crop=getattr(args, "crop", None),
                 crop_preset=getattr(args, "crop_preset", "none"),
+                allowed_apps=tuple(getattr(args, "app", None) or ()),
                 backend=getattr(args, "capture_backend", "legacy"),
             )
             ocr_result = ocr_image(image_path)
@@ -800,7 +813,7 @@ def _capture_once(args: argparse.Namespace) -> CaptureOutcome:
             # evidence.  The watch-mode error path removes the stray image.
             current_app = frontmost_app_status().name
             target_apps = list(getattr(args, "app", None) or DEFAULT_WATCH_APPS)
-            if current_app and current_app not in target_apps:
+            if current_app not in target_apps:
                 raise CaptureError(f"frontmost app changed during capture: {current_app}")
         result = ingest_capture(
             args.db,
@@ -924,21 +937,27 @@ def cmd_import_image(args: argparse.Namespace) -> int:
     inserted_count = 0
     duplicate_count = 0
     image_attached_count = 0
+    failed = 0
     for image in images:
-        ocr_result = ocr_image(image)
-        text = str(ocr_result)
-        observations = getattr(ocr_result, "observations", None)
-        result = ingest_capture(
-            args.db,
-            raw_text=text,
-            contact_hint=args.contact,
-            source=args.source,
-            captured_at=now_iso(),
-            image_path=str(image),
-            image_managed=False,
-            interaction_at=None,
-            observations=observations,
-        )
+        try:
+            ocr_result = ocr_image(image)
+            text = str(ocr_result)
+            observations = getattr(ocr_result, "observations", None)
+            result = ingest_capture(
+                args.db,
+                raw_text=text,
+                contact_hint=args.contact,
+                source=args.source,
+                captured_at=now_iso(),
+                image_path=str(image),
+                image_managed=False,
+                interaction_at=None,
+                observations=observations,
+            )
+        except (CaptureError, EmptyCaptureError, OSError) as exc:
+            failed += 1
+            print(f"未导入 {image.name} · {exc}", file=sys.stderr)
+            continue
         status = "inserted" if result.inserted else "duplicate"
         if result.inserted:
             inserted_count += 1
@@ -959,6 +978,9 @@ def cmd_import_image(args: argparse.Namespace) -> int:
             f"summary images={len(images)} inserted={inserted_count} "
             f"duplicate={duplicate_count} image_attached={image_attached_count}"
         )
+    if failed:
+        print(f"failed={failed}，其余图片已处理", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -1183,12 +1205,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
 def cmd_import_wechat_archive(args: argparse.Namespace) -> int:
     if not args.yes and not args.dry_run:
         raise SystemExit("Use --yes to import WeChat archive sources, or --dry-run to preview.")
-    init_db(args.db)
-    removed = delete_wechat_archive_sources(args.db) if args.yes and args.replace and not args.dry_run else 0
-    known_contacts = _known_contact_names(args.db, extra=args.contact_hint)
+    known_contacts = _archive_contacts(args.db, args.contact_hint)
     result = import_wechat_archive_manifest(
         args.db,
         manifest_path=args.manifest,
+        replace=args.replace,
         known_contacts=known_contacts,
         dry_run=args.dry_run,
         imported_at=args.imported_at,
@@ -1198,8 +1219,8 @@ def cmd_import_wechat_archive(args: argparse.Namespace) -> int:
         include_sensitive=args.include_sensitive,
     )
     markdown = render_wechat_archive_import_markdown(result)
-    if removed:
-        markdown = markdown.rstrip() + f"\n\n已替换旧微信归档来源：{removed}\n"
+    if result.removed_count:
+        markdown = markdown.rstrip() + f"\n\n已替换旧微信归档来源：{result.removed_count}\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(markdown, encoding="utf-8")
@@ -1214,12 +1235,6 @@ def cmd_cockpit(args: argparse.Namespace) -> int:
         raise SystemExit("Use --yes to import sources before rendering, or --dry-run to preview.")
     init_db(args.db)
     write_imports = args.yes and not args.dry_run
-    removed_archive_sources = (
-        delete_wechat_archive_sources(args.db)
-        if write_imports and args.replace_wechat_archive
-        else 0
-    )
-
     obsidian_enrichment_result = import_obsidian_enrichments(
         args.db,
         vault=args.vault,
@@ -1240,6 +1255,7 @@ def cmd_cockpit(args: argparse.Namespace) -> int:
     archive_result = import_wechat_archive_manifest(
         args.db,
         manifest_path=args.wechat_manifest,
+        replace=args.replace_wechat_archive,
         known_contacts=known_contacts,
         dry_run=not write_imports,
         imported_at=args.imported_at,
@@ -1265,7 +1281,7 @@ def cmd_cockpit(args: argparse.Namespace) -> int:
         obsidian_source_result=obsidian_source_result,
         archive_result=archive_result,
         write_imports=write_imports,
-        removed_archive_sources=removed_archive_sources,
+        removed_archive_sources=archive_result.removed_count,
     )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -1371,6 +1387,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         open_browser=not args.no_browser,
+        history=args.history_db,
     )
 
 
@@ -1442,7 +1459,12 @@ def cmd_delete_contact(args: argparse.Namespace) -> int:
 
 def cmd_stop_watch(args: argparse.Namespace) -> int:
     details = watch_process_details(db_path=args.db)
-    pids = stop_watch_processes(dry_run=args.dry_run, db_path=args.db)
+    try:
+        selection = {"target_pid": args.pid} if args.pid is not None else {}
+        pids = stop_watch_processes(dry_run=args.dry_run, db_path=args.db, **selection)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     if not pids:
         print("没有发现正在运行的自动截图进程。")
         return 0
@@ -1451,14 +1473,9 @@ def cmd_stop_watch(args: argparse.Namespace) -> int:
         print(f"将停止自动截图进程：{pid_list}")
     else:
         print(f"已停止自动截图进程：{pid_list}")
-    # A watcher started without --db (the norm once the installer exports
-    # WSA_DB) cannot be attributed to a database, so it matches every
-    # selection.  Say so instead of silently stopping someone else's capture.
     for pid, command_db in details:
-        if pid not in pids:
-            continue
-        origin = str(command_db) if command_db is not None else "命令行未指定 --db（匹配任意数据库）"
-        print(f"  pid={pid} db={origin}")
+        if pid in pids:
+            print(f"  pid={pid} db={command_db}")
     return 0
 
 
@@ -1821,6 +1838,21 @@ def cmd_weekly_report(args: argparse.Namespace) -> int:
     else:
         print(markdown, end="")
     return 0
+
+
+def _archive_contacts(db: Path, extra) -> list[str]:
+    # Preview must never create or migrate a user's database.
+    names = set(extra or ())
+    if db.is_file():
+        from contextlib import closing
+
+        with closing(sqlite3.connect(db.expanduser().resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+            if "people" in tables:
+                names.update(r[0] for r in conn.execute("select name from people where last_interaction_at is not null or id in (select person_id from captures)"))
+            if "contact_enrichments" in tables:
+                names.update(r[0] for r in conn.execute("select person_name from contact_enrichments"))
+    return sorted(names)
 
 
 def _known_contact_names(args_db: Path, *, extra=()) -> list[str]:
@@ -2796,6 +2828,11 @@ def _markdown_cell(value: str) -> str:
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
+    with watch_registration(args.db):
+        return _run_watch(args)
+
+
+def _run_watch(args: argparse.Namespace) -> int:
     log_state = WatchLogState()
     target_apps = list(getattr(args, "app", None) or DEFAULT_WATCH_APPS)
     _log_watch(args, "start", "watching frontmost WeChat window; press Ctrl-C to stop", app_name="-")
@@ -2886,42 +2923,9 @@ def _watch_interval(args: argparse.Namespace) -> int:
     return load_settings(args.db).watch_interval_seconds
 
 
-_GENERIC_CHAT_LIST_HINTS = {"微信会话列表", "聊天列表", "会话列表"}
-
-
-def _clean_window_title(value: str | None) -> str | None:
-    text = str(value or "").strip()
-    text = re.sub(r"^[\s『「《〈【\[]+|[\s』」》〉】\]]+$", "", text).strip()
-    if not text or text in _GENERIC_CHAT_LIST_HINTS or is_noise_line(text) or TIME_RE.match(text):
-        return None
-    return text if len(text) <= 60 else None
-
-
 def _contact_hint_from_observations(observations) -> str | None:
-    """Infer the selected chat title from Vision's right-panel header.
-
-    A full WeChat window includes the left conversation list, so line-only OCR
-    heuristics can mistake that list for the active chat. Vision observations
-    retain normalized bounds; the selected title is in the top band of the
-    right panel (x≈0.2..0.75, y>0.92), which lets us recover a direct contact
-    without treating every left-column row as a person.
-    """
-
-    candidates: list[tuple[float, str]] = []
-    for observation in observations or ():
-        bbox = getattr(observation, "bbox", None)
-        if bbox is None:
-            continue
-        x, y, _width, _height = bbox
-        if x < 0.16 or x > 0.75 or y < 0.92:
-            continue
-        title = _clean_window_title(getattr(observation, "text", None))
-        if title:
-            candidates.append((float(y), title))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+    layout = split_window(observations or ())
+    return layout.title if layout else None
 
 
 def _log_watch(

@@ -75,7 +75,7 @@ class StoreTests(unittest.TestCase):
                 raw_text="李四\n最近看到一篇文章，挺有意思。",
                 contact_hint="李四",
                 source="manual",
-                captured_at="2026-05-26T09:00:00+08:00",
+                captured_at="2026-05-27T09:59:30+08:00",
             )
             result = ingest_capture(
                 db_path,

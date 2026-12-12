@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -29,25 +30,18 @@ PASSPHRASE_ENV_PREFIX = "WSA_"
 PBKDF2_ITERATIONS = 600_000
 
 _REDACTION_PATTERNS = (
+    (re.compile(r"(验证码|校验码|动态码|短信码|一次性密码)([^\d\n]{0,12})\d{4,8}(?!\d)"), r"\1\2[CODE]"),
+    (re.compile(r"(?i)\b(?:otp|verification code|passcode)\b[\s:=.-]{0,8}\d{4,8}\b"), "[CODE]"),
+    (re.compile(r"(?i)(?:微信号|身份证号?|银行卡号|密码|口令|api[_ -]?key|access[_ -]?token)\s*[:：=]\s*\S+"), "[PRIVATE]"),
+    (re.compile(r"(?i)\bwxid_[a-z0-9_]{5,}"), "[WECHAT]"),
+    (re.compile(r"(?<!\d)\d{6}(?:19|20)\d{9}[\dXx](?!\d)"), "[ID]"),
+    (re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^\n\t,，；]+"), "[PATH]"),
     (re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d{9}(?!\d)"), "[PHONE]"),
     (re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE), "[EMAIL]"),
     (re.compile(r"\b(?:https?://|www\.)[^\s<>()]+", re.IGNORECASE), "[URL]"),
 )
 
-_TEXT_KEYS = {
-    "raw_text",
-    "clean_text",
-    "corrected_text",
-    "message_text",
-    "evidence_excerpt",
-    "preview",
-    "notes",
-    "note",
-    "summary",
-    "title",
-    "text",
-}
-_PATH_KEYS = {"db_path", "image_path", "file_path"}
+_PATH_KEYS = {"db_path", "image_path", "file_path", "archive_path", "source_path", "path"}
 
 
 @dataclass(frozen=True)
@@ -81,15 +75,22 @@ def redact_text(value: str) -> str:
 def redact_payload(value: Any, *, key: str | None = None) -> Any:
     """Recursively redact text fields in a JSON-compatible export payload."""
 
+    if key and key.lower() in {"token", "password", "secret", "api_key", "authorization", "access_token", "refresh_token", "otp"}:
+        return "[PRIVATE]"
     if isinstance(value, dict):
         return {name: redact_payload(item, key=name) for name, item in value.items()}
     if isinstance(value, list):
         return [redact_payload(item, key=key) for item in value]
     if isinstance(value, tuple):
         return [redact_payload(item, key=key) for item in value]
-    if isinstance(value, str) and key in _PATH_KEYS:
-        return Path(value).name or "[PATH]"
-    if isinstance(value, str) and (key in _TEXT_KEYS or key is None):
+    if isinstance(value, str) and key in {"raw_text", "fields_json", "aliases_json"} and value.lstrip().startswith(("{", "[")):
+        try:
+            return json.dumps(redact_payload(json.loads(value)), ensure_ascii=False)
+        except ValueError:
+            return redact_text(value)
+    if isinstance(value, str) and key and (key in _PATH_KEYS or key.endswith(("_path", "_dir"))):
+        return redact_text(Path(value).name) or "[PATH]"
+    if isinstance(value, str):
         return redact_text(value)
     return value
 

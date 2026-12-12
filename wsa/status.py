@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from contextlib import contextmanager
+import hashlib
 from pathlib import Path
 import re
 import shlex
@@ -206,19 +208,49 @@ def _detect_watch_processes(
     )
 
 
+def _watch_file(db, pid):
+    key = hashlib.sha256(os.fsencode(Path(db).resolve())).hexdigest()[:24]
+    return Path(db).resolve().parent / f".watch-{key}-{pid}.lock"
+
+
+@contextmanager
+def watch_registration(db):
+    """Hold an owner-only lock for the lifetime of this particular watcher."""
+    import fcntl
+
+    path = _watch_file(db, os.getpid())
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def _registered(db, pid):
+    import fcntl
+
+    try:
+        fd = os.open(_watch_file(db, pid), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def _detect_watch_process_details(
     process_rows: list[str],
     *,
     current_pid: int | None = None,
     db_path: Path | str | None = None,
 ) -> tuple[tuple[int, Path | None], ...]:
-    """Return matching watch processes with the database each one names.
-
-    A process started without ``--db`` reports ``None``: its database cannot
-    be read from the command line, so it matches any selection.  Callers that
-    stop processes must surface that ambiguity -- with ``WSA_DB`` exported by
-    the installer, most real watchers carry no ``--db`` at all.
-    """
+    """Scoped requests require a live registration or an explicit absolute path."""
 
     details: list[tuple[int, Path | None]] = []
     current = current_pid or os.getpid()
@@ -228,12 +260,15 @@ def _detect_watch_process_details(
         if not parsed:
             continue
         pid, command = parsed
-        if pid == current:
+        if pid <= 1 or pid == current:
             continue
         if _is_watch_command(command):
             command_db = _watch_command_db_path(command)
-            if selected_db is not None and command_db is not None and command_db != selected_db:
-                continue
+            if selected_db is not None:
+                if _registered(selected_db, pid):
+                    command_db = selected_db
+                elif command_db != selected_db:
+                    continue
             details.append((pid, command_db))
     return tuple(details)
 
@@ -259,16 +294,25 @@ def stop_watch_processes(
     dry_run: bool = False,
     kill_fn=os.kill,
     sig: int = signal.SIGTERM,
+    target_pid: int | None = None,
 ) -> tuple[int, ...]:
     pids = _detect_watch_processes(
         _process_rows() if process_rows is None else process_rows,
         current_pid=current_pid or os.getpid(),
         db_path=db_path,
     )
+    if target_pid is not None:
+        pids = tuple(p for p in pids if p == target_pid)
     if dry_run:
         return pids
+    if len(pids) > 1:
+        raise ValueError("同一库有多个采集任务，请用 stop-watch --dry-run 查看并用 --pid 选择。")
     stopped: list[int] = []
     for pid in pids:
+        if process_rows is None and (db_path is None or pid not in _detect_watch_processes(
+            _process_rows(), db_path=db_path, current_pid=current_pid
+        )):
+            continue
         try:
             kill_fn(pid, sig)
         except (ProcessLookupError, PermissionError):
@@ -315,18 +359,32 @@ def _is_watch_command(command: str) -> bool:
     return _watch_command_args(command) is not None
 
 
+def _watch_subcommand(args):
+    if not args:
+        return False
+    if args[0] == "watch":
+        return True
+    if args[0] == "--db" or args[0].startswith("--db="):
+        return "watch" in args and not any(
+            token in {"ingest", "status", "ui", "stop", "stop-watch"} for token in args[:args.index("watch")]
+        )
+    return False
+
+
 def _watch_command_args(command: str) -> list[str] | None:
     try:
         tokens = shlex.split(command)
     except ValueError:
         tokens = command.split()
+    if not tokens or Path(tokens[0]).name in {"sh", "bash", "zsh", "echo", "cat"}:
+        return None
     for index, token in enumerate(tokens):
         if token == "-m" and index + 1 < len(tokens) and tokens[index + 1] == "wsa.cli":
             args = tokens[index + 2 :]
-            return args if "watch" in args else None
+            return args if _watch_subcommand(args) else None
         if Path(token).name == "wsa":
             args = tokens[index + 1 :]
-            return args if "watch" in args else None
+            return args if _watch_subcommand(args) else None
     return None
 
 
@@ -334,12 +392,11 @@ def _watch_command_db_path(command: str) -> Path | None:
     args = _watch_command_args(command)
     if not args:
         return None
-    for index, token in enumerate(args):
-        if token == "--db" and index + 1 < len(args):
-            return _normalize_process_path(args[index + 1])
-        if token.startswith("--db="):
-            return _normalize_process_path(token.split("=", 1)[1])
-    return None
+    if args[0] == "watch":
+        return None
+    path = " ".join(args[:args.index("watch")]).removeprefix("--db=").removeprefix("--db ")
+    # ps does not preserve quoting or the working directory.
+    return _normalize_process_path(path) if Path(path).is_absolute() else None
 
 
 def _normalize_process_path(path: Path | str | None) -> Path | None:

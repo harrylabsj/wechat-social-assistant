@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 from typing import Any
 
 from .store import connect, init_db, now_iso
@@ -90,6 +91,7 @@ class WeChatArchiveImportResult:
     by_bucket: dict[str, int]
     by_sensitivity: dict[str, int]
     dry_run: bool = False
+    removed_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -135,8 +137,8 @@ def import_wechat_archive_manifest(
     min_score: int = 35,
     include_unmatched: bool = True,
     include_sensitive: bool = False,
+    replace: bool = False,
 ) -> WeChatArchiveImportResult:
-    init_db(db_path)
     manifest = Path(manifest_path).expanduser()
     timestamp = imported_at or now_iso()
     records: list[WeChatArchiveRecord] = []
@@ -168,12 +170,22 @@ def import_wechat_archive_manifest(
 
     imported = 0
     duplicates = 0
+    removed = 0
+    if replace and not records and not dry_run:
+        raise ValueError("新清单没有可用记录，原归档线索已保留。")
     if not dry_run:
-        for record in records:
-            if _insert_archive_source(db_path, record):
-                imported += 1
-            else:
-                duplicates += 1
+        init_db(db_path)
+        with connect(db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if replace:
+                removed = conn.execute(
+                    "delete from relationship_sources where source_type = ?", (ARCHIVE_SOURCE_TYPE,)
+                ).rowcount
+            for record in records:
+                if _insert_archive_source(conn, record):
+                    imported += 1
+                else:
+                    duplicates += 1
 
     by_bucket: dict[str, int] = {}
     by_sensitivity: dict[str, int] = {}
@@ -192,6 +204,7 @@ def import_wechat_archive_manifest(
         by_bucket=by_bucket,
         by_sensitivity=by_sensitivity,
         dry_run=dry_run,
+        removed_count=removed,
     )
 
 
@@ -300,59 +313,37 @@ def _record_from_row(
     )
 
 
-def _insert_archive_source(db_path: Path | str, record: WeChatArchiveRecord) -> bool:
-    # Unmatched files are filed under a topic bucket ("项目线索：…"), which is
-    # a label, not a person.  Their people row is created with a NULL
-    # last_interaction_at and never gains one, so the suggestion/profile
-    # pipeline -- which selects on last_interaction_at -- keeps treating it
-    # as a filing bucket while the sources stay browsable and auditable.
-    matched = bool(record.fields.get("matched_contact"))
-    with connect(db_path) as conn:
-        conn.execute(
-            """
-            insert into people
-            (name, aliases_json, notes, created_at, updated_at, last_interaction_at)
-            values (?, '[]', '', ?, ?, ?)
-            on conflict(name) do update set
-                updated_at = excluded.updated_at,
-                last_interaction_at = case
-                    when excluded.last_interaction_at is null then people.last_interaction_at
-                    when people.last_interaction_at is null then excluded.last_interaction_at
-                    when people.last_interaction_at < excluded.last_interaction_at then excluded.last_interaction_at
-                    else people.last_interaction_at
-                end
-            """,
-            (
-                record.person_name,
-                record.imported_at,
-                record.imported_at,
-                record.occurred_at if matched else None,
-            ),
-        )
-        cursor = conn.execute(
-            """
-            insert or ignore into relationship_sources
-            (person_name, source_type, title, occurred_at, summary, fields_json,
-             raw_text, file_path, text_hash, imported_at, created_at, updated_at)
-            values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                record.person_name,
-                ARCHIVE_SOURCE_TYPE,
-                record.title,
-                record.occurred_at,
-                record.summary,
-                json.dumps(record.fields, ensure_ascii=False, sort_keys=True),
-                record.raw_text,
-                record.file_path,
-                record.text_hash,
-                record.imported_at,
-                record.imported_at,
-                record.imported_at,
-            ),
-        )
-        conn.commit()
-        return cursor.rowcount > 0
+def _insert_archive_source(conn: sqlite3.Connection, record: WeChatArchiveRecord) -> bool:
+    # File modification dates do not establish a conversation.
+    conn.execute(
+        """insert or ignore into people
+           (name, aliases_json, notes, created_at, updated_at)
+           values (?, '[]', '', ?, ?)""",
+        (record.person_name, record.imported_at, record.imported_at),
+    )
+    cursor = conn.execute(
+        """
+        insert or ignore into relationship_sources
+        (person_name, source_type, title, occurred_at, summary, fields_json,
+         raw_text, file_path, text_hash, imported_at, created_at, updated_at)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            record.person_name,
+            ARCHIVE_SOURCE_TYPE,
+            record.title,
+            record.occurred_at,
+            record.summary,
+            json.dumps(record.fields, ensure_ascii=False, sort_keys=True),
+            record.raw_text,
+            record.file_path,
+            record.text_hash,
+            record.imported_at,
+            record.imported_at,
+            record.imported_at,
+        ),
+    )
+    return cursor.rowcount > 0
 
 
 def _match_known_contact(filename: str, known_contacts: list[str] | tuple[str, ...]) -> str | None:

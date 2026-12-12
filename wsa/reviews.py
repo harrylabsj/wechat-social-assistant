@@ -174,11 +174,14 @@ def record_ocr_review(
     status = {"accept": "accepted", "reject": "rejected", "correct": "corrected"}[action]
     with connect(db_path) as conn:
         observation = conn.execute(
-            "select id, capture_id from ocr_observations where id = ?",
+            "select id, capture_id, text from ocr_observations where id = ?",
             (int(observation_id),),
         ).fetchone()
         if observation is None:
             raise OCRReviewError(f"unknown OCR observation: {observation_id}")
+        if conn.execute("select 1 from captures where id=? and source like 'pending:%'",
+                        (observation["capture_id"],)).fetchone():
+            raise OCRReviewError("请先在待确认列表中指定会话和正文。")
         created_at = now_iso()
         conn.execute(
             """
@@ -212,6 +215,15 @@ def record_ocr_review(
             values (?, ?, ?, ?, ?, ?)
             """,
             (int(observation_id), action, corrected, speaker, str(note or "").strip(), reviewed_at),
+        )
+        # Reviewed candidates are projections. Preserve raw observations and
+        # never silently replace a separately confirmed fact.
+        conn.execute(
+            """update message_candidates set status=?, message_text=?,
+               speaker_candidate=coalesce(?,(select speaker_candidate from ocr_observations where id=?)),
+               updated_at=? where observation_id=? and status!='confirmed'""",
+            ("rejected" if status == "rejected" else "candidate",
+             corrected or observation["text"], speaker, observation_id, created_at, observation_id),
         )
         changed = _rebuild_capture_text(conn, int(observation["capture_id"]))
         row = conn.execute(

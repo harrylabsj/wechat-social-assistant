@@ -122,7 +122,7 @@ class StatusCommandTests(unittest.TestCase):
 
             running = build_status_report(
                 db_path,
-                process_rows=["321 /usr/bin/python3 -m wsa.cli watch --interval 10"],
+                process_rows=[f"321 /usr/bin/python3 -m wsa.cli --db {db_path} watch --interval 10"],
             )
             stopped = build_status_report(db_path, process_rows=[])
 
@@ -220,7 +220,7 @@ class StatusCommandTests(unittest.TestCase):
         self.assertEqual((100,), stopped)
         self.assertEqual([(100, 15)], killed)
 
-    def test_stop_watch_processes_matches_default_watch_without_db_argument(self):
+    def test_stop_watch_processes_skips_unknown_watch_without_db_argument(self):
         killed: list[tuple[int, int]] = []
         rows = [
             "100 /usr/bin/python3 -m wsa.cli watch --mode screen",
@@ -234,8 +234,8 @@ class StatusCommandTests(unittest.TestCase):
             kill_fn=lambda pid, sig: killed.append((pid, sig)),
         )
 
-        self.assertEqual((100,), stopped)
-        self.assertEqual([(100, 15)], killed)
+        self.assertEqual((), stopped)
+        self.assertEqual([], killed)
 
     def test_stop_watch_processes_dry_run_does_not_signal(self):
         killed: list[tuple[int, int]] = []

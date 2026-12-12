@@ -78,6 +78,9 @@ func normalizedBounds(_ element: AXUIElement, screen: CGRect) -> Bounds? {
           size.width > 0, size.height > 0 else {
         return nil
     }
+    // AX reports the top-left corner in top-left-relative global coordinates;
+    // Vision observations use a lower-left origin.  Flip the vertical axis
+    // while normalizing to the primary display.
     let x = max(0, min(1, (point.x - screen.minX) / screen.width))
     let topDistance = point.y - screen.minY
     let y = max(0, min(1, (screen.height - topDistance - size.height) / screen.height))
@@ -87,6 +90,9 @@ func normalizedBounds(_ element: AXUIElement, screen: CGRect) -> Bounds? {
 }
 
 func textValue(_ element: AXUIElement, role: String) -> String? {
+    // Container values (for example a whole AXGroup) duplicate the leaf
+    // strings in chat UIs.  Restrict extraction to roles which normally carry
+    // user-visible text and leave buttons/menus to OCR when needed.
     let textRoles: Set<String> = [
         kAXStaticTextRole as String,
         kAXTextFieldRole as String,
@@ -118,6 +124,7 @@ guard AXIsProcessTrusted() else {
 }
 
 guard let app = NSWorkspace.shared.frontmostApplication,
+      app.bundleIdentifier == "com.tencent.xinWeChat",
       let appName = app.localizedName ?? app.bundleIdentifier,
       !appName.isEmpty else {
     fputs("frontmost application unavailable\n", stderr)
@@ -125,7 +132,13 @@ guard let app = NSWorkspace.shared.frontmostApplication,
 }
 
 let appElement = AXUIElementCreateApplication(app.processIdentifier)
-let windowTitle = stringAttribute(appElement, kAXTitleAttribute as String) ?? ""
+guard let focused = attribute(appElement, kAXFocusedWindowAttribute as String),
+      CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+    fputs("WeChat focused window unavailable\n", stderr)
+    exit(1)
+}
+let window = focused as! AXUIElement
+let windowTitle = stringAttribute(window, kAXTitleAttribute as String) ?? ""
 let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1, height: 1)
 
 if let meta = try? encoder.encode(MetaRecord(app_name: appName, window_title: windowTitle)),
@@ -167,4 +180,10 @@ func walk(_ element: AXUIElement, depth: Int, path: String, parentPath: String?)
     }
 }
 
-walk(appElement, depth: 0, path: "0", parentPath: nil)
+walk(window, depth: 0, path: "0", parentPath: nil)
+guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+      let checked = attribute(appElement, kAXFocusedWindowAttribute as String),
+      CFEqual(checked, window) else {
+    fputs("WeChat window changed during capture\n", stderr)
+    exit(1)
+}

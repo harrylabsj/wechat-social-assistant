@@ -5,6 +5,7 @@ import re
 
 
 NOISE_LINES = {
+    "待确认会话",
     "搜索",
     "Q 搜索",
     "发送",

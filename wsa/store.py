@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -9,7 +9,8 @@ from pathlib import Path
 import sqlite3
 from typing import Sequence
 
-from .parser import Signal, extract_signals, parse_capture
+from .layout import PENDING, split_window, uncertain_window
+from .parser import ParsedCapture, Signal, extract_signals, parse_capture
 from .observations import OCRObservation, normalize_observations
 from .settings import (
     capture_storage_roots,
@@ -63,6 +64,18 @@ create table if not exists captures (
     created_at text not null,
     unique(person_id, text_hash)
 );
+
+-- Optional projections. Original capture ownership survives a reversible link.
+create table if not exists contact_links (
+    member_id integer primary key references people(id) on delete cascade,
+    primary_id integer not null references people(id) on delete cascade,
+    check (member_id != primary_id)
+);
+create table if not exists message_times (
+    capture_id integer primary key references captures(id) on delete cascade,
+    message_at text not null
+);
+create index if not exists idx_captures_person_recent on captures(person_id, id);
 
 -- A perception run records how the raw evidence was acquired.  It is kept
 -- separate from the derived relationship tables so a later model/parser can
@@ -308,6 +321,7 @@ class IngestResult:
     text_hash: str
     signal_kinds: tuple[str, ...]
     image_attached: bool = False
+    pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -433,13 +447,26 @@ def ingest_capture(
     perception_connector: str | None = None,
     capture_backend: str | None = None,
     perception_status: str = "completed",
+    message_at: str | None = None,
+    distinct: bool = False,
 ) -> IngestResult:
     init_db(db_path)
     captured_at = captured_at or now_iso()
     if interaction_at is _AUTO_INTERACTION:
         interaction_at = captured_at
-    parsed = parse_capture(raw_text, contact_hint=contact_hint)
-    if not parsed.clean_text.strip():
+    layout = split_window(observations or ())
+    parsed = parse_capture(
+        layout.transcript if layout else raw_text,
+        contact_hint=contact_hint or (layout.title if layout else None),
+    )
+    pending = layout is None and uncertain_window(observations or ())
+    if pending:
+        # Never assign ambiguous multi-panel OCR, even if a title was supplied.
+        parsed = ParsedCapture(PENDING, "", [], [])
+        interaction_at = None
+        perception_status = "pending"
+        source = "pending:" + source
+    if not pending and not parsed.clean_text.strip():
         raise EmptyCaptureError("empty capture text after OCR cleanup")
     if image_managed is None:
         image_managed = _is_managed_capture_path(db_path, image_path)
@@ -452,20 +479,52 @@ def ingest_capture(
     except (TypeError, ValueError):
         capture_stability = 1.0
     normalized_observations = _prepare_observations(
-        observations,
-        parsed_lines=parsed.lines,
-        source=source,
-        chat_name=parsed.contact_name,
+        observations, parsed_lines=parsed.lines, source=source, chat_name=parsed.contact_name,
+        body=layout.body if layout else (() if pending else None),
     )
-    text_hash = _hash_text(parsed.clean_text)
     current_time = now_iso()
-
+    if message_at:
+        message_at = datetime.fromisoformat(message_at).astimezone().isoformat(timespec="seconds")
+        if interaction_at is not None:
+            interaction_at = message_at
+    content = raw_text if pending else parsed.clean_text
+    digest = _hash_text(content)
     with connect(db_path) as conn:
+        conn.execute("begin immediate")
         person_id = _ensure_person(conn, parsed.contact_name, current_time)
-        existing = conn.execute(
-            "select id, image_path, image_managed from captures where person_id = ? and text_hash = ?",
-            (person_id, text_hash),
+        # Re-reading the same screen is common. A later occurrence is a new
+        # event even when its text is identical. No existing hash is rewritten.
+        latest = conn.execute(
+            """select c.*, m.message_at from captures c
+               left join message_times m on m.capture_id=c.id
+               where c.person_id=? order by c.id desc limit 1""", (person_id,)
         ).fetchone()
+        existing = None
+        if message_at:
+            digest = _hash_text(digest + "|" + message_at)
+            existing = conn.execute(
+                """select c.* from captures c join message_times m on m.capture_id=c.id
+                   where c.person_id=? and m.message_at=? and c.clean_text=? order by c.id desc limit 1""",
+                (person_id, message_at, parsed.clean_text),
+            ).fetchone()
+        elif latest and not latest["message_at"]:
+            previous = latest["raw_text" if pending else "clean_text"]
+            if _hash_text(previous) == digest:
+                same_day = latest["captured_at"][:10] == captured_at[:10]
+                try:
+                    gap = abs((datetime.fromisoformat(captured_at) -
+                               datetime.fromisoformat(latest["captured_at"])).total_seconds())
+                except (ValueError, TypeError):
+                    gap = float("inf")
+                if same_day and gap <= 120:
+                    existing = latest
+        if distinct:
+            existing = None
+        text_hash = existing["text_hash"] if existing else digest
+        if not existing and conn.execute(
+            "select 1 from captures where person_id=? and text_hash=?", (person_id, text_hash)
+        ).fetchone():
+            text_hash = _hash_text(f"{digest}|{captured_at}|{latest['id']}")
         if existing:
             image_attached = False
             if image_path and _should_attach_duplicate_image(existing["image_path"]):
@@ -500,10 +559,28 @@ def ingest_capture(
                     "update captures set capture_frames = ?, capture_stability = ? where id = ?",
                     (capture_frames, capture_stability, int(existing["id"])),
                 )
-            if image_attached:
+            if image_attached or source == "manual":
                 _touch_person_interaction(conn, person_id, interaction_at, current_time)
+            # A duplicate is not a new analysis. Replaying raw signals here
+            # resurrects events a reviewer has already excluded.
+            reviewed = conn.execute(
+                "select 1 from ocr_reviews r join ocr_observations o on o.id=r.observation_id where o.capture_id = ? limit 1", (existing["id"],)
+            ).fetchone()
+            if reviewed or pending:
+                return IngestResult(
+                    pending=pending,
+                    capture_id=int(existing["id"]), person_id=person_id,
+                    contact_name=parsed.contact_name, inserted=False,
+                    text_hash=text_hash, image_attached=image_attached,
+                    signal_kinds=tuple(r[0] for r in conn.execute(
+                        "select kind from capture_signals where capture_id=?", (existing["id"],)
+                    )),
+                )
             _insert_capture_signals(conn, int(existing["id"]), parsed.signals)
-            _insert_ocr_observations(conn, int(existing["id"]), normalized_observations, current_time)
+            # A changed sidebar can shift the line numbers even when the
+            # transcript is identical. Never append it to the original frame.
+            if layout is None:
+                _insert_ocr_observations(conn, int(existing["id"]), normalized_observations, current_time)
             _insert_perception_artifacts(
                 conn,
                 int(existing["id"]),
@@ -551,6 +628,8 @@ def ingest_capture(
             ),
         )
         capture_id = int(cursor.lastrowid)
+        if message_at and not pending:
+            conn.execute("insert into message_times values(?,?)", (capture_id, message_at))
         _insert_capture_signals(conn, capture_id, parsed.signals)
         _insert_ocr_observations(conn, capture_id, normalized_observations, current_time)
         _insert_perception_artifacts(
@@ -575,6 +654,7 @@ def ingest_capture(
         person_id=person_id,
         contact_name=parsed.contact_name,
         inserted=True,
+        pending=pending,
         text_hash=text_hash,
         signal_kinds=tuple(signal.kind for signal in parsed.signals),
     )
@@ -1070,7 +1150,10 @@ def _ensure_group_speakers(
 
     for speaker in extract_speakers(lines, chat_name=chat_name):
         speaker_id = _ensure_person(conn, speaker, current_time)
-        _touch_person_interaction(conn, speaker_id, interaction_at, current_time)
+        # A matching group nickname does not establish that this is the
+        # person in a direct chat. Never refresh that contact's clock.
+        if not conn.execute("select 1 from captures where person_id=? limit 1", (speaker_id,)).fetchone():
+            _touch_person_interaction(conn, speaker_id, interaction_at, current_time)
 
 
 def _insert_capture_signals(conn: sqlite3.Connection, capture_id: int, signals: list[Signal]) -> None:
@@ -1086,6 +1169,7 @@ def _prepare_observations(
     parsed_lines: list[str],
     source: str,
     chat_name: str,
+    body: tuple[OCRObservation, ...] | None = None,
 ) -> tuple[OCRObservation, ...]:
     normalized = normalize_observations(observations, fallback_text=parsed_lines, source=source)
     if not normalized:
@@ -1095,7 +1179,19 @@ def _prepare_observations(
     # confirmed identity; profiles/candidates still apply their own guards.
     from .profiles import annotate_speaker_candidates
 
-    return annotate_speaker_candidates(normalized, chat_name=chat_name)
+    if body is None:
+        return annotate_speaker_candidates(normalized, chat_name=chat_name)
+    # Keep all rows available for auditing, but never infer a speaker from
+    # a different conversation in the sidebar.
+    inside = {id(r) for r in body}
+    indices = {i for i, row in enumerate(observations or ()) if id(row) in inside}
+    subset = tuple(r for r in normalized if r.sequence in indices)
+    marked = {r.sequence: r for r in annotate_speaker_candidates(subset, chat_name=chat_name)}
+    return tuple(
+        marked[r.sequence] if r.sequence in marked else
+        replace(r, subrole="WSAWindowChrome", speaker_candidate=None, speaker_confidence=None)
+        for r in normalized
+    )
 
 
 def _insert_ocr_observations(
@@ -1198,7 +1294,7 @@ def _insert_perception_artifacts(
         select capture_id, id, text, speaker_candidate, speaker_confidence,
                'candidate', text, ?, ?
         from ocr_observations
-        where capture_id = ?
+        where capture_id = ? and coalesce(subrole, '') != 'WSAWindowChrome'
         """,
         (current_time, current_time, capture_id),
     )

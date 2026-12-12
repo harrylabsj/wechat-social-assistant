@@ -125,7 +125,13 @@ def _speaker_suggestions(
     profiles: list | None = None,
 ) -> list[Suggestion]:
     suggestions: list[Suggestion] = []
-    for profile in (build_profiles(db_path) if profiles is None else profiles):
+    profiles = build_profiles(db_path) if profiles is None else profiles
+    direct = {profile.name for profile in profiles if profile.kind == "direct"}
+    for profile in profiles:
+        # Do not let a higher-scoring group snippet replace a direct contact's
+        # draft, or mix evidence from unrelated groups with identical nicknames.
+        if profile.name in direct or len(profile.source_chats) != 1:
+            continue
         if profile.kind != "speaker" or not profile.source_chats or not profile.last_interaction_at:
             continue
         latest_text, signals, evidence_captured_at = _speaker_signal_context(db_path, profile)

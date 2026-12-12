@@ -1,0 +1,278 @@
+"""Embedded local library view. No CDN, no external image or analytics requests."""
+
+LIBRARY_CSS = """
+[hidden]{display:none!important}
+.library-nav,.lib-tools,.lib-search,.lib-pager,.lib-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.library-nav{margin-bottom:24px;border-bottom:1px solid var(--line)}
+.library-nav button{border-radius:0;border:0;background:none;padding:12px 4px;margin-right:16px;color:var(--muted);border-bottom:3px solid transparent}
+.library-nav button[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
+#library input,#library textarea,#library select{font:inherit;background:#0e151c;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-width:0}
+#library input:focus,#library textarea:focus,#library select:focus{outline:2px solid var(--accent)}
+#libQuery{flex:1;min-width:210px!important;font-size:16px!important}
+#library .primary{background:var(--accent);color:#092823;font-weight:650}
+.lib-tools button:disabled,#library button:disabled{opacity:.5;cursor:default}
+.lib-line{justify-content:space-between;margin:14px 0}
+.lib-search{margin:16px 0 0}
+.lib-panels{display:grid;grid-template-columns:minmax(245px,34%) minmax(0,1fr);gap:14px}
+#libList,#libDetail{max-height:57vh;min-height:280px;overflow:auto;scrollbar-width:thin}
+#libList{display:flex;flex-direction:column;gap:6px}
+#libList button{flex:none}
+#libList strong{display:block;overflow-wrap:anywhere}
+#libDetail pre{font:inherit;font-size:15px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8}
+#libDetail h2,#sourceInfo,#intakeStatus,#uploadErrors{overflow-wrap:anywhere}
+#libDetail mark{background:#ffe7a9;color:#493300;border-radius:3px}
+#library summary{cursor:pointer;color:var(--blue)}
+#library details{margin:10px 0}
+#uploadBox{border:1px dashed var(--accent);margin:12px 0}
+#libDetail textarea,#uploadBox textarea{width:100%;resize:vertical;margin:10px 0}
+#intakeStatus,#uploadErrors{color:var(--warn);white-space:pre-wrap;margin:6px 0}
+.lib-pager{margin-top:12px;justify-content:center}
+#library .intro{margin-top:6px}
+@media(max-width:720px){.lib-panels{grid-template-columns:1fr}#libList{min-height:0;max-height:32vh}#libDetail{max-height:none}#libQuery{flex-basis:100%}main{padding:16px 12px}.lib-tools{gap:5px}.lib-search{gap:6px}}
+"""
+
+LIBRARY_HTML = """
+<nav class="library-nav"><button id="libraryTab" aria-pressed="true">查聊天记录</button>
+<button id="crmTab" aria-pressed="false">关系面板</button></nav>
+<section id="library">
+<header><div><div class="eyebrow">微信助手 · 仅本机 <span id="libVersion"></span></div><h1>查聊天记录</h1>
+<p class="muted intro">搜索已保存的片段。日期为采集时间，未显示或未导入的内容无法查到。</p></div>
+<div class="lib-tools"><button id="waiting" hidden></button><button id="once" class="primary">采集一屏</button><button id="historyBtn">连续补采</button>
+<button id="stopIntake" hidden>停止</button><button id="openImport">导入截图或文字</button></div></header>
+<p class="muted small">点击采集后，4 秒内切到微信聊天窗口。连续补采时请自己向上翻页，每屏停留几秒，最多 5 分钟。只保存识别文字及坐标，含左栏预览。</p>
+<details><summary>同名联系人采集设置</summary><label>本次窗口采集的区分备注 <input id="liveLabel" placeholder="选填，如校友" maxlength="24"></label>
+<span class="muted">例如“张三〔校友〕”。本轮结束后自动清空。</span></details>
+<p id="intakeStatus" role="status"></p>
+<section id="uploadBox" class="panel" hidden>
+<h2>导入到主库</h2>
+<p class="muted">拖入多张截图或选择图片，每张最多 16 MB。不同会话请留空名称，识别失败的图片可以单独重试。</p>
+<div class="lib-tools" style="margin:12px 0">
+<input id="importName" placeholder="会话名称（粘贴文字时必填）" aria-label="会话名称">
+<input id="importLabel" maxlength="24" placeholder="同名区分备注，如校友" aria-label="同名区分备注">
+<button id="openImages">选择截图</button><input type="file" id="images" multiple accept="image/*,.heic,.heif" hidden>
+<button id="retry" hidden>重试失败项</button></div>
+<textarea id="pasteBody" rows="3" placeholder="也可以在这里粘贴聊天记录" aria-label="聊天记录原文"></textarea>
+<div class="lib-tools"><label>消息时间（选填） <input id="messageAt" type="datetime-local"></label>
+<label><input type="checkbox" id="distinct"> 相同正文另存一条</label>
+<button id="importText">保存粘贴的文字</button></div><p id="uploadErrors"></p></section>
+<details><summary id="sourceTitle">正在检查本机数据…</summary><div id="sourceInfo" class="muted small"></div></details>
+<div class="lib-search"><input id="libQuery" type="search" autocomplete="off" spellcheck="false" aria-label="全库搜索" placeholder="输入人名、群名、备注或一句话">
+<select id="libZone" aria-label="记录范围"><option value="">正文和预览</option><option>正文</option><option>左栏</option><option value="待确认">待确认归属</option><option value="消息">带时间的消息</option><option value="名称">联系人与会话线索</option></select>
+<select id="libMonth" aria-label="采集月份"><option value="">全部月份</option></select>
+<select id="libSource" aria-label="选择资料库"><option value="">全部资料库</option></select>
+<button id="libReset">清空筛选</button></div>
+<div class="lib-line"><span id="libCount" aria-live="polite"></span>
+<div class="lib-tools"><button id="libReload">刷新</button><button id="libExport">导出筛选结果（隐私过滤）</button></div></div>
+<div class="lib-panels"><div id="libList" aria-label="搜索结果"></div>
+<article id="libDetail" class="panel" aria-label="记录详情"></article></div>
+<div class="lib-pager"><button id="prevPage">上一页</button><span id="pageNum"></span><button id="nextPage">下一页</button></div>
+</section>
+"""
+
+LIBRARY_JS = r"""
+(()=>{
+const make=(tag, label='', cls='')=>{const e=document.createElement(tag);e.textContent=label;e.className=cls;return e;};
+const post=async(route,data)=>{
+ const res=await fetch('/api/'+route,{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-WSA-Token':DASHBOARD_TOKEN},body:JSON.stringify(data)});
+ const obj=await res.json();if(!res.ok)throw Error(obj.error||'请重新打开面板');return obj;
+};
+let current=0,serial=0,delay,selected='',busy=false,failed=[],cancelled=false;
+const criteria=()=>({query:$('libQuery').value.trim(),zone:$('libZone').value,month:$('libMonth').value,source:$('libSource').value});
+const origin=i=>i?'历史库 '+i:'主库';
+const stamp=r=>(r.at?r.at.slice(0,16).replace('T',' ')+' · ':'')+origin(r.source)+(r.id?' #'+r.id:'');
+const identity=r=>[r.source,r.id,r.zone,r.name,r.zone==="消息"?r.body:""].join('-');
+function options(el, opt){
+ const previous=el.value;
+ el.replaceChildren(el.firstElementChild,...opt.map(([name,value])=>new Option(name,value)));
+ if(opt.some(pair=>pair[1]===previous))el.value=previous;
+}
+function editIdentity(panel,r){
+ const pending=r.zone==='待确认';
+ if(r.source!==0){
+  if(pending)panel.append(make('p','历史库只读。请复制核对后的正文，通过“导入截图或文字”存入主库。','muted'));
+  return;
+ }
+ const box=make('details'),line=make('div','','lib-tools');
+ box.append(make('summary',pending?'确认会话和正文':r.target_id?'已合并显示 · 查看原归属或撤销':r.can_link?'修改归属或合并同一人':'指定这一屏的归属'));
+ box.open=pending;
+ const field=(title)=>{const el=make('input');el.setAttribute('aria-label',title);el.placeholder=title;return el;};
+ const name=field('会话完整名称'),label=field('区分备注（选填）'),body=make('textarea');
+ if(!pending)name.value=r.name;
+ box.append(make('p',pending?'请核对下方原文，只复制属于该会话的正文。':r.target_id?'原归属 · '+r.owner+'。撤销后按原名称显示。':'原归属 · '+r.owner+'。填写不同的区分备注可以拆开同名记录。','muted'));
+ if(!r.target_id)line.append(name,label);
+ if(pending){body.rows=4;body.placeholder='仅粘贴确认属于此人的正文';body.setAttribute('aria-label','核对后的正文');line.append(body);}
+ const note=make('p','','muted');
+ function action(labelText,method){
+  const btn=make('button',labelText);
+  btn.onclick=async()=>{
+   const target=name.value.trim()+(label.value.trim()?'〔'+label.value.trim()+'〕':'');
+   if(method!=='unlink'&&!name.value.trim()){note.textContent='请填写完整名称。';return;}
+   if(pending&&!body.value.trim()){note.textContent='请先粘贴核对后的正文。';return;}
+   const prompt=method==='link'?'将「'+r.owner+'」的全部记录与「'+target+'」合并显示？可随时撤销。':
+    method==='unlink'?'将「'+r.owner+'」恢复为独立显示？':'仅将当前这一屏归给「'+target+'」？';
+   if(!confirm(prompt))return;
+   btn.disabled=true;
+   try{
+    const result=await post('identity',{action:method,source:r.source,id:r.id,owner_id:r.owner_id,
+        target_id:r.target_id,pending,name:name.value,label:label.value,body:body.value,confirmed:true});
+    status(result.message);await load();
+   }catch(e){note.textContent=e.message;}finally{btn.disabled=false;}
+  };
+  line.append(btn);
+ }
+ if(r.target_id)action('撤销合并','unlink');
+ else{action(pending?'确认并保存':'仅修改这一屏','assign');if(r.can_link)action('合并到已有联系人','link');}
+ box.append(line,note);panel.append(box);
+}
+function show(r,button,q){
+ selected=identity(r);
+ for(const b of $('libList').children)b.classList.toggle('selected',b===button);
+ const panel=$('libDetail'),body=make('pre');
+ panel.replaceChildren(make('h2',r.name),make('p',(r.at?'采集于 ':'')+stamp(r)+(r.reviewed?' · 已校正':' · 待核对'),'muted small'));
+ if(r.zone==='名称'){
+  const btn=make('button','查找相关片段');
+  btn.onclick=()=>{$('libZone').value='';$('libMonth').disabled=false;$('libMonth').value='';$('libSource').value=String(r.source);$('libQuery').value=r.name;load();};
+  panel.append(make('pre',r.body+'，可能包含群聊、公众号、重名或截断名称。'),btn);
+  return;
+ }
+ if(r.message_at)panel.append(make('p','消息时间 · '+r.message_at.replace('T',' '),'muted'));
+ if(r.zone==='正文'||r.zone==='待确认')editIdentity(panel,r);
+ if(r.zone==='左栏')panel.append(make('p','同一画面的多条会话预览，不能归给当前聊天对象。','muted'));
+ const pos=q?r.body.toLowerCase().indexOf(q.toLowerCase()):-1;
+ if(pos<0)body.textContent=r.body;
+ else body.append(r.body.slice(0,pos),make('mark',r.body.slice(pos,pos+q.length)),r.body.slice(pos+q.length));
+ panel.append(body);panel.scrollTop=0;
+ const evidence=make('details');evidence.append(make('summary','核对原始识别文字（含其他会话或已校正内容）'));
+ evidence.ontoggle=async()=>{
+  if(!evidence.open||evidence.children.length>1)return;
+  const original=make('pre','读取中…');evidence.append(original);
+  try{original.textContent=(await post('library',{action:'evidence',source:r.source,id:r.id})).original;}
+  catch(e){original.textContent=e.message;}
+ };
+ panel.append(evidence);
+ const mark=body.querySelector('mark');
+ if(mark)panel.scrollTop=Math.max(0,mark.getBoundingClientRect().top-panel.getBoundingClientRect().top-145);
+}
+async function load(page=0){
+ const id=++serial,params=criteria();
+ try{
+  const d=await post('library',{...params,page});if(id!==serial)return;
+  current=page;
+  $('libVersion').textContent=d.version;
+  $('waiting').hidden=!d.waiting;$('waiting').textContent='待确认 '+d.waiting;
+  $('sourceTitle').textContent=d.sources.map((s,i)=>origin(i)+' · '+(s.error||s.count+' 次采集')).join('　');
+  $('sourceInfo').replaceChildren(...d.sources.map((s,i)=>make('p',origin(i)+(i?'（只读）':'（新增记录写入此处）')+'　'+s.path)));
+  options($('libMonth'),d.months.map(m=>[m,m]));
+  options($('libSource'),d.sources.map((_,i)=>[origin(i),String(i)]));
+  $('libMonth').disabled=params.zone==='名称';
+  const captions={'名称':' 条名称线索 · 按库与来源区分，不代表好友数','待确认':' 屏待确认 · 不会生成跟进建议','消息':' 条带时间的消息 · 仅含明确录入时间或识别出时间及发言人的记录'};
+  $('libCount').textContent=d.total+(captions[params.zone]||' 个匹配片段 · 正文和左栏分开计数');
+  $('pageNum').textContent='第 '+(page+1)+' 页';
+  $('prevPage').disabled=!page;$('nextPage').disabled=!d.more;
+  $('libExport').disabled=!d.total||params.zone==='待确认';
+  const list=$('libList');list.replaceChildren();
+  if(!d.items.length){
+   $('libDetail').replaceChildren(make('h2',d.sources.some(s=>s.count)?'没有匹配记录':'还没有可查的内容'),
+    make('p',d.sources.some(s=>s.count)?'试试更短的关键词或清空筛选。':'可先导入截图或粘贴文字，无需登录微信。','muted'));
+   return;
+  }
+  let chosen=0;
+  d.items.forEach((r,i)=>{
+   const b=make('button','','contact-item');
+   const idx=r.body.toLowerCase().indexOf(params.query.toLowerCase());
+   b.append(make('small',stamp(r),'muted'),make('strong',r.name),make('span',(idx>20?'…':'')+r.body.slice(Math.max(0,idx-20),Math.max(0,idx)+100),'contact-snippet'));
+   b.onclick=()=>show(r,b,params.query);list.append(b);if(selected===identity(r))chosen=i;
+  });
+  show(d.items[chosen],list.children[chosen],params.query);
+  list.scrollTop=0;
+ }catch(e){if(id===serial){$('libCount').textContent='未能读取 · '+e.message;$('libList').replaceChildren();$('libDetail').replaceChildren();}}
+}
+$('libQuery').oninput=()=>{clearTimeout(delay);serial++;delay=setTimeout(()=>load(),180);};
+for(const id of ['libMonth','libSource','libZone'])$(id).onchange=()=>{if($('libZone').value==='名称')$('libMonth').value='';load();};
+$('waiting').onclick=()=>{$('libZone').value='待确认';$('libQuery').value='';$('libMonth').value='';load();};
+$('libReset').onclick=()=>{for(const id of ['libQuery','libMonth','libSource','libZone'])$(id).value='';load();};
+$('libReload').onclick=()=>load();$('prevPage').onclick=()=>load(current-1);$('nextPage').onclick=()=>load(current+1);
+$('libExport').onclick=async()=>{
+ if(!confirm('导出当前匹配结果到本机 JSON。将过滤常见电话、邮箱、网址、验证码和路径，仍有姓名和私人对话。是否继续？'))return;
+ const params=criteria(),rows=[];let page=0,d;
+ $('libExport').disabled=true;
+ try{
+  do{d=await post('library',{...params,export:true,page:page++});rows.push(...d.items);}while(d.more);
+  if(d.sources.some((s,i)=>(!params.source||params.source===String(i))&&s.error&&s.error!=='尚未采集'))throw Error('存在未读出的资料库，请先检查来源。');
+  if(rows.length!==d.total)throw Error('数据有变化，请刷新后重试。');
+  const a=make('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(rows,null,2)],{type:'application/json'}));
+  a.download='微信助手-本地片段.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+ }catch(e){$('libCount').textContent=e.message;}finally{$('libExport').disabled=$('libZone').value==='待确认';}
+};
+const status=msg=>$('intakeStatus').textContent=msg;
+function working(value){
+ busy=value;cancelled=false;
+ for(const id of ['once','historyBtn','liveLabel','openImages','importText','retry','importName','importLabel','messageAt','distinct','pasteBody','crmTab'])$(id).disabled=value;
+ $('stopIntake').hidden=!value;
+}
+$('stopIntake').onclick=()=>{cancelled=true;status('正在停止，已提交的一屏可能仍会保存。');};
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function capture(kind){
+ if(busy)return;
+ working(true);let session='',added=0,repeat=0;
+ try{
+  for(let n=4;n>0&&!cancelled;n--){status('请切到目标微信聊天窗口 · '+n+' 秒后开始');await wait(1000);}
+  const start=Date.now();
+  while(!cancelled&&Date.now()-start<300000){
+   status('正在识别微信窗口…');
+   const r=await post('intake',{kind,session,label:$('liveLabel').value.trim()});session=r.session;
+   if(r.inserted)added++;else repeat++;
+   if(r.pending){status('这屏无法可靠分区，已放入待确认，补采已停止。');return;}
+   status(r.name+' · 新增 '+added+' 屏 · 重复 '+repeat+' 屏');
+   if(kind==='once')break;
+   if(!cancelled)await wait(2000);
+  }
+  status('已结束 · 新增 '+added+' 屏 · 重复 '+repeat+' 屏');
+ }catch(e){status('采集停止 · '+e.message+'　已新增 '+added+' 屏');}
+ finally{$('liveLabel').value='';working(false);load();}
+}
+$('once').onclick=()=>capture('once');$('historyBtn').onclick=()=>capture('history');
+$('openImport').onclick=()=>{$('uploadBox').hidden=!$('uploadBox').hidden;};
+$('importText').onclick=async()=>{
+ if(busy)return;working(true);
+ try{
+  const r=await post('intake',{kind:'text',name:$('importName').value,label:$('importLabel').value,content:$('pasteBody').value,message_at:$('messageAt').value,distinct:$('distinct').checked});
+  status(r.name+(r.inserted?' · 文字已保存':' · 重复内容，未新增'));$('pasteBody').value='';$('messageAt').value='';$('distinct').checked=false;load();
+ }catch(e){status(e.message);}finally{working(false);}
+};
+const encode=f=>new Promise((resolve,reject)=>{
+ const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);
+ reader.onerror=()=>reject(Error('无法读取图片'));reader.readAsDataURL(f);
+});
+async function upload(files){
+ if(busy||!files.length)return;
+ working(true);failed=[];let added=0,repeat=0;const errors=[];
+ const name=$('importName').value.trim();
+ try{
+  for(const [i,f] of files.entries()){
+   if(cancelled){failed.push(...files.slice(i));break;}
+   status('正在识别 '+(i+1)+' / '+files.length);
+   try{
+    if(f.size>16777216||!/\.(jpe?g|png|heic|heif|tiff?)$/i.test(f.name))throw Error('请选择 16 MB 以内的截图');
+    const r=await post('intake',{kind:'image',content:await encode(f),name,label:$('importLabel').value});
+    if(r.inserted)added++;else repeat++;
+   }catch(e){failed.push(f);errors.push(f.name+' · '+e.message);}
+  }
+  $('uploadErrors').textContent=errors.join('\n');$('retry').hidden=!failed.length;
+  status('新增 '+added+' 张 · 重复 '+repeat+' 张 · 待重试 '+failed.length+' 张');load();
+ }finally{working(false);}
+}
+$('openImages').onclick=()=>$('images').click();
+$('images').onchange=e=>{upload(Array.from(e.target.files));e.target.value='';};
+$('retry').onclick=()=>upload(failed);
+$('library').ondragover=e=>e.preventDefault();
+$('library').ondrop=e=>{e.preventDefault();$('uploadBox').hidden=false;upload(Array.from(e.dataTransfer.files));};
+function mode(crm){
+ $('crm').hidden=!crm;$('library').hidden=crm;
+ $('crmTab').setAttribute('aria-pressed',String(crm));$('libraryTab').setAttribute('aria-pressed',String(!crm));
+ if(crm)refresh();else load();
+}
+$('libraryTab').onclick=()=>mode(false);$('crmTab').onclick=()=>mode(true);
+load();
+})();
+"""

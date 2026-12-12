@@ -60,6 +60,7 @@ class CaptureRequest:
     crop: str | None = None
     crop_preset: str = "none"
     backend: str = "legacy"
+    window_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,7 @@ class MacOSWindowCaptureConnector:
         return _capture_screenshot_legacy(
             request.output_path,
             mode="window",
+            window_id=request.window_id,
             crop=request.crop,
             crop_preset=request.crop_preset,
         )
@@ -165,9 +167,11 @@ class MacOSScreenCaptureKitConnector:
         if platform.system() != "Darwin":
             raise RuntimeError("ScreenCaptureKit currently supports macOS only")
         try:
+            from .ocr import frontmost_window_id
+
             binary = ensure_screen_capture_kit()
             result = subprocess.run(
-                [str(binary), str(request.output_path)],
+                [str(binary), str(request.output_path), str(request.window_id or frontmost_window_id())],
                 text=True,
                 capture_output=True,
                 timeout=15,

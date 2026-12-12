@@ -19,6 +19,8 @@ from .store import connect, init_db, now_iso, owned_capture_images
 
 AUDIT_TABLES = (
     "people",
+    "contact_links",
+    "message_times",
     "captures",
     "perception_runs",
     "capture_signals",
@@ -137,7 +139,7 @@ def export_local_data(
     payload = {
         "schema_version": "1.4.0",
         "generated_at": generated_at,
-        "db_path": str(Path(db_path)),
+        "db_path": Path(db_path).name if redact else str(Path(db_path)),
         "redacted": bool(redact),
         "tables": tables,
     }
@@ -227,7 +229,7 @@ def _table_counts(conn) -> dict[str, int]:
 
 
 def _table_rows(conn, table: str) -> list[dict[str, Any]]:
-    return [dict(row) for row in conn.execute(f"select * from {table} order by id").fetchall()]
+    return [dict(row) for row in conn.execute(f"select * from {table} order by rowid").fetchall()]
 
 
 def _delete_contact_impact(conn, name: str, *, managed_roots: tuple[Path, ...]) -> dict[str, Any]:

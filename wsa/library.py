@@ -1,0 +1,331 @@
+"""Read-only projection of existing assistant stores and explicit local intake."""
+from __future__ import annotations
+
+import base64
+from contextlib import closing
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import tempfile
+from threading import Lock
+import time
+import tomllib
+from importlib.metadata import version, PackageNotFoundError
+import unicodedata
+
+from .layout import split_window, sidebar_titles, history_messages, uncertain_window, PENDING, UNASSIGNED
+from .identity import links, tagged
+from .privacy import redact_payload
+from .observations import OCRObservation
+from .ocr import CaptureError, capture_screenshot, frontmost_window_id, ocr_image
+from .store import ingest_capture
+
+PAGE_SIZE = 40
+IMAGE_LIMIT = 16 * 1024 * 1024
+CODES = re.compile(r"(验证码|校验码|动态码|短信码|一次性密码)([^\d\n]{0,12})\d{4,8}(?!\d)")
+
+
+def _display(value):
+    return CODES.sub(r"\1\2〔已遮盖〕", value or "")
+
+
+def _key(value):
+    return "".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+@dataclass(frozen=True)
+class Entry:
+    number: int
+    at: str
+    name: str
+    body: str
+    sidebar: str
+    keywords: str
+    reviewed: bool
+    owner_id: int = 0
+    owner: str = ""
+    target_id: int = 0
+    pending: bool = False
+    message_at: str = ""
+    messages: tuple = ()
+
+
+def _read(path):
+    if not path.is_file():
+        return (), ()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        conn.execute("pragma query_only = on")
+        conn.execute("pragma trusted_schema = off")
+        conn.execute("begin")
+        tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+        if not {"people", "captures", "ocr_observations"} <= tables:
+            raise ValueError("需要微信助手的 social.db 或文字采集.sqlite。微信加密备份无法直接读取。")
+        notes = {}
+        if "contact_enrichments" in tables:
+            for name, fields in conn.execute("select person_name, fields_json from contact_enrichments"):
+                try:
+                    notes[name] = " ".join(map(str, json.loads(fields).values()))
+                except (ValueError, AttributeError):
+                    continue
+        reviewed = set()
+        if "ocr_reviews" in tables:
+            reviewed = {r[0] for r in conn.execute(
+                "select distinct o.capture_id from ocr_observations o join ocr_reviews r on r.observation_id=o.id"
+            )}
+        aliases = links(conn)
+        people = dict(conn.execute("select name,id from people"))
+        times = dict(conn.execute("select capture_id,message_at from message_times")) if "message_times" in tables else {}
+        entries = []
+        labels = {}
+
+        def remember(name, kind, number=0, at=""):
+            if name in UNASSIGNED or not name:
+                return
+            clean = _display(name)
+            key = (clean, kind)
+            if key not in labels or at > labels[key].at:
+                labels[key] = Entry(number, at, clean, kind, "", _key(clean), False)
+
+        for name, alternate, note in conn.execute("select name,aliases_json,notes from people"):
+            notes[name] = " ".join((notes.get(name, ""), note or "", alternate or ""))
+        for name in notes:
+            remember(name, "助手联系人标签")
+
+        for n, at, name, clean, corrected, source, raw in conn.execute(
+            """select c.id,c.captured_at,p.name,c.clean_text,c.corrected_text,c.source,c.raw_text
+               from captures c join people p on p.id=c.person_id order by c.id"""
+        ):
+            # Older captures predate right-hand title detection. Reinterpret
+            # geometry in memory only. Never undo manual review decisions.
+            owner = name
+            pending = source.startswith("pending:")
+            messages = ()
+            body = corrected if corrected is not None else clean
+            sidebar = ""
+            checked = n in reviewed or corrected is not None
+            if not checked and not pending:
+                rows = tuple(OCRObservation(*r) for r in conn.execute(
+                    """select text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,source
+                       from ocr_observations where capture_id=? and bbox_x is not null order by sequence""", (n,)
+                ))
+                layout = split_window(rows)
+                if layout:
+                    for label in sidebar_titles(layout):
+                        remember(label, "左栏标题候选", n, at)
+                    if name in UNASSIGNED:
+                        name = layout.title
+                    body = layout.transcript
+                    messages = tuple(history_messages(layout))
+                    sidebar = "\n".join(row.text for row in layout.sidebar)
+                elif uncertain_window(rows):
+                    pending = True
+                elif name == "微信会话列表":
+                    sidebar, body = body, ""
+            if pending:
+                name, body = PENDING, raw
+            elif body:
+                name = aliases.get(owner, name)
+                remember(name, "会话标题候选", n, at)
+            words = "" if pending else " ".join([name, owner, notes.get(owner, ""), notes.get(name, "")])
+            entries.append(Entry(n, at, _display(name), _display(body), _display(sidebar),
+                                 _key(_display(words)), checked, people[owner], _display(owner),
+                                 people.get(aliases.get(owner), 0), pending, times.get(n, ""), messages))
+        contacts = tuple(
+            Entry(row.number, row.at, row.name, row.body, "",
+                  _key(row.name + " " + _display(notes.get(row.name, ""))), False)
+            for row in labels.values()
+            if not (row.body == "助手联系人标签" and (row.name, "会话标题候选") in labels)
+        )
+        return tuple(entries), contacts
+
+
+def _version(path):
+    def stat(f):
+        try:
+            s = f.stat()
+            return s.st_ino, s.st_size, s.st_mtime_ns
+        except FileNotFoundError:
+            return None
+    return stat(path), stat(Path(str(path) + "-wal"))
+
+
+def _runtime_version():
+    config = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if config.is_file():
+        with config.open("rb") as f:
+            project = tomllib.load(f).get("project", {})
+        if project.get("name") == "wechat-social-assistant":
+            return f"· 源码版 {project['version']}"
+    try:
+        return "· 安装版 " + version("wechat-social-assistant")
+    except PackageNotFoundError:
+        return "· 本地版"
+
+
+class Library:
+    """Only paths selected at launch are addressable. All writes target the primary."""
+    def __init__(self, db, history=()):
+        self.paths = tuple(dict.fromkeys(Path(p).expanduser().resolve() for p in (db, *history)))
+        self.version = _runtime_version()
+        self.cache = {}
+        self.lock = Lock()
+        self.intake = Lock()
+        self.session = None
+
+    def _entries(self, path):
+        with self.lock:
+            version = _version(path)
+            if path not in self.cache or self.cache[path][0] != version:
+                self.cache[path] = version, _read(path)
+            return self.cache[path][1]
+
+    def search(self, data):
+        query = _key(str(data.get("query", "")))
+        month = str(data.get("month", ""))
+        source = str(data.get("source", ""))
+        zone = data.get("zone", "")
+        page = max(0, int(data.get("page", 0)))
+        matches, sources, months = [], [], set()
+        waiting = 0
+        seen_messages = set()
+        for i, path in enumerate(self.paths):
+            try:
+                rows, contacts = self._entries(path)
+                error = "" if path.is_file() else ("尚未采集" if not i else "找不到历史库")
+            except (ValueError, sqlite3.Error, OSError):
+                rows, contacts, error = (), (), "无法读取，请检查微信助手数据库格式与权限"
+            sources.append(dict(path=str(path), count=len(rows), error=error))
+            if source and source != str(i):
+                continue
+            months.update(row.at[:7] for row in rows)
+            waiting += sum(row.pending for row in rows)
+            if zone == "名称":
+                for row in contacts:
+                    if not query or query in row.keywords:
+                        matches.append((row.at, row.number, i, zone, row, row.body))
+                continue
+            for row in reversed(rows):
+                if month and not row.at.startswith(month):
+                    continue
+                if row.pending:
+                    if zone == "待确认" and (not query or query in _key(row.body)):
+                        matches.append((row.at, row.number, i, zone, row, row.body))
+                    continue
+                if zone == "消息":
+                    if row.message_at and (not query or query in row.keywords or query in _key(row.body)):
+                        matches.append((row.at, row.number, i, zone, row, row.body))
+                    occurrences = {}
+                    for when, speaker, snippet in row.messages:
+                        fingerprint = (i, row.owner_id, row.name, when, speaker, snippet)
+                        occurrences[fingerprint] = occurrences.get(fingerprint, 0) + 1
+                        key = (fingerprint, occurrences[fingerprint])
+                        if key in seen_messages:
+                            continue
+                        seen_messages.add(key)
+                        content = _display(f"{speaker} · {when}\n{snippet}")
+                        if not query or query in _key(content) or query in row.keywords:
+                            matches.append((row.at, row.number, i, zone, row, content))
+                    continue
+                for channel, content in (("正文", row.body), ("左栏", row.sidebar)):
+                    if not content or (zone and zone != channel):
+                        continue
+                    if query and query not in _key(content) and (channel == "左栏" or query not in row.keywords):
+                        continue
+                    matches.append((row.at, row.number, i, channel, row, content))
+        matches.sort(key=lambda r: (r[0], r[1], -r[2]), reverse=True)
+        result = []
+        for at, n, i, channel, row, content in matches[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
+            result.append(dict(at=at, id=n, source=i, zone=channel, reviewed=row.reviewed,
+                               owner_id=row.owner_id, owner=row.owner, target_id=row.target_id,
+                               can_link=row.owner not in UNASSIGNED and not row.pending,
+                               message_at=row.message_at,
+                               name="左栏会话预览" if channel == "左栏" else row.name, body=content))
+        if data.get("export") is True:
+            if zone == "待确认":
+                raise ValueError("请先核对待确认记录。")
+            result = redact_payload([{k: item[k] for k in ("at","id","source","zone","name","body","message_at")}
+                                     for item in result])
+        return dict(items=result, version=self.version, waiting=waiting, total=len(matches), sources=sources, months=sorted(months, reverse=True),
+                    more=(page+1)*PAGE_SIZE < len(matches))
+
+    def evidence(self, data):
+        index = int(data.get("source", -1))
+        if not 0 <= index < len(self.paths):
+            raise ValueError("资料库不存在")
+        with closing(sqlite3.connect(self.paths[index].as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("pragma trusted_schema = off")
+            row = conn.execute("select raw_text from captures where id=?", (int(data.get("id", -1)),)).fetchone()
+        if not row:
+            raise ValueError("该记录已不存在，请刷新。")
+        return {"original": _display(row[0])}
+
+    def accept(self, data):
+        if not self.intake.acquire(blocking=False):
+            raise ValueError("正在识别上一张图片，请稍后重试。")
+        try:
+            return self._accept(data)
+        finally:
+            self.intake.release()
+
+    def _accept(self, data):
+        kind = data.get("kind")
+        if kind not in {"image", "text", "once", "history"}:
+            raise ValueError("请选择采集方式。")
+        name = str(data.get("name") or "").strip()
+        label = str(data.get("label") or "").strip()
+        pending = False
+        if kind in {"image", "text"} and not isinstance(data.get("content"), str):
+            raise ValueError("请选择截图或粘贴文字。")
+        if len(name) > 80:
+            raise ValueError("会话名称过长。")
+        if kind == "text":
+            raw = str(data.get("content", "")).strip()
+            if not name or not raw:
+                raise ValueError("请填写会话名称和粘贴的正文。")
+        else:
+            with tempfile.TemporaryDirectory(prefix="wsa-import-") as folder:
+                file = Path(folder) / "frame.png"
+                if kind == "image":
+                    buf = base64.b64decode(data.get("content", ""), validate=True)
+                    if not buf or len(buf) > IMAGE_LIMIT:
+                        raise ValueError("每张图片须在 16 MB 以内。")
+                    file.write_bytes(buf)
+                else:
+                    window = frontmost_window_id()
+                    continuation = data.get("session")
+                    if continuation and (not self.session or self.session[0] != continuation
+                                         or window != self.session[1] or time.monotonic() > self.session[3]):
+                        raise CaptureError("窗口已变化或补采已结束，请重新开始。")
+                    capture_screenshot(file, mode="window", backend="auto", window_id=window)
+                raw = ocr_image(file)
+                if kind != "image":
+                    layout = split_window(raw.observations)
+                    pending = not layout and uncertain_window(raw.observations)
+                    if (not layout and not pending) or (layout and not layout.body):
+                        raise CaptureError("未识别出聊天区域，请打开具体聊天或改用导入截图。")
+                    if frontmost_window_id() != window:
+                        raise CaptureError("目标窗口已改变，本次未保存。")
+                    name = PENDING if pending else layout.title
+                    if continuation and not pending and self.session[2] != name:
+                        raise CaptureError("会话已切换，已停止补采。")
+                    if pending:
+                        self.session = None
+                    if kind == "history" and not continuation and not pending:
+                        self.session = (secrets.token_urlsafe(24), window, name, time.monotonic()+300)
+        if kind == "image" and label and not name:
+            layout = split_window(raw.observations)
+            name = layout.title if layout else ""
+        if label and not pending:
+            if not name:
+                raise ValueError("请填写会话名称后再添加区分备注。")
+            name = tagged(name, label)
+        saved = ingest_capture(self.paths[0], raw_text=str(raw), contact_hint=name or None,
+                               message_at=(data.get("message_at") or None) if kind=="text" else None,
+                               distinct=kind=="text" and data.get("distinct") is True,
+                               observations=getattr(raw, "observations", None),
+                               source="dashboard-" + kind, interaction_at=None)
+        return dict(name=_display(saved.contact_name), inserted=saved.inserted, id=saved.capture_id,
+                    pending=saved.pending, session=self.session[0] if kind == "history" and not saved.pending else None)

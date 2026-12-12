@@ -1,0 +1,109 @@
+"""Split visible WeChat evidence before assigning it to a conversation."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Sequence
+
+from .observations import OCRObservation
+from .parser import TIME_RE, is_noise_line
+
+
+@dataclass(frozen=True)
+class Layout:
+    title: str
+    body: tuple[OCRObservation, ...]
+    sidebar: tuple[OCRObservation, ...] = ()
+    history: bool = False
+
+    @property
+    def transcript(self) -> str:
+        return "\n".join(row.text for row in self.body)
+
+
+def clean_title(value: str | None) -> str | None:
+    title = re.sub(r"^[\s『「《〈【\[]+|[\s』」》〉】\]]+$", "", (value or "").strip()).strip()
+    if not title or len(title) > 60 or title in {"微信会话列表", "聊天列表", "会话列表", "WeChat", "微信"}:
+        return None
+    if is_noise_line(title) or TIME_RE.match(title) or not re.search(r"[\w\u3400-\u9fff]", title):
+        return None
+    return title
+
+
+def split_window(rows: Sequence[OCRObservation]) -> Layout | None:
+    """Vision uses lower-left coordinates. Only separate a supported layout."""
+    boxes = [(row, row.bbox) for row in rows if row.bbox]
+    if not boxes:
+        return None
+    history = next((r for r, (x, y, _, _) in boxes
+                    if x < .2 and y > .87 and r.text.endswith("聊天记录")), None)
+    if history:
+        return Layout(history.text, tuple(r for r, (_, y, _, _) in boxes
+                                          if y < history.bbox_y - .018), history=True)
+    headers = [(y, x, r) for r, (x, y, _, _) in boxes
+               if .16 <= x <= .75 and y >= .94 and clean_title(r.text)]
+    has_search = any(x < .20 and y > .91 and ("搜索" in r.text or r.text.casefold().endswith("search")) for r, (x, y, _, _) in boxes)
+    if not headers:
+        return None
+    # A small unread indicator sometimes sits left of the title on the same line.
+    top, left, header = min(headers, key=lambda h: (h[1] < .20 and len(h[2].text) == 1, h[1], -h[0]))
+    # Require the search control as a second anchor before assigning a window.
+    boundary = left - .012
+    sidebar = tuple(r for r, (x, y, _, _) in boxes if x < boundary and y < .94)
+    if not has_search:
+        return None
+    body = tuple(r for r, (x, y, _, _) in boxes
+                 if x >= boundary and y < top - .022 and r.role not in {"AXButton", "AXTextField"})
+    return Layout(clean_title(header.text) or "", body, sidebar)
+
+
+def sidebar_titles(layout: Layout) -> tuple[str, ...]:
+    """Pair aligned title / preview rows. These are labels, never identities."""
+    result = []
+    for i, row in enumerate(layout.sidebar):
+        for later in layout.sidebar[i + 1:]:
+            gap = row.bbox_y - later.bbox_y
+            if gap > .036:
+                break
+            if .009 < gap < .032 and abs(row.bbox_x - later.bbox_x) < .009:
+                name = clean_title(re.sub(r"\s*\d{1,2}[:：]\d{2}\s*$", "", row.text))
+                if name and not name.isnumeric() and not re.search(r"[:：]|^\[", name):
+                    result.append(name)
+                break
+    return tuple(dict.fromkeys(result))
+
+
+PENDING = "待确认会话"
+UNASSIGNED = frozenset({PENDING, "微信会话列表", "会话列表", "聊天列表", "未知联系人", "微信", "WeChat"})
+
+
+def uncertain_window(rows: Sequence[OCRObservation]) -> bool:
+    """A two-column screen without its anchors must not become a transcript."""
+    boxes = [(r.text, r.bbox_x, r.bbox_y) for r in rows if r.bbox]
+    left = [(t, x, y) for t, x, y in boxes if x < .17]
+    right = [(t, x, y) for t, x, y in boxes if x >= .19]
+    search = any(y > .91 and ("搜索" in t or t.lower().endswith("search")) for t, x, y in left)
+    return bool(search or (left and right and (
+        any(y >= .93 for _, _, y in right) or
+        len(left) >= 3 and any(x >= .26 for _, x, y in right)
+    )))
+
+
+def history_messages(layout: Layout):
+    """Only return complete timestamp/sender pairs. Preserve the source screen."""
+    if not layout.history:
+        return
+    # An incomplete date still ends the previous speaker's block.
+    stamps = [r for r in layout.body if r.bbox_x > .58 and re.search(r"\d{1,2}[:：]\d{2}", r.text)]
+    stamps.sort(key=lambda r: -r.bbox_y)
+    for i, stamp in enumerate(stamps):
+        if not re.fullmatch(r"\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?", stamp.text.strip()):
+            continue
+        names = [r.text for r in layout.body if .08 < r.bbox_x < .40 and
+                 abs(r.bbox_y - stamp.bbox_y) < .010]
+        if len(names) != 1:
+            continue
+        floor = stamps[i+1].bbox_y + .011 if i+1 < len(stamps) else -1
+        lines = [r.text for r in layout.body if r.bbox_x > .095 and floor < r.bbox_y < stamp.bbox_y - .011]
+        if lines:
+            yield stamp.text, names[0], "\n".join(lines)

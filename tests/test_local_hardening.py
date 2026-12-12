@@ -50,6 +50,7 @@ class DataPermissionTests(unittest.TestCase):
             )
             out = root / "export" / "local-data.json"
             out.parent.mkdir(parents=True)
+            out.parent.chmod(0o750)  # deterministic even under umask 077
             user_dir_mode = _mode(out.parent)
 
             export_local_data(db_path, out_path=out)
@@ -77,8 +78,10 @@ class DirectoryPermissionTests(unittest.TestCase):
             self.assertEqual(existing_mode, _mode(ensure_output_directory(existing)))
 
             created = root / "fresh" / "nested"
+            reference = root / "reference"
+            reference.mkdir()
             ensure_output_directory(created)
-            self.assertNotEqual(DATA_DIR_MODE, _mode(created))
+            self.assertEqual(_mode(reference), _mode(created))
 
             secure_directory(root / "wsa-data")
             self.assertEqual(DATA_DIR_MODE, _mode(root / "wsa-data"))
