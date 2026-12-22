@@ -2,6 +2,11 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 1.7.1 - Unreleased
+
+- Require a nearby first-person action, exclude descriptions and nominal phrases, and recognize short promises after conversational openers.
+- Deduplicate repeated clauses within a single observation block. Preserve independent messages, manual review and unknown assignees.
+
 ## 1.7.0 - Unreleased
 
 - Add evidence-backed commitment candidates, responsibility review, editable due dates and manual completion hints.

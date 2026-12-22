@@ -1,7 +1,6 @@
 """Evidence-backed promises. Extraction never creates an active task or sends messages."""
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, timedelta
 import hashlib
@@ -25,8 +24,8 @@ TRANSITIONS = {
 CONFIRMATION = "update local commitment"
 DATE = re.compile(r"(?<!\d)(?:(\d{4})[年./-])?(\d{1,2})[月./-](\d{1,2})日?(?!\d)")
 WEEK = re.compile(r"(下|本|这)?(?:周|星期)([一二三四五六日天])")
-ACTION = re.compile(r"发给|发送|发你|给你发|提交|交付|回复|答复|确认|整理|安排|跟进|联系|提供|完成|交给|寄给|转给|给你|给您|补发|付款|归还|处理|准备")
-EXCLUDE = re.compile(r"[?？]|没有|没收到|还没|暂不|不打算|不方便|不负责|请你|需要你|希望你|收到你|等你|能否|可否|能不能|是不是|可以吗|是否|如果|也许|可能|尽量|不一定|不用|不必|不再|不想|不能|不会|没法|无法|取消|别发|已经|发了|发过|好了|说过|转述|引用|[「“>]")
+ACTION = re.compile(r"建群|拉群|发给|发送|发你|发您|给你发|提交|交付|回复|答复|确认|整理|安排|跟进|联系|提供|完成|交给|寄给|转给|补发|付款|归还|处理|准备")
+EXCLUDE = re.compile(r"[?？]|没有|没收到|还没|暂不|不打算|不方便|不负责|请你|需要你|希望你|收到你|等你|能否|可否|能不能|是不是|可以吗|是否|如果|假如|也许|可能|尽量|不一定|不用|不必|不再|不想|不能|不会|没法|无法|取消|别发|已经|发了|发过|好了|说过|转述|引用|[「“>]")
 FINISHED = re.compile(r"已(?:经)?.{0,12}(?:发|提交|完成|交付|寄|回复|处理|确认)|发给你了|发你了|交付了|提交了|办好了|处理好了")
 OBJECTS = re.compile(r"方案|合同|报价|材料|资料|报表|清单|文档|样品|发票|报告|预算|文件|订单|款项|简历|链接|数据|设计稿|计划书")
 
@@ -63,16 +62,36 @@ def due_date(text, event):
     return None
 
 
+# Require an action closely tied to the speaker, not an action anywhere
+# in a product description, offer, quotation or request.
+PLEDGE = re.compile(
+    r"(?:^|[，,、：:\s])(?P<phrase>(?:(?:稍等|稍后|等会儿?|一会儿?|马上|晚点|明天|后天|今天|今晚|回头)\s*)?"
+    r"(?:由我|我们?)(?!的|们的|喜欢|觉得|认为|很|建议|可以|想|希望|知道|收到|发现|说|之前|刚才|记得)"
+    r"(?:这边)?(?:会|来|负责|保证|答应|一定|打算|承诺|将|再|给你|给您|先|帮你|帮您|把|就|去|尽快|稍后|马上|晚点|明天|后天|今天|今晚|回头|下周|本周|周|星期|[0-9]|"
+    r"(?=发给|发您|发你|提交|发送|联系|回复|确认|安排|跟进|处理|建群|拉群))[^，,]{0,80})"
+)
+
+
 def promises(text):
+    seen = set()
     for line in text.splitlines():
         for raw in re.split(r"[。；;！!]", line):
             clause = raw.strip()
             if not 4 <= len(clause) <= 220 or EXCLUDE.search(clause) or FINISHED.search(clause):
                 continue
-            if not ACTION.search(clause):
+            match = PLEDGE.search(clause)
+            if not match:
                 continue
-            if re.match(r"^(?:我[：:]\s*)?(?:我们?(?!的|们的)|由我)", clause):
-                yield clause
+            phrase = match["phrase"].strip()
+            action = ACTION.search(phrase)
+            if not action or action.start() > 25 or re.search(r"给[你您]的|发[你您]的|发过|可以|功能是|建议你|要不要", phrase):
+                continue
+            # A bare collective description does not commit a specific person.
+            if phrase.startswith("我们") and action.start() == 2:
+                continue
+            if phrase not in seen:
+                seen.add(phrase)
+                yield phrase
 
 
 def install(conn):
@@ -117,11 +136,11 @@ def sync(conn, capture_id):
         if name in UNASSIGNED or source.startswith("pending:"):
             continue
         event = when or interaction
-        seen = Counter()
         for clause in promises(body):
-            seen[clause] += 1
             # A repeated history screenshot may be additional evidence for the same task.
-            identity = [owner, when, speaker, occurrence, clause, seen[clause],
+            # Keep the original first-occurrence key so unchanged, previously
+            # confirmed evidence survives a duplicate ingest after upgrade.
+            identity = [owner, when, speaker, occurrence, clause, 1,
                         None if stamp else capture_id]
             digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
             conn.execute("""insert or ignore into commitments

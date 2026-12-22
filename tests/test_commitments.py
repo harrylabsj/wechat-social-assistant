@@ -57,6 +57,16 @@ class CommitmentsTests(unittest.TestCase):
                      "我已经发给你了","“我周五把方案发给你”","我可能明天提交文件","我的材料已发给你","我没有收到回复","我希望你明天提交材料","我们的小组安排"):
             self.assertEqual(list(promises(line)),[],line)
 
+    def test_adjacent_intent_not_product_description_or_nominal_phrase(self):
+        for text in ("我给你的出行建议", "我很喜欢这个工具，它能发送文件", "我可以提供折扣", "我们提供服务", "项目，大家确认，我们安排妥当",
+                     "我觉得这个软件能帮你整理资料", "我发给你的文件有问题", "假如有空我会提交文件"):
+            self.assertEqual(list(promises(text)), [], text)
+        self.assertEqual(list(promises("收到 好的 我会安排见面")), ["我会安排见面"])
+        self.assertEqual(list(promises("文件还在打包，稍后我发您")), ["稍后我发您"])
+        self.assertEqual(list(promises("我会建群\n附注\n我会建群")), ["我会建群"])
+        self.add("好的 我会建群")
+        self.assertEqual(list_tasks(self.db)["items"][0]["actor"],"unknown")
+
     def test_lifecycle_revision_checks_and_audit(self):
         self.add()
         with self.assertRaises(ValueError):
