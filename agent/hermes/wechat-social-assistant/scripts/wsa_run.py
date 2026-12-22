@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 
 READ_COMMANDS = {
+    "relationship",
     "status",
     "ui",
     "web",
@@ -79,10 +81,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"{command} requires --confirm because it can write local state or control a process")
 
     project_root = parsed.project_root or Path(__file__).resolve().parents[4]
-    return subprocess.call([sys.executable, "-m", "wsa.cli", *parsed.args], cwd=project_root)
+    env = dict(os.environ, WSA_AGENT_ID="hermes")
+    return subprocess.call([sys.executable, "-m", "wsa.cli", *parsed.args], cwd=project_root, env=env)
 
 
 def _requires_confirmation(command: str, args: list[str]) -> bool:
+    if command == "relationship":
+        return "update_handoff" in args[1:]
     if command in WRITE_COMMANDS:
         return True
     if command == "cockpit" and ("--dry-run" not in args[1:] or "--out" in args[1:]):

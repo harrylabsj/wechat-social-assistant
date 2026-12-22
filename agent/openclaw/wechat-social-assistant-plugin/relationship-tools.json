@@ -1,0 +1,129 @@
+[
+  {
+    "name": "wsa_local_model_status",
+    "mcpName": "local_model_status",
+    "description": "检查本地模型可用性，不发送联系人资料。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "rules",
+            "ollama",
+            "apple"
+          ]
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "wsa_prepare_followup",
+    "mcpName": "prepare_followup",
+    "description": "根据已核实的待办或下次交流计划生成只读跟进草稿。默认规则；用户要求本地润色时才选择模型。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "rules",
+            "ollama",
+            "apple"
+          ]
+        },
+        "tone": {
+          "type": "string",
+          "enum": [
+            "concise",
+            "warm",
+            "formal"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "wsa_list_handoffs",
+    "mcpName": "list_handoffs",
+    "description": "列出当前宿主发起或收到的本地协作和事件。",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "wsa_update_handoff",
+    "mcpName": "update_handoff",
+    "description": "用户明确同意后处理协作。create 需 name、assignee、request_id、context_key；后续需 job_id、revision；submit 还需 draft。accept 仅存入人工草稿箱。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "create",
+            "claim",
+            "submit",
+            "return",
+            "accept",
+            "cancel"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "assignee": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "context_key": {
+          "type": "string"
+        },
+        "job_id": {
+          "type": "integer"
+        },
+        "revision": {
+          "type": "integer"
+        },
+        "draft": {
+          "type": "string",
+          "maxLength": 220
+        },
+        "confirmed": {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        },
+        "confirmation_text": {
+          "type": "string",
+          "enum": [
+            "change relationship handoff"
+          ]
+        }
+      },
+      "required": [
+        "action",
+        "confirmed",
+        "confirmation_text"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

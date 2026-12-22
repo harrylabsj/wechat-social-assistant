@@ -1,6 +1,15 @@
 """Embedded local library view. No CDN, no external image or analytics requests."""
 
 LIBRARY_CSS = """
+#team{max-width:1060px;margin:auto}
+#team input,#team textarea,#team select{background:var(--bg);color:var(--text);font:inherit;padding:10px;border-radius:9px;border:1px solid var(--line);min-width:0}
+#team textarea{width:100%;line-height:1.65}
+#team .primary{background:var(--accent);color:#092823;font-weight:650}
+#teamNote{color:var(--warn);font-size:13px}
+#teamList{display:grid;gap:14px}
+#relName{flex:1;min-width:180px!important}
+#team .task-hint{overflow-wrap:anywhere}
+
 #today{max-width:1010px;margin:auto}
 #today input,#today textarea{font:inherit;color-scheme:dark;background:var(--bg);color:var(--text);border:1px solid var(--line);padding:9px;border-radius:8px}
 #today .brief-draft textarea{width:100%;margin:10px 0;line-height:1.6}
@@ -77,7 +86,21 @@ LIBRARY_CSS = """
 
 LIBRARY_HTML = """
 <nav class="library-nav"><button id="libraryTab" aria-pressed="true">查聊天记录</button>
-<button id="crmTab" aria-pressed="false">关系面板</button><button id="tasksTab" aria-pressed="false">承诺与待办</button><button id="todayTab" aria-pressed="false">今日简报</button></nav>
+<button id="crmTab" aria-pressed="false">关系面板</button><button id="tasksTab" aria-pressed="false">承诺与待办</button><button id="todayTab" aria-pressed="false">今日简报</button><button id="teamTab" aria-pressed="false">协作台</button></nav>
+<section id="team" hidden>
+<header><div><div id="teamActor" class="eyebrow">本机 · 协作</div><h1>关系协作台</h1></div><button id="teamRefresh">刷新任务</button></header>
+<section class="panel">
+<h2>准备跟进</h2>
+<p class="muted small">从确认过的待办或下次交流计划提取主题。可选本机模型润色规则底稿，不发送原始聊天、姓名或图片。</p>
+<form id="relForm" class="lib-tools">
+<input id="relName" aria-label="联系人完整名称" placeholder="联系人完整名称（含区分备注）" maxlength="80" required>
+<select id="relProvider" aria-label="改写方式"><option value="rules">规则草稿</option><option value="ollama">Ollama · 本机</option><option value="apple">Apple · 本机</option></select>
+<select id="relTone" aria-label="模型语气"><option value="concise">简洁自然</option><option value="warm">温和友好</option><option value="formal">正式礼貌</option></select>
+<button type="button" id="relCheck">检查可用性</button><button class="primary" type="submit">生成草稿</button>
+</form><div id="relResult" role="status"></div></section>
+<p id="teamNote" role="status"></p>
+<div class="lib-line"><h2>协作任务</h2><span class="muted small">仅同一资料库 · 验收后仍需人工发送</span></div>
+<div id="teamList"></div></section>
 <section id="today" hidden>
 <header><div><div id="briefDate" class="eyebrow">本机 · 主库</div><h1>今日简报</h1></div>
 <div class="lib-tools"><label>每日提示 <input id="briefAt" type="time"></label><button id="briefSet">保存时间</button><button id="briefOff">关闭提示</button><button id="briefRefresh">刷新简报</button></div></header>
@@ -281,7 +304,7 @@ $('libExport').onclick=async()=>{
 const status=msg=>$('intakeStatus').textContent=msg;
 function working(value){
  busy=value;cancelled=false;
- for(const id of ['once','historyBtn','liveLabel','openImages','importText','retry','importName','importLabel','messageAt','distinct','pasteBody','crmTab','tasksTab','todayTab'])$(id).disabled=value;
+ for(const id of ['once','historyBtn','liveLabel','openImages','importText','retry','importName','importLabel','messageAt','distinct','pasteBody','crmTab','tasksTab','todayTab','teamTab'])$(id).disabled=value;
  $('stopIntake').hidden=!value;
 }
 $('stopIntake').onclick=()=>{cancelled=true;status('正在停止，已提交的一屏可能仍会保存。');};
@@ -356,6 +379,10 @@ window.openMemory=async function(name){
     '最近互动 · '+(d.last_interaction_at?fmtTime(d.last_interaction_at):'暂无可靠时间'),'muted small'));
   if(d.do_not_contact)main.append(make('p','已设置不联系，暂停跟进建议。','task-hint'));
   else if(d.suggestion)main.append(make('p',d.suggestion,'task-hint'));
+  if(!d.do_not_contact&&d.suggestion){
+   const prepare=make('button','到协作台准备跟进','primary');
+   prepare.onclick=()=>{dialog.close();setPlanContact(d.name);};main.append(prepare);
+  }
   const section=label=>main.append(make('h3',label));
   const item=(label,content)=>{
    const box=make('div','','memory-row');box.append(make('div',label,'muted small'),make('p',content));main.append(box);return box;
@@ -589,11 +616,115 @@ $('briefReview').onclick=()=>goTasks('candidate');
 $('briefOpen').onclick=()=>goTasks('open');
 $('todayTab').onclick=()=>mode('today');
 
+const rel=(operation,params={})=>post('relationship',{operation,...params});
+const stages={assigned:'待认领',claimed:'撰写中',submitted:'待验收',accepted:'已入草稿箱',cancelled:'已撤销'};
+const labels={create:'发起协作',claim:'认领',submit:'提交审核',return:'退回修改',accept:'存入人工草稿箱',cancel:'撤销'};
+let planRequest=0,queueRequest=0;
+function setPlanContact(name){
+ $('relName').value=name;$('relResult').replaceChildren();planRequest++;mode('team');
+}
+async function mutate(data,message){
+ if(!confirm(labels[data.action]+'？\n'+message+'\n本操作不会发送微信。'))return;
+ const result=await rel('update_handoff',{...data,confirmed:true,confirmation_text:'change relationship handoff'});
+ await loadQueue('协作 #'+result.id+' · '+stages[result.state]);
+ return result;
+}
+function modelNote(d){
+ if(d.fallback_reason)return '本地模型未采用（'+d.fallback_reason+'），已保留规则草稿。';
+ return d.provider==='rules'?'规则草稿 · 仅供人工审核':'本机润色 · '+d.model+' · 请核实措辞';
+}
+function buttonIn(parent,title,fn){
+ const b=make('button',title);b.onclick=async()=>{
+  b.disabled=true;try{await fn();}catch(e){$('teamNote').textContent=e.message;}finally{b.disabled=false;}
+ };parent.append(b);return b;
+}
+$('relCheck').onclick=async()=>{
+ const provider=$('relProvider').value;
+ $('teamNote').textContent='检查中…';
+ try{
+  const d=await rel('local_model_status',{provider});
+  $('teamNote').textContent=d.available?'可用 · '+d.model:'当前不可用 · '+d.reason+'。可继续使用规则草稿。';
+ }catch(e){$('teamNote').textContent=e.message;}
+};
+$('relName').oninput=()=>{planRequest++;$('relResult').replaceChildren();};
+$('relForm').onsubmit=async e=>{
+ e.preventDefault();
+ const name=$('relName').value.trim(), provider=$('relProvider').value,tone=$('relTone').value;
+ const seq=++planRequest,box=$('relResult');
+ box.replaceChildren(make('p','正在核对跟进依据…','muted'));
+ try{
+  const d=await rel('prepare_followup',{name,provider,tone});
+  if(seq!==planRequest)return;
+  box.replaceChildren(make('h3',d.name+' · '+d.goal),make('p',(d.source==='task'?'已确认待办':'下次交流计划')+' #'+d.source_id+' · '+modelNote(d),'muted small'));
+  box.append(make('p',d.draft,'task-hint'));
+  const tools=make('div','','lib-tools'),to=make('input');
+  to.placeholder='接收方 Agent 标识';to.setAttribute('aria-label',to.placeholder);to.value='workbuddy';tools.append(to);
+  const request=crypto.randomUUID();
+  buttonIn(tools,'发起协作',async()=>{
+   const assignee=to.value.trim();
+   const done=await mutate({action:'create',name,assignee,context_key:d.context_key,request_id:request},
+      d.name+' → '+assignee+'\n接收方将看到联系人、依据编号和以下规则底稿：\n'+d.seed);
+   if(done)box.replaceChildren();
+  }).className='primary';
+  buttonIn(tools,'查看记忆卡片',()=>openMemory(name));box.append(tools);
+  box.append(make('p','分派只提供规则底稿。接收方可在本地改写再提交。','muted small'));
+ }catch(err){if(seq===planRequest)box.replaceChildren(make('p',err.message,'task-error'));}
+};
+function jobCard(job,agent){
+ const card=make('article','','task-card');
+ const row=make('div','','task-line');
+ row.append(make('span','#'+job.id,'muted'),make('strong',job.name),make('span',stages[job.state],'pill good'),
+            make('span',job.requester+' → '+job.assignee,'muted small'));
+ card.append(row,make('h2',job.goal));
+ if(job.stale)card.append(make('p','证据或联系设置已变化，请发起人撤销并重新核对。','task-error'));
+ if(job.draft||job.seed)card.append(make('p',job.draft||job.seed,'task-hint'));
+ const controls=make('div','','lib-tools');
+ function action(op,field){
+  return buttonIn(controls,labels[op],()=>mutate({action:op,job_id:job.id,revision:job.revision,...(field?{draft:field.value.trim()}:{})},
+   '#'+job.id+' · '+job.name+'\n'+(field?field.value:job.draft||job.goal)));
+ }
+ if(agent===job.assignee&&!job.stale){
+  if(job.state==='assigned')action('claim');
+  if(job.state==='claimed'){
+   const draft=make('textarea');draft.rows=3;draft.maxLength=220;draft.value=job.seed;draft.setAttribute('aria-label','协作草稿');
+   const note=make('p','','muted small');card.append(draft,note);
+   buttonIn(controls,'使用所选模型改写',async()=>{
+    const original=draft.value;
+    const d=await rel('prepare_followup',{name:job.name,provider:$('relProvider').value,tone:$('relTone').value});
+    if(d.source!==job.source||d.source_id!==job.source_id||draft.value!==original){note.textContent='内容已变化，请刷新后再核对。';return;}
+    if(!d.fallback_reason)draft.value=d.draft;
+    note.textContent=modelNote(d);
+   });
+   action('submit',draft).className='primary';
+  }
+ }
+ if(agent===job.requester){
+  if(job.state==='submitted'&&!job.stale){action('accept').className='primary';action('return');}
+  if(!['accepted','cancelled'].includes(job.state))action('cancel');
+ }
+ if(job.outreach_id)card.append(make('p','人工草稿 #'+job.outreach_id+' · 请在关系面板核对。','muted'));
+ const history=make('details');history.append(make('summary','处理记录 · '+job.events.length));
+ for(const ev of job.events)history.append(make('p',fmtTime(ev.at)+' · '+ev.agent+' · '+labels[ev.action]));
+ card.append(history,controls);return card;
+}
+async function loadQueue(message=''){
+ const seq=++queueRequest;
+ try{
+  const d=await rel('list_handoffs');
+  if(seq!==queueRequest)return;
+  $('teamActor').textContent='本地协作 · '+d.agent;$('teamNote').textContent=message;
+  $('teamList').replaceChildren(...d.items.map(j=>jobCard(j,d.agent)));
+  if(!d.items.length)$('teamList').append(make('p','尚无分配给你或由你发起的任务。','muted'));
+ }catch(e){$('teamNote').textContent=e.message;}
+}
+$('teamRefresh').onclick=()=>loadQueue();
+$('teamTab').onclick=()=>mode('team');
+
 function mode(name){
- for(const id of ['library','crm','tasks','today']){
+ for(const id of ['library','crm','tasks','today','team']){
   $(id).hidden=name!==id;$(id+'Tab').setAttribute('aria-pressed',String(name===id));
  }
- if(name==='today')loadDaily();else if(name==='crm')refresh();else if(name==='tasks')loadTasks();else load();
+ if(name==='team')loadQueue();else if(name==='today')loadDaily();else if(name==='crm')refresh();else if(name==='tasks')loadTasks();else load();
 }
 $('libraryTab').onclick=()=>mode('library');$('crmTab').onclick=()=>mode('crm');$('tasksTab').onclick=()=>mode('tasks');
 if(location.hash==='#today')mode('today');else load();

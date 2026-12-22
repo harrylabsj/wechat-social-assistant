@@ -35,10 +35,18 @@ class AgentAssetTests(unittest.TestCase):
         self.assertEqual(["./skills"], manifest["skills"])
         self.assertTrue((plugin_root / "skills" / "wechat-social-assistant" / "SKILL.md").exists())
 
+    def test_openclaw_relationship_contract_matches_the_application_service(self):
+        from wsa.service import tool_specs
+        base = ROOT / "agent/openclaw/wechat-social-assistant-plugin"
+        specs = json.loads((base / "relationship-tools.json").read_text())
+        self.assertEqual({r["mcpName"]: r["parameters"] for r in specs},
+                         {r["name"]: r["inputSchema"] for r in tool_specs()})
+
     def test_native_helpers_are_included_for_wheel_builds(self):
         native_root = ROOT / "wsa" / "native"
         for name in (
             "macos_ocr.swift",
+            "macos_local_model.swift",
             "macos_frontmost_app.swift",
             "macos_frontmost_window.swift",
             "macos_accessibility_probe.swift",

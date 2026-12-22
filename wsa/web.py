@@ -23,7 +23,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
-from . import commitments, memory_cards, proactive, retention, watch_service
+from . import retention, watch_service
+from .service import RelationshipService, AGENT_OPS
 from .connectors import connector_statuses
 from .identity import change, links
 from .library import Library, IMAGE_LIMIT
@@ -1158,6 +1159,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         super().__init__(address, handler)
         self.db_path = db_path
         self.library = Library(db_path, history)
+        self.relationships = RelationshipService.host(db_path)
         self.captures_dir = captures_dir
         self.log_file = log_file
         # Binding to loopback keeps other machines out; it does nothing about
@@ -1274,7 +1276,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not self._trusted_origin():
             self._send_error_json(403, "cross-origin request rejected")
             return
-        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity", "/api/tasks", "/api/memory", "/api/retention", "/api/today"}:
+        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity", "/api/tasks", "/api/memory", "/api/retention", "/api/today", "/api/relationship"}:
             self._send_error_json(404, "not found")
             return
         # A JSON content type cannot be produced by a CORS "simple request",
@@ -1305,27 +1307,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "invalid JSON body")
             return
         try:
-            if parsed.path == "/api/today":
+            service = self.server.relationships
+            if parsed.path == "/api/relationship":
+                operation = payload.pop("operation",None)
+                if operation not in AGENT_OPS:
+                    raise ValueError("未知的协作操作。")
+                result = service.call(operation,payload)
+            elif parsed.path == "/api/today":
                 db = self.server.db_path
                 if "brief_at" in payload:
                     if set(payload) != {"brief_at","confirmed","confirmation_text"}:
                         raise ValueError("只允许调整简报时间。")
-                    watch_service.control(db,"watch_config",payload)
+                    service.call("watch_config",payload)
                     payload = {}
-                result = proactive.dispatch(db,payload)
+                result = service.call("record_brief_feedback" if payload else "get_daily_brief",payload)
                 result["brief_at"] = watch_service._policy(db)["brief_at"]
             elif parsed.path == "/api/memory":
-                result = memory_cards.dispatch(self.server.db_path, payload)
+                result = service.call("update_memory_card" if "action" in payload else "get_memory_card",payload)
             elif parsed.path == "/api/retention":
                 db = self.server.db_path
                 if payload:
                     if set(payload) != {"retention_days", "confirmed", "confirmation_text"}:
                         raise ValueError("只允许修改原图保留天数。")
-                    watch_service.control(db, "watch_config", payload)
+                    service.call("watch_config",payload)
                 result = retention.sweep(db, watch_service._policy(db)["retention_days"])
             elif parsed.path == "/api/tasks":
                 operation = payload.pop("operation", "list")
-                result = commitments.dispatch(self.server.db_path, operation, payload)
+                if operation not in ("list","update"):
+                    raise ValueError("未知的待办操作。")
+                result = service.call("list_commitments" if operation=="list" else "update_commitment",payload)
             elif parsed.path == "/api/identity":
                 result = change(self.server.db_path, payload)
             elif parsed.path == "/api/library":

@@ -48,6 +48,16 @@ class OutreachDraft:
     updated_at: str
 
 
+def _insert_draft(conn, person_name, campaign, topic, draft_text, send_mode, timestamp):
+    """Share a caller-owned transaction with the handoff queue."""
+    return conn.execute(
+        """insert into outreach_drafts
+           (person_name,campaign,topic,draft_text,send_mode,status,note,created_at,updated_at)
+           values (?,?,?,?,?,'draft','',?,?)""",
+        (person_name,campaign,topic,draft_text,send_mode,timestamp,timestamp),
+    )
+
+
 def create_outreach_drafts(
     db_path: Path | str,
     *,
@@ -76,14 +86,7 @@ def create_outreach_drafts(
                 raise ValueError("each item needs person_name and draft_text")
             if send_mode not in SEND_MODES:
                 raise ValueError(f"send_mode must be one of {SEND_MODES}")
-            cursor = conn.execute(
-                """
-                insert into outreach_drafts
-                (person_name, campaign, topic, draft_text, send_mode, status, note, created_at, updated_at)
-                values (?, ?, ?, ?, ?, 'draft', '', ?, ?)
-                """,
-                (person_name, campaign, topic, draft_text, send_mode, timestamp, timestamp),
-            )
+            cursor = _insert_draft(conn, person_name, campaign, topic, draft_text, send_mode, timestamp)
             created.append(
                 OutreachDraft(
                     id=int(cursor.lastrowid),

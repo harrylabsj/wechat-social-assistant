@@ -12,7 +12,8 @@ import sqlite3
 import sys
 import time
 
-from . import commitments, memory_cards, proactive, retention, watch_service
+from . import commitments, proactive, retention, watch_service
+from .service import RelationshipService, AGENT_OPS
 from .audit import (
     build_audit_report,
     delete_contact_data,
@@ -188,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ingest error: {exc}", file=sys.stderr)
         return 2
     except (ValueError, OSError, sqlite3.Error) as exc:
-        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task", "memory-card", "screenshots", "today", "today-feedback"}:
+        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task", "memory-card", "screenshots", "today", "today-feedback", "relationship"}:
             raise
         print(f"操作失败。{exc}", file=sys.stderr)
         return 2
@@ -207,6 +208,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     init_cmd = sub.add_parser("init", help="Create the local SQLite database.")
     init_cmd.set_defaults(func=cmd_init)
+
+    rel = sub.add_parser("relationship", help="本地模型、跟进计划与多 Agent 协作。")
+    rel.add_argument("operation",choices=AGENT_OPS)
+    rel.add_argument("--json",default="{}",help="JSON 参数；传 - 从标准输入读取。")
+    rel.set_defaults(func=cmd_relationship)
 
     today = sub.add_parser("today", help="只读生成今日简报，每位联系人一项，最多三人。")
     today.set_defaults(func=cmd_today)
@@ -693,18 +699,27 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_relationship(args):
+    data = json.loads(sys.stdin.read() if args.json=="-" else args.json)
+    if not isinstance(data,dict):
+        raise ValueError("请传入 JSON 对象。")
+    result = RelationshipService.host(args.db).call(args.operation,data)
+    print(json.dumps(result,ensure_ascii=False,indent=2))
+    return 0
+
+
 def cmd_today(args):
     if args.command == "today":
-        result = proactive.daily(args.db)
+        result = RelationshipService.host(args.db).call("get_daily_brief")
     else:
-        result = proactive.respond(args.db,key=args.key,action=args.action,
-                                   confirmed=args.yes,confirmation_text=proactive.CONFIRM)
+        result = RelationshipService.host(args.db).call("record_brief_feedback",dict(key=args.key,action=args.action,
+                                   confirmed=args.yes,confirmation_text=proactive.CONFIRM))
     print(json.dumps(result,ensure_ascii=False,indent=2))
     return 0
 
 
 def cmd_memory_card(args):
-    print(json.dumps(memory_cards.card(args.db, args.name), ensure_ascii=False, indent=2))
+    print(json.dumps(RelationshipService.host(args.db).call("get_memory_card",{"name":args.name}), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -723,18 +738,17 @@ def cmd_screenshots(args):
 
 def cmd_tasks(args: argparse.Namespace) -> int:
     if args.command == "tasks":
-        result = commitments.list_tasks(args.db, status=args.status, query=args.query, page=args.page)
+        result = RelationshipService.host(args.db).call("list_commitments",dict(status=args.status,query=args.query,page=args.page))
     else:
-        result = commitments.update_task(args.db, task_id=args.task_id, action=args.action,
+        result = RelationshipService.host(args.db).call("update_commitment",dict(task_id=args.task_id, action=args.action,
             revision=args.revision, actor=args.actor, title=args.title, due=args.due,
-            confirmed=args.yes, confirmation_text=commitments.CONFIRMATION)
+            confirmed=args.yes, confirmation_text=commitments.CONFIRMATION))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
 def cmd_messages(args: argparse.Namespace) -> int:
-    from .library import search_messages
-    result = search_messages(args.db, args.query, month=args.month, page=args.page, sort=args.sort)
+    result = RelationshipService.host(args.db).call("search_messages", dict(query=args.query,month=args.month,page=args.page,sort=args.sort))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

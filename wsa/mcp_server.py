@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import commitments, memory_cards, proactive, watch_service
+from .service import RelationshipService, SHARED, tool_specs
 from .audit import audit_report_to_dict, build_audit_report, render_audit_report_markdown
 from .benchmark import benchmark_report_to_dict, run_perception_benchmark
 from .cli import (
@@ -109,7 +110,7 @@ from .web import build_crm_view, save_contact_meta
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-SERVER_VERSION = "1.9.0"
+SERVER_VERSION = "2.0.0"
 SERVER_SCHEMA_VERSION = "1.4.0"
 MCP_CAPABILITIES = (
     "read_relationship_memory",
@@ -127,6 +128,8 @@ MCP_CAPABILITIES = (
     "confirmed_local_writes",
     "path_policy",
     "managed_wechat_watch",
+    "local_drafting",
+    "agent_handoffs",
 )
 
 MCP_TOOLS = [
@@ -462,6 +465,7 @@ MCP_TOOLS = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     },
+    *tool_specs(),
     {
         "name":"get_daily_brief",
         "description":"今日简报，按优先级返回最多三人的行动建议、证据和待审核草稿。不会发送消息。",
@@ -934,24 +938,9 @@ def _handle_tool_call(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("tools/call requires a tool name")
     if not isinstance(arguments, dict):
         raise ValueError("tools/call arguments must be an object")
-    if name in {"get_daily_brief","record_brief_feedback"}:
-        if (name == "get_daily_brief") != (not arguments):
-            raise ValueError("简报工具与参数不匹配。")
-        result = proactive.dispatch(_db_path({}), arguments)
-        return _tool_result(json.dumps(result,ensure_ascii=False), result)
-    if name in {"get_memory_card","update_memory_card"}:
-        if (name=="get_memory_card") != (set(arguments)=={"name"}):
-            raise ValueError("记忆卡片操作与参数不匹配。")
-        result = memory_cards.dispatch(_db_path({}),arguments)
+    if name in SHARED:
+        result = RelationshipService.host(_db_path({})).call(name,arguments)
         return _tool_result(json.dumps(result,ensure_ascii=False),result)
-    if name in {"list_commitments","update_commitment"}:
-        operation = "list" if name == "list_commitments" else "update"
-        result = commitments.dispatch(_db_path({}), operation, arguments)
-        return _tool_result(json.dumps(result, ensure_ascii=False), result)
-    if name in watch_service.TOOLS:
-        # Bind to the host-selected database. No model-supplied paths or process IDs.
-        payload = watch_service.control(_db_path({}), name, arguments)
-        return _tool_result(json.dumps(payload, ensure_ascii=False), payload)
     handlers = {
         "get_status": _tool_get_status,
         "get_audit_report": _tool_get_audit_report,
@@ -1701,12 +1690,11 @@ def _tool_record_feedback(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_search_messages(arguments):
-    from .library import search_messages
     query = arguments.get("query")
     if not isinstance(query, str) or not query.strip():
         raise ValueError("请提供具体的消息关键词。")
-    result = search_messages(_db_path(arguments), query, page=arguments.get("page", 1),
-                             month=arguments.get("month", ""))
+    result = RelationshipService.host(_db_path(arguments)).call("search_messages",
+        dict(query=query,page=arguments.get("page",1),month=arguments.get("month","")))
     return _tool_result(json.dumps(result, ensure_ascii=False), result)
 
 

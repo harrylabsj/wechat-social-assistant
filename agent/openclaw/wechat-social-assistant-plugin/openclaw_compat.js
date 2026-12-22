@@ -50,6 +50,9 @@ export function runMcpTool({ pythonPath, projectRoot, dbPath, allowedRoot, toolN
     allowedRoot || (dbPath ? path.dirname(dbPath) : projectRoot),
   );
   const args = ['-m', 'wsa.mcp_server'];
+  const bound = RELATIONSHIP_TOOLS.some((tool) => tool.mcpName === toolName);
+  if (bound && dbPath) args.push('--db', dbPath);
+  const timeoutMs = ['local_model_status', 'prepare_followup'].includes(toolName) ? 180000 : MCP_TIMEOUT_MS;
   const payload = {
     jsonrpc: '2.0',
     id: 1,
@@ -58,7 +61,7 @@ export function runMcpTool({ pythonPath, projectRoot, dbPath, allowedRoot, toolN
       name: toolName,
       arguments: {
         ...(input || {}),
-        ...(dbPath && !(input || {}).db_path ? { db_path: dbPath } : {}),
+        ...(!bound && dbPath && !(input || {}).db_path ? { db_path: dbPath } : {}),
       },
     },
   };
@@ -68,6 +71,7 @@ export function runMcpTool({ pythonPath, projectRoot, dbPath, allowedRoot, toolN
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,
+        WSA_AGENT_ID: 'openclaw',
         WSA_MCP_ENFORCE_PATHS: '1',
         WSA_ALLOWED_ROOT: trustedRoot,
       },
@@ -83,8 +87,8 @@ export function runMcpTool({ pythonPath, projectRoot, dbPath, allowedRoot, toolN
     };
     const timeout = setTimeout(() => {
       child.kill('SIGTERM');
-      finish(reject, new Error(`wsa MCP call timed out after ${MCP_TIMEOUT_MS}ms`));
-    }, MCP_TIMEOUT_MS);
+      finish(reject, new Error(`wsa MCP call timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
@@ -148,7 +152,12 @@ function toolSpec(api, spec, mcpName) {
   };
 }
 
+const RELATIONSHIP_TOOLS = JSON.parse(
+  fs.readFileSync(new URL('./relationship-tools.json', import.meta.url), 'utf8'),
+);
+
 const READ_TOOLS = [
+  ...RELATIONSHIP_TOOLS.filter((tool) => tool.mcpName !== 'update_handoff'),
   {
     name: 'wsa_privacy_policy', mcpName: 'get_privacy_policy', description: 'Read local retention, redaction, and backup policy.',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
@@ -257,6 +266,7 @@ const READ_TOOLS = [
 ];
 
 const WRITE_TOOLS = [
+  ...RELATIONSHIP_TOOLS.filter((tool) => tool.mcpName === 'update_handoff'),
   {
     name: 'wsa_purge_expired_captures', mcpName: 'purge_expired_captures', description: 'Preview or purge expired local captures after confirmation.',
     parameters: {

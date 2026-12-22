@@ -14,6 +14,7 @@ const CONFIG_SCHEMA = {
 };
 
 const WRITE_TOOL_NAMES = new Set([
+  'wsa_update_handoff',
   'wsa_record_feedback',
   'wsa_confirm_relationship_candidate',
   'wsa_record_ocr_review',

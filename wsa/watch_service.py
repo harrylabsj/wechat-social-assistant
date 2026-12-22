@@ -373,21 +373,17 @@ def run(db, log):
 def main():
     """JSON-only local WorkBuddy bridge. The installer pins the database."""
     import argparse
+    from .service import RelationshipService, SHARED
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, required=True)
-    parser.add_argument("tool", choices=[*TOOLS, "get_daily_brief", "record_brief_feedback"])
+    parser.add_argument("tool", choices=SHARED)
     parser.add_argument("arguments", nargs="?", default="{}")
     args = parser.parse_args()
     try:
         arguments = json.loads(args.arguments)
         if not isinstance(arguments, dict):
             raise ValueError("参数必须是 JSON 对象")
-        if args.tool in TOOLS:
-            result = control(args.db, args.tool, arguments)
-        else:
-            if (args.tool == "get_daily_brief") != (not arguments):
-                raise ValueError("简报参数不匹配。")
-            result = proactive.dispatch(args.db, arguments)
+        result = RelationshipService(args.db.resolve(),"workbuddy").call(args.tool,arguments)
         print(json.dumps({"ok": True, "data": result}, ensure_ascii=False))
         return 0
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:

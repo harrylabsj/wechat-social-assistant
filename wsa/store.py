@@ -271,6 +271,33 @@ create table if not exists brief_feedback(
     check((task_id is not null)+(memory_id is not null)+(capture_id is not null)=1)
 );
 
+-- Scoped to one database. Agents exchange suggestions, never execution rights.
+create table if not exists relationship_jobs (
+    id integer primary key autoincrement,
+    owner_id integer not null references people(id) on delete cascade,
+    requester text not null, assignee text not null, request_id text not null,
+    context_key text not null, goal text not null, state text not null,
+    task_id integer references commitments(id) on delete cascade,
+    memory_id integer references contact_memories(id) on delete cascade,
+    draft text, outreach_id integer references outreach_drafts(id) on delete set null,
+    revision integer not null default 0, updated_at text not null,
+    unique(requester,request_id), check(requester!=assignee),
+    check((task_id is not null)+(memory_id is not null)=1)
+);
+create index if not exists relationship_assigned on relationship_jobs(assignee,state);
+create unique index if not exists relationship_active on relationship_jobs(owner_id,context_key)
+    where state in ('assigned','claimed','submitted');
+create trigger if not exists remove_linked_unapproved_draft after delete on relationship_jobs
+    when old.outreach_id is not null begin
+    delete from outreach_drafts where id=old.outreach_id and status='draft' and campaign='协作草稿';
+end;
+create table if not exists relationship_events (
+    id integer primary key autoincrement,
+    job_id integer not null references relationship_jobs(id) on delete cascade,
+    revision integer not null, agent text not null, action text not null, at text not null,
+    unique(job_id,revision)
+);
+
 create index if not exists idx_people_last_interaction
 on people(last_interaction_at);
 

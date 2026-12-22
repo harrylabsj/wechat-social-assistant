@@ -1,7 +1,7 @@
 {
   "id": "wechat-social-assistant",
   "name": "WeChat Social Assistant",
-  "version": "1.4.0",
+  "version": "2.0.0",
   "description": "OpenClaw native bridge to the local-first WeChat Social Assistant MCP server.",
   "skills": [
     "./skills"
@@ -38,6 +38,10 @@
   },
   "contracts": {
     "tools": [
+      "wsa_local_model_status",
+      "wsa_prepare_followup",
+      "wsa_list_handoffs",
+      "wsa_update_handoff",
       "wsa_connector_status",
       "wsa_perception_diagnostics",
       "wsa_capture_preview",
@@ -67,6 +71,7 @@
     ]
   },
   "toolMetadata": {
+    "wsa_update_handoff": {"optional": true},
     "wsa_record_feedback": {
       "optional": true
     },

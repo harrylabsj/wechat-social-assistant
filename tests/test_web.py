@@ -264,7 +264,7 @@ class WebDashboardTests(unittest.TestCase):
                     return json.load(response)
 
             try:
-                for route in ("intake", "library", "identity", "memory", "retention", "today"):
+                for route in ("intake", "library", "identity", "memory", "retention", "today", "relationship"):
                     with self.assertRaises(HTTPError) as err:
                         call(route, {}, "")
                     self.assertEqual(err.exception.code, 403)
@@ -289,6 +289,11 @@ class WebDashboardTests(unittest.TestCase):
                 call("memory",dict(name="测试甲",action="add",category="progress",content="样本已更新",
                      capture_id=after["id"],confirmed=True,confirmation_text="update contact memory"),server.csrf_token)
                 self.assertEqual(call("memory",{"name":"测试甲"},server.csrf_token)["confirmed"][0]["content"],"样本已更新")
+                self.assertEqual(call("relationship", {"operation":"list_handoffs"}, server.csrf_token)["items"], [])
+                with self.assertRaises(HTTPError) as forbidden:
+                    call("relationship", {"operation":"watch_start"},server.csrf_token)
+                self.assertEqual(forbidden.exception.code,400)
+                forbidden.exception.close()
                 self.assertEqual(call("today",{},server.csrf_token)["brief_at"],"09:00")
                 self.assertEqual(call("today",dict(brief_at="08:30",confirmed=True,
                                  confirmation_text="watch config"),server.csrf_token)["brief_at"],"08:30")

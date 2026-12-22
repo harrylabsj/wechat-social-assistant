@@ -2,6 +2,13 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 2.0.0 - Unreleased
+
+- Share core relationship operations across CLI, HTTP, MCP and WorkBuddy.
+- Add optional local drafting via Ollama and Apple Foundation Models, with fixed-template inputs and a rule fallback.
+- Add a local agent queue, revision checks, atomic draft acceptance, contact evidence checks and audit history.
+- Add a collaboration screen and adapters for WorkBuddy, OpenClaw and Hermes. No automatic outbound messages.
+
 ## 1.9.0 - Unreleased
 
 - Exclude third-party reply reports and resolved questions. Show a quiet ready dot when a scheduled brief has no recommendations.

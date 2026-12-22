@@ -21,3 +21,7 @@ description: Review one local contact's context and prepare a factual, user-revi
 ## 长期记忆（连接器 1.8 起）
 
 使用 `get_memory_card` 查明确指定的完整私聊名称。先区分已确认记忆、已有资料、近期线索及过期信息。保持原联系人归属，群内同名不能作为私聊身份依据。若 `do_not_contact` 为真，不建议主动联系。只在用户明确确认内容、来源和有效期后使用 `update_memory_card`，传 `confirmed=true` 和 `confirmation_text="update contact memory"`。编辑、归档、恢复和移除还需记忆编号、原归属和当前 revision。禁止从未核实的聊天自动写入长期事实。
+
+## 本地协作（2.0 起）
+
+先查 `list_handoffs` 确认当前宿主和任务状态。用 `prepare_followup` 预览规则底稿，用户明确要求本地润色时才选择 ollama 或 apple。用户授权的每一步协作用 `update_handoff`，带 confirmed=true 与 confirmation_text="change relationship handoff"。发起时传 name、context_key、assignee、唯一 request_id。后续传 job_id 与最新 revision。接收方可 claim、submit（附 draft），发起方可 return、accept、cancel。accept 只保存人工草稿。证据已变时请撤销并重新核对，绝不自动发送。
