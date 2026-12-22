@@ -192,6 +192,7 @@ def _start(db):
         raise ValueError("后台采集需要 macOS")
     job = _job(db)
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "PATH") if k in os.environ}
+    env["WSA_INTERACTION_MODE"] = os.environ.get("WSA_INTERACTION_MODE", "workbuddy")
     child = subprocess.Popen(job["ProgramArguments"] + ["--service"], cwd=job["WorkingDirectory"], env=env,
                              start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, umask=0o077)
@@ -310,9 +311,12 @@ def run(db, log):
     last_check = last_frame = float("-inf")
     policy = _policy(db)
 
-    reminder = proactive.BriefReminder(db, log)
+    in_workbuddy = os.environ.get("WSA_INTERACTION_MODE","workbuddy") == "workbuddy"
+    reminder = None if in_workbuddy else proactive.BriefReminder(db, log)
 
     def menu_action(name):
+        if in_workbuddy:
+            return
         if name == "open_brief":
             try:
                 reminder.open(menu)
@@ -322,7 +326,7 @@ def run(db, log):
         control(db, name, {"confirmed": True, "confirmation_text": name.replace("_", " ")})
 
     cleanup = retention.DailyCleanup(db, log)
-    menu = WatchMenu(menu_action, log)
+    menu = WatchMenu(menu_action, log, status_only=in_workbuddy)
     _write(db, "service", info)
     try:
         log("start", "managed foreground WeChat watch")
@@ -332,7 +336,8 @@ def run(db, log):
                 return 0
             cleanup.tick()
             phase = _phase(current, datetime.now())
-            reminder.tick(menu,current["brief_at"],paused=phase=="paused")
+            if reminder is not None:
+                reminder.tick(menu,current["brief_at"],paused=phase=="paused")
             failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "cancelled"}
             menu.update("error" if failure and phase == "running" else phase)
             now = time.monotonic()
@@ -364,30 +369,35 @@ def run(db, log):
                     log("error", type(exc).__name__)
             time.sleep(.5)
     finally:
-        reminder.close()
+        if reminder is not None:
+            reminder.close()
         menu.close()
         _file(db, "service").unlink(missing_ok=True)
         log("stop", "managed watch stopped")
 
 
-def main():
+def main(argv=None):
     """JSON-only local WorkBuddy bridge. The installer pins the database."""
     import argparse
-    from .service import RelationshipService, SHARED
+    from . import workbuddy
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, required=True)
-    parser.add_argument("tool", choices=SHARED)
+    parser.add_argument("tool", choices=workbuddy.OPERATIONS)
     parser.add_argument("arguments", nargs="?", default="{}")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
-        arguments = json.loads(args.arguments)
+        raw = sys.stdin.read(65537) if args.arguments == "-" else args.arguments
+        if len(raw)>65536:
+            raise ValueError("请求内容过长。")
+        arguments = json.loads(raw)
         if not isinstance(arguments, dict):
             raise ValueError("参数必须是 JSON 对象")
-        result = RelationshipService(args.db.resolve(),"workbuddy").call(args.tool,arguments)
+        result = workbuddy.call(args.db,args.tool,arguments)
         print(json.dumps({"ok": True, "data": result}, ensure_ascii=False))
         return 0
-    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+    except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        message = str(exc) if isinstance(exc,ValueError) else "本地服务操作失败，请在 WorkBuddy 中查询服务状态。"
+        print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
         return 2
 
 

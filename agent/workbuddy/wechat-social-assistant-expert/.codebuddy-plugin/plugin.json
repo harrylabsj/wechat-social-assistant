@@ -40,7 +40,7 @@
   "quickPrompts": [
     {"zh": "看看今天有哪些人值得跟进", "en": "Who is worth following up with today?"},
     {"zh": "查看我已确认的承诺和逾期待办", "en": "Review my confirmed commitments and overdue tasks"},
-    {"zh": "查看分配给我的协作草稿", "en": "Review my local draft handoffs"}
+    {"zh": "查看协作草稿，在这里审核", "en": "Review my local drafts in this conversation"}
   ],
   "dependencies": {
     "connectors": ["oc_a3f7d4a2da76c7cd"]

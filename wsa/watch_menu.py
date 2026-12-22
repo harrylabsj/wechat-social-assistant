@@ -8,7 +8,8 @@ from .ocr import BINARY_ROOT, CaptureError, _compile_swift, _needs_build
 
 
 class WatchMenu:
-    def __init__(self, on_command, log):
+    def __init__(self, on_command, log, *, status_only=False):
+        self.status_only = status_only
         self.on_command = on_command
         self.log = log
         self.closed = Event()
@@ -20,13 +21,14 @@ class WatchMenu:
 
     def _serve(self):
         source = Path(__file__).parent / "native" / "macos_watch_menu.swift"
-        binary = BINARY_ROOT / "macos_watch_menu_v19"
+        binary = BINARY_ROOT / "macos_watch_menu_v20"
         try:
             if _needs_build(source, binary):
                 _compile_swift(source, binary)
             if self.closed.is_set():
                 return
-            with subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            args = [str(binary)] + (["--status-only"] if self.status_only else [])
+            with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True) as proc:
                 self.process = proc
                 if self.closed.is_set():
@@ -36,7 +38,7 @@ class WatchMenu:
                     command = line.strip()
                     if self.closed.is_set():
                         break
-                    if command in {"watch_pause", "watch_resume", "watch_stop", "open_brief"}:
+                    if not self.status_only and command in {"watch_pause", "watch_resume", "watch_stop", "open_brief"}:
                         self.on_command(command)
         except (OSError, CaptureError, ValueError, subprocess.SubprocessError):
             self.log("error", "menu unavailable")

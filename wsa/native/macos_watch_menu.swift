@@ -34,7 +34,12 @@ menu.addItem(.separator())
 let pause = controls.add("暂停采集", "watch_pause")
 let resume = controls.add("恢复前台微信采集", "watch_resume")
 let stop = controls.add("停止本次服务", "watch_stop")
-item.menu = menu
+let statusOnly = CommandLine.arguments.contains("--status-only")
+if statusOnly {
+    item.button?.toolTip = "微信采集状态 · 请在 WorkBuddy 中管理"
+} else {
+    item.menu = menu
+}
 item.button?.title = "微信助手"
 DispatchQueue.global().async {
     while let line = readLine() {

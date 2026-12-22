@@ -4,6 +4,8 @@ All notable changes to WeChat Social Assistant are documented here.
 
 ## 2.0.0 - Unreleased
 
+- Keep user decisions in the WorkBuddy conversation. Add scoped search, draft review, a local writer role and content-free reminder responses. Background capture is status-only by default.
+
 - Share core relationship operations across CLI, HTTP, MCP and WorkBuddy.
 - Add optional local drafting via Ollama and Apple Foundation Models, with fixed-template inputs and a rule fallback.
 - Add a local agent queue, revision checks, atomic draft acceptance, contact evidence checks and audit history.

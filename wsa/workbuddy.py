@@ -1,0 +1,143 @@
+"""Conversation-only adapter. WorkBuddy owns the user interaction and scheduling."""
+from __future__ import annotations
+
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+
+from . import collaboration, local_model, outreach, retention, watch_service
+from .library import Library
+from .privacy import redact_payload
+from .service import RelationshipService, SHARED
+
+OPERATIONS = (*SHARED, "search_messages", "search_contacts", "search_transcripts",
+              "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
+              "add_transcript", "feedback")
+WRITER = "workbuddy-writer"
+CONFIRM_REVIEW = "prepare workbuddy review"
+
+
+def _confirm(payload, phrase):
+    if payload.pop("confirmed", None) is not True or payload.pop("confirmation_text", None) != phrase:
+        raise ValueError("需要用户明确同意当前变更。")
+
+
+def _search(db, operation, payload):
+    query = payload.get("query")
+    page = payload.get("page", 1)
+    if (set(payload) - {"query","page"} or not isinstance(query,str) or not query.strip()
+            or len(query)>120 or type(page) is not int or not 1<=page<=100000):
+        raise ValueError("请输入明确的查询词，页码从 1 开始。")
+    zone = {"search_messages":"消息", "search_transcripts":"正文", "search_contacts":"名称"}[operation]
+    start = (page-1)*5
+    result = Library(db).search(dict(zone=zone,query=query,page=start//40,sort="message"))
+    if result["sources"][0]["error"] not in ("","尚未采集"):
+        raise ValueError("资料库暂时无法读取。")
+    items=[]
+    for r in result["items"][start%40:start%40+5]:
+        body=r["body"]
+        pos=max(0,body.casefold().find(query.strip().casefold())-42)
+        items.append(dict(name=r["name"],capture_id=r["id"],captured_at=r["at"],
+                          speaker=r["speaker"],message_at=r["message_at"],excerpt=body[pos:pos+180]))
+    return dict(items=items,total=result["total"],page=page,more=start+5<result["total"])
+
+
+def _drafts(db, data):
+    if set(data)-{"name","status","page"} or data.get("status","draft") not in outreach.STATUSES:
+        raise ValueError("草稿查询参数无效。")
+    page=data.get("page",1)
+    name=data.get("name","")
+    if type(page) is not int or not 1<=page<=100000 or not isinstance(name,str):
+        raise ValueError("草稿查询参数无效。")
+    if not db.is_file():
+        return {"items":[],"more":False}
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+        c.row_factory=sqlite3.Row
+        c.execute("pragma trusted_schema=off")
+        rows=c.execute("""select id,person_name,draft_text,status,updated_at from outreach_drafts
+            where status=? and (?='' or person_name=?) order by updated_at desc,id desc limit 6 offset ?""",
+            (data.get("status","draft"),name,name,(page-1)*5)).fetchall()
+    return dict(items=[dict(r) for r in rows[:5]],more=len(rows)>5)
+
+
+def _writer_review(service, data):
+    """One user-authorized review request; only a generated result may be submitted."""
+    _confirm(data,CONFIRM_REVIEW)
+    if set(data)-{"name","request_id","context_key","tone","provider"} or not {"name","request_id","context_key"} <= set(data):
+        raise ValueError("请先核对联系人和跟进依据。")
+    worker=RelationshipService(service.db,WRITER)
+    approved=dict(confirmed=True,confirmation_text=collaboration.CONFIRM)
+    plan=worker.call("prepare_followup",{k:v for k,v in data.items() if k in ("name","tone","provider")})
+    if plan["context_key"]!=data["context_key"]:
+        raise ValueError("跟进依据已变化，请重新预览。")
+    job=service.call("update_handoff",dict(approved,action="create",assignee=WRITER,
+                name=data["name"],request_id=data["request_id"],context_key=plan["context_key"]))
+    if job["state"]=="assigned":
+        job=worker.call("update_handoff",dict(approved,action="claim",job_id=job["id"],revision=job["revision"]))
+    if job["state"]=="claimed":
+        job=worker.call("update_handoff",dict(approved,action="submit",job_id=job["id"],
+                        revision=job["revision"],draft=plan["draft"]))
+        return dict(job=job,draft=plan["draft"],provider=plan["provider"],
+                    fallback_reason=plan.get("fallback_reason"),requires_review=True)
+    # Retrying a finished action must never display a newly generated draft as the submitted one.
+    return dict(job=job,replayed=True,requires_review=job["state"]=="submitted")
+
+
+def call(db, operation, args):
+    if operation not in OPERATIONS or not isinstance(args,dict):
+        raise ValueError("不支持的 WorkBuddy 操作。")
+    db=Path(db).resolve()
+    service=RelationshipService(db,"workbuddy")
+    data=args.copy()
+    if {"db_path","db","agent","agent_id","requester","url","command","path"}.intersection(data):
+        raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
+    if operation in ("search_messages","search_contacts","search_transcripts"):
+        result=_search(db,operation,data)
+    elif operation=="get_reminder":
+        if data:
+            raise ValueError("提示无需参数。")
+        # A scheduled check must not send evidence, drafts or names to the host.
+        return {"message":"到了查看微信关系简报的时间。回复“查看今日简报”即可查看。"}
+    elif operation=="list_drafts":
+        result=_drafts(db,data)
+    elif operation=="update_draft":
+        _confirm(data,outreach.UPDATE_CONFIRMATION_TEXT)
+        if set(data)-{"draft_id","action","draft_text"} or data.get("action") not in ("edit","approve","dismiss") or type(data.get("draft_id")) is not int:
+            raise ValueError("只能编辑、批准或忽略草稿。")
+        if data["action"]=="edit":
+            data["draft_text"]=local_model.check_text(data.get("draft_text"))
+        elif "draft_text" in data:
+            raise ValueError("请单独确认编辑。")
+        updated=outreach.update_outreach_draft(db,**data,confirmed=True,confirmation_text=outreach.UPDATE_CONFIRMATION_TEXT)
+        result=dict(id=updated.id,status=updated.status,sent=False)
+    elif operation=="review_draft":
+        result=_writer_review(service,data)
+    elif operation=="retention_preview":
+        if data:
+            raise ValueError("仅允许预览当前清理策略。")
+        return retention.sweep(db,watch_service._policy(db)["retention_days"])
+    elif operation=="add_transcript":
+        _confirm(data,"save provided transcript")
+        if set(data)-{"name","content","message_at","label","distinct"} or not isinstance(data.get("name"),str):
+            raise ValueError("请提供联系人和本人选择的文字。")
+        result=Library(db).accept(dict(data,kind="text"))
+    elif operation=="feedback":
+        from .feedback import record_feedback
+        _confirm(data,"record local feedback")
+        if set(data)-{"person_name","action","until_at"} or not all(isinstance(data.get(k),str) for k in ("person_name","action")):
+            raise ValueError("联系人反馈参数无效。")
+        entry=record_feedback(db,**data)
+        return {"id":entry.id,"action":entry.action,"until_at":entry.until_at}
+    else:
+        if operation=="watch_config" and "brief_at" in data:
+            raise ValueError("请在 WorkBuddy 的定时任务中调整提醒，不修改菜单栏时间。")
+        if operation=="update_handoff" and data.get("assignee")==WRITER:
+            raise ValueError("本机撰稿请使用 review_draft。")
+        result=service.call(operation,data)
+        if operation in watch_service.TOOLS:
+            for key in ("database","captures_dir","pid","brief_at"):
+                result.pop(key,None)
+            result["reminder_channel"]="workbuddy"
+        if operation=="list_handoffs":
+            result["items"]=result["items"][:10]
+    return redact_payload(result)
