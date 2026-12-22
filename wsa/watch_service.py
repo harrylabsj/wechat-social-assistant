@@ -44,6 +44,21 @@ OPTIONS = {
     "brief_at": {"type":"string","description":"每日菜单栏简报提示，本地 HH:MM，默认 09:00，off 关闭。"},
     "hours": {"type": "string", "description": "本地 HH:MM-HH:MM，可跨午夜；all 为全天"},
 }
+
+WECHAT_APPS = ("WeChat", "微信")
+
+
+def frame_decision(*, app_name="WeChat", is_locked=False, keep_images=True,
+                   header_kind="private", sidebar_group=False):
+    """Pure capture/OCR gating policy: save image policy separate from body OCR."""
+    if is_locked or app_name not in WECHAT_APPS:
+        return dict(save_frame=False, body_ocr=False, label="no_frame")
+    if header_kind == "private":
+        label = "save_frame:right_pane_only" if sidebar_group else "save_frame:private"
+        return dict(save_frame=bool(keep_images), body_ocr=True, label=label)
+    return dict(save_frame=bool(keep_images), body_ocr=False, label="save_frame:no_body_ocr")
+
+
 MINUTES = {"type": "integer", "minimum": 1, "maximum": 10080}
 
 
@@ -191,7 +206,7 @@ def status(db):
             **{k: policy[k] for k in OPTIONS},
             **{k: info[k] for k in ("pid", "started", "inserted", "duplicates", "unchanged", "filtered",
                                      "saved_frames", "last_saved_at", "ocr_pending",
-                                     "errors", "last_result", "last_capture", "last_filter_reason", "last_filter_at") if k in info}}
+                                     "errors", "last_result", "last_capture", "last_filter_reason", "last_filter_at", "skip_reasons") if k in info}}
 
 
 def _start(db):
@@ -360,6 +375,9 @@ def _report(db, info, log, event):
     if reason:
         info["last_filter_reason"] = reason
         info["last_filter_at"] = now_iso()
+        reasons = dict(info.get("skip_reasons") or {})
+        reasons[reason] = int(reasons.get(reason, 0)) + 1
+        info["skip_reasons"] = reasons
     if result in {"inserted", "duplicates", "unchanged", "filtered"}:
         info[result] += 1
     if result in {"inserted", "duplicates"}:
@@ -373,8 +391,10 @@ def run(db, log):
     """Caller owns the same exclusive watch_registration as the interactive CLI."""
     db = Path(db).resolve()
     info = dict(pid=os.getpid(), session=secrets.token_hex(16), started=now_iso(),
-                saved_frames=0, ocr_pending=0, inserted=0, duplicates=0, unchanged=0, filtered=0, errors=0, last_result="starting")
+                saved_frames=0, ocr_pending=0, inserted=0, duplicates=0, unchanged=0, filtered=0, errors=0,
+                skip_reasons={}, last_result="starting")
     previous = None
+    last_skip_report = 0.0
     last_check = last_frame = float("-inf")
     policy = _policy(db)
 
@@ -429,8 +449,13 @@ def run(db, log):
             if phase == "running" and (now - last_check >= 3 or deadline_reached):
                 last_check = now
                 try:
-                    if frontmost_app_status().name not in {"WeChat", "微信"}:
+                    app_name = frontmost_app_status().name
+                    if app_name not in WECHAT_APPS:
                         previous = None
+                        reason = "screen_locked" if app_name in {"loginwindow", "ScreenSaverEngine", "screensaver"} else "background_app"
+                        if now - last_skip_report >= max(3, policy["interval_seconds"]):
+                            last_skip_report = now
+                            _report(db, info, log, "filtered:" + reason)
                     elif due:
                         last_frame = now
                         if policy["keep_images"]:

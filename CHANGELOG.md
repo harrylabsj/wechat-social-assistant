@@ -2,6 +2,16 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## v2.2.0 - 未发布（待验收）
+
+- 版本与迁移：服务与内置运行时升至 `2.2.0`，专家 `haina-wechat-social-expert` 版本 `2.2.0`；SQLite schema 升至 `9`，仅通过 WSA 显式迁移新增 `crm22_*` 增量表（消息元数据、来源映射、建议与证据、待办扩展元数据、幂等回执），只读目录与工作台绝不建表。通过 `capabilities` 能力标识区分新旧能力，旧 schema 8 库保留只读兼容。
+- 消息结构化（P0）：统一 `structuring.py` 分离文字、语音、图片、文件、贴图、引用与系统提示；媒体只展示占位与可靠元数据、不参与任务或标签提取；引用只对新回复提取。目录摘要与时间线使用同一过滤流；区分分段标记 `anchor_raw`/`time_anchor`、时间质量与 `message_at`（仅见时分或回看历史时不推断当天日期）；目录统计增加已确认活跃与互动时间未知人数。采集循环记录后台/锁屏等跳过原因计数。
+- 智能待办（P0）：`task_extract.py` 支持句中逗号委托、问句委托、单方承诺、条件句提示、双方约见（`joint` 与执行人 `followup_actor` 分离）与过期历史约见核对（`historical_review`）；`query_crm` tasks 支持 `assignee` 与 `joint` 交叉筛选；后续完成/改期只给 `lifecycle_hint`，不自动改状态；源删除/改判群聊后目录、任务、建议、简报与索引同步失效。
+- 档案与长期记忆（P1）：`profile_advisor.py` 支持 8 类主分类建议与自定义/未分类显示、长期标签与近期主题（`topic`）分离；已确认值与人工清空优先、同证据拒绝持久抑制、同名/多来源归属冲突提示并拒绝盲写。新增 `local_extract.py` 本地结构化模型适配器（默认 rules 离线运行；本机 ollama 白名单枚举与证据 ID 校验，超时/离线/错 JSON/注入/跨人证据/URL 参数均拒绝并降级 `MODEL_FALLBACK`）。
+- 对话预览确认闭环：新增 `list_crm_suggestions`、`preview_crm_changes`、`apply_crm_changes`。预览使用 HMAC 签名短期令牌（10 分钟、绑定受信会话 scope、不写用户库）；应用前整批预检版本与可见性，任一冲突整批回滚，`crm22_receipts` 保证跨进程 `request_id` 幂等。撤销通过预览生成逆变更并追加事件，不删除历史、不覆盖后续无关修改。
+- 两个只读工作台：专家 `/contacts` 窄屏列表/详情切换、四维统计、七类待办分组与交叉筛选、待办证据定位、返回保留筛选/滚动/焦点、六类异常区分提示；海东 `/api/contacts` HTTP 列表裁剪批量时间线与待办原文（详情按人取证），宽屏四维与待办分组升级，保持仅 GET 与非 GET 405，并透传能力标识做旧版降级。
+- 已知边界：真实盲测（30 人/50 事项/200 气泡）与真实前台权限/锁屏/审核环境 UI 实测需另行授权执行，不在离线合成测试结论内。
+
 ## 2.1.4 - Unreleased
 
 - Manage contact fields and batch tag/category changes in WorkBuddy with revision checks and per-field history.

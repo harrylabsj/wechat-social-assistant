@@ -1,20 +1,21 @@
 """WorkBuddy expert adapter. All domain operations use the installed WSA service."""
 from pathlib import Path
 from contextlib import closing
+import hashlib
 import json
 import sqlite3
 import sys
 
-VERSION = "2.1.5"
+VERSION = "2.2.0"
 READ = {
     "open_workbench",
-    "query_crm", "get_contact_profile",
+    "query_crm", "get_contact_profile", "list_crm_suggestions", "preview_crm_changes",
     "watch_status", "get_daily_brief", "get_memory_card", "list_commitments",
     "prepare_followup", "local_model_status", "list_handoffs", "list_drafts",
     "recent_messages", "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
-    "update_contact_profiles", "scan_crm_tasks",
+    "update_contact_profiles", "scan_crm_tasks", "apply_crm_changes",
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",
     "record_brief_feedback", "update_memory_card", "update_commitment", "review_draft",
     "update_handoff", "update_draft", "add_transcript", "feedback",
@@ -81,7 +82,7 @@ def locate():
     with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=3)) as c:
         c.execute("pragma query_only=on")
         c.execute("pragma trusted_schema=off")
-        if c.execute("select max(version) from schema_migrations").fetchone()[0] != 8:
+        if c.execute("select max(version) from schema_migrations").fetchone()[0] not in (8, 9):
             raise BindingError("主库结构不匹配，未执行升级或写入。")
         tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
         if not {"captures","people","library_documents","commitments","contact_memories"} <= tables:
@@ -153,8 +154,17 @@ def handle(argv):
     if name=="probe":
         if data:
             raise ValueError("探测不接受自定义参数。")
-        return {"install_state":state,"version":VERSION,"schema":8 if state=="ready" else None,
-                "channel":"workbuddy","shared_database":state=="ready" and db.parent.name!="workbuddy",
+        schema = None
+        caps = []
+        if state == "ready":
+            import sqlite3 as _sq
+            with closing(_sq.connect(db.as_uri()+"?mode=ro", uri=True, timeout=3)) as c:
+                schema = int(c.execute("select max(version) from schema_migrations").fetchone()[0])
+            from wsa import crm22 as _crm22
+            with closing(_sq.connect(db.as_uri()+"?mode=ro", uri=True, timeout=3)) as c:
+                caps = _crm22.capabilities(c)
+        return {"install_state":state,"version":VERSION,"schema":schema,
+                "capabilities":caps,"channel":"workbuddy","shared_database":state=="ready" and db.parent.name!="workbuddy",
                 "capture_supported":sys.platform=="darwin"}
     if state != "ready":
         raise BindingError("尚未初始化，请先检查资料状态。")
@@ -169,7 +179,12 @@ def handle(argv):
         visible = handle(["list_handoffs"])["items"]
         if not any(job["id"] == data.get("job_id") for job in visible):
             raise ValueError("请先核对当前对话可见的撰稿任务。")
-    result=workbuddy.call(db,name,data)
+    scope = hashlib.sha256(("haina-bridge\0" + str(db.resolve())).encode()).hexdigest()
+    scope_token = workbuddy.SESSION_SCOPE.set(scope)
+    try:
+        result = workbuddy.call(db,name,data)
+    finally:
+        workbuddy.SESSION_SCOPE.reset(scope_token)
     if name=="list_handoffs":
         result["items"]=[j for j in result["items"] if j["requester"]=="workbuddy" and j["assignee"]==workbuddy.WRITER]
     return result
@@ -182,6 +197,12 @@ def respond(argv):
         code, message = "BINDING_ERROR", str(exc)
     except UnsupportedOperation as exc:
         code, message = "UNKNOWN_OPERATION", str(exc)
+    except ValueError as exc:
+        code_name = getattr(exc, "code", None)
+        if code_name in ("INVALID", "CONFIRM_REQUIRED", "STALE", "PREVIEW_EXPIRED", "NOT_VISIBLE", "FORBIDDEN", "BUSY", "UNAVAILABLE", "MODEL_FALLBACK"):
+            return {"ok": False, "code": code_name, "error": str(exc) if isinstance(exc, ValueError) and str(exc) else "本次变更未写入。",
+                    "written": 0}
+        return {"ok": False, "code": "INVALID_ARGUMENT", "error": str(exc)}
     except PermissionError:
         code, message = "PERMISSION_DENIED", "系统拒绝访问所需文件，请检查本机访问权限。"
     except sqlite3.Error as exc:
@@ -191,9 +212,9 @@ def respond(argv):
             code, message = "DATABASE_ERROR", "无法完成资料库操作，请检查文件状态或稍后重试。"
     except json.JSONDecodeError:
         code, message = "INVALID_ARGUMENT", "标准输入需要合法的 JSON 对象。"
-    except (ValueError, TypeError, RecursionError) as exc:
+    except (TypeError, RecursionError) as exc:
         code = "INVALID_ARGUMENT"
-        message = str(exc) if isinstance(exc, ValueError) else "请检查输入参数和类型。"
+        message = "请检查输入参数和类型。"
     except (OSError, ImportError, RuntimeError):
         code, message = "SERVICE_UNAVAILABLE", "本机服务暂不可用，未切换到其他资料库。"
     return {"ok": False, "code": code, "error": message}

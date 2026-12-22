@@ -31,7 +31,7 @@ class DatabaseMigrationError(RuntimeError):
     """Raised when a database is newer than the running WSA schema."""
 
 _AUTO_INTERACTION = object()
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 PROFILE_SCHEMA = """
@@ -964,7 +964,7 @@ def _apply_schema_migrations(conn: sqlite3.Connection) -> None:
         raise DatabaseMigrationError(
             f"database schema version {current} is newer than supported {SCHEMA_VERSION}"
         )
-    from . import commitments
+    from . import commitments, crm22
     migrations = {
         1: _migration_v1_structured_ocr,
         2: _migration_v2_ocr_reviews,
@@ -974,6 +974,7 @@ def _apply_schema_migrations(conn: sqlite3.Connection) -> None:
         6: messages.install,
         7: commitments.install,
         8: _migration_v8_memory_cards,
+        9: crm22.install,
     }
     for version in range(current + 1, SCHEMA_VERSION + 1):
         migrations[version](conn)

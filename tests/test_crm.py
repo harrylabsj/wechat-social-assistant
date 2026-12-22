@@ -72,7 +72,7 @@ class CRMTests(unittest.TestCase):
             self.read("项目群（2）")
 
     def test_suggestion_never_writes_or_overrides(self):
-        self.assertIn("合作伙伴",[x["value"] for x in self.read(suggest=True)["suggestions"]])
+        self.assertIn("合作关系",[x["value"] for x in self.read(suggest=True)["suggestions"]])
         self.assertEqual(list_contact_enrichments(self.db),[])
         self.save(self.patch(category="朋友"))
         self.assertFalse(any(x["field"]=="category" for x in self.read(suggest=True)["suggestions"]))

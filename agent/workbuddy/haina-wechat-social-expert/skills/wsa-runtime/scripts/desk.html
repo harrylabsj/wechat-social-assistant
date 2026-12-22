@@ -10,157 +10,251 @@
 button,select{cursor:pointer;border:1px solid var(--edge);border-radius:9px;background:white;padding:6px 11px}
 button:hover,button[aria-pressed=true]{background:var(--tint);color:var(--teal);border-color:#b3d5c8}
 :focus-visible{outline:3px solid #57b89c;outline-offset:2px}button:disabled{opacity:.6;cursor:wait}
-main{max-width:1360px;margin:auto;padding:clamp(13px,3vw,34px)}header,.line,.tools,nav,.chips{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-header,.line{justify-content:space-between}header{margin:0 0 18px}h1{font-size:22px;letter-spacing:.03em;display:flex;align-items:center;gap:9px}
+main{max-width:1360px;margin:auto;padding:clamp(12px,3vw,32px)}header,.line,.tools,nav,.chips{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+header,.line{justify-content:space-between}header{margin:0 0 12px}h1{font-size:21px;letter-spacing:.03em;display:flex;align-items:center;gap:9px}
 h1:before{content:"";width:10px;height:23px;border-radius:4px;background:var(--teal)}h2{font-size:19px}h3{font-size:15px;margin:0 0 10px}
 small,.muted,time{color:var(--sub);font-size:12px}.pill{padding:2px 8px;border-radius:6px;background:#eff2f0;color:#4d5a55;font-size:12px;overflow-wrap:anywhere}
 .good{color:var(--teal);background:var(--tint)}.warn{color:var(--rust);background:#fff0e5}
-#metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:15px}
-.metric{padding:12px 16px;border-radius:12px;background:white;border:1px solid var(--edge)}
-.metric b{display:block;font-size:26px;line-height:1.3;font-weight:600;font-variant-numeric:tabular-nums}
-.metric:first-child b{color:var(--teal)}.metric:last-child b{color:var(--rust)}
+#metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px}
+.metric{padding:11px 12px;border-radius:12px;background:white;border:1px solid var(--edge);text-align:left;cursor:pointer}
+.metric b{display:block;font-size:24px;line-height:1.3;font-weight:600;font-variant-numeric:tabular-nums}
+.metric.active{border-color:var(--teal);background:var(--tint)}
+.subbar{display:flex;flex-wrap:wrap;gap:6px 14px;color:var(--sub);font-size:12px;margin-bottom:10px}
+#compat{margin-bottom:10px;padding:8px 12px;border-radius:8px;background:#fff0e5;color:var(--rust);font-size:12px}
 #panes{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(310px,1fr);gap:14px;align-items:start}
 .panel{background:white;border:1px solid var(--edge);border-radius:15px;min-width:0;overflow-wrap:anywhere}
 #browse{padding:0 16px 8px}nav{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--edge);gap:0}
-nav button,nav button[aria-pressed=true]{border:0;border-radius:0;border-bottom:3px solid transparent;padding:14px 0 11px;background:none;font-weight:600;color:var(--sub)}
+nav button,nav button[aria-pressed=true]{border:0;border-radius:0;border-bottom:3px solid transparent;padding:13px 0 10px;background:none;font-weight:600;color:var(--sub)}
 nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
-#search{width:100%;background:var(--paper);padding:10px 12px;border-radius:9px;border:1px solid var(--edge);margin:14px 0 10px}
-#filters{margin-bottom:8px}#filters button,#filters select{font-size:13px;max-width:100%}
-#results{margin-top:5px}.entry{display:flex;width:100%;gap:12px;align-items:flex-start;text-align:left;padding:15px 6px;border:0;border-top:1px solid var(--edge);border-radius:0}
+#search{width:100%;background:var(--paper);padding:10px 12px;border-radius:9px;border:1px solid var(--edge);margin:12px 0 8px}
+#filters{margin-bottom:8px}#filters button,#filters select,#buckets button{font-size:12px;max-width:100%;padding:4px 8px}
+#buckets{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+#results{margin-top:5px}.entry{display:flex;width:100%;gap:12px;align-items:flex-start;text-align:left;padding:14px 6px;border:0;border-top:1px solid var(--edge);border-radius:0}
 .entry:hover,.entry.current{background:#f2f8f5}.entry.current{box-shadow:inset 3px 0 var(--teal)}
 .avatar{display:grid;place-items:center;background:var(--tint);color:var(--teal);height:36px;width:36px;border-radius:50%;font-weight:600;flex-shrink:0}
 .copy{min-width:0;flex:1;display:grid;gap:6px}.copy b{font-size:15px}.preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--sub)}
-.arrow{color:var(--teal);font-size:20px}.empty{padding:36px 10px;text-align:center;color:var(--sub)}
+.arrow{color:var(--teal);font-size:20px}.empty{padding:30px 10px;text-align:center;color:var(--sub)}
 #detail{padding:18px;position:sticky;top:12px;max-height:calc(100dvh - 24px);overflow:auto}
 #detail section{border-top:1px solid var(--edge);padding-top:16px;margin-top:16px}
 dl{display:grid;grid-template-columns:auto 1fr;gap:8px 14px}dt{color:var(--sub)}dd,.msg p{white-space:pre-wrap;overflow-wrap:anywhere}
-.task{display:grid;gap:6px;padding:12px 0}.task+.task{border-top:1px solid var(--edge)}
-.msg{display:flex;flex-direction:column;align-items:flex-start;margin:13px 0;gap:4px}
+.task{display:grid;gap:6px;padding:12px 0;text-align:left;width:100%;border:0;border-radius:8px;background:transparent}
+.task:hover{background:#f4f8f6}.task+.task{border-top:1px solid var(--edge)}
+.task-actions{display:flex;gap:6px;flex-wrap:wrap}
+.msg{display:flex;flex-direction:column;align-items:flex-start;margin:13px 0;gap:4px;padding:4px;border-radius:8px}
 .msg p{border-radius:3px 12px 12px 12px;background:#f1f3f1;max-width:92%;padding:8px 11px}
 .msg strong{font-size:13px;color:var(--sub)}.outgoing{align-items:flex-end}.outgoing p{background:var(--tint);border-radius:12px 3px 12px 12px}.outgoing strong{color:var(--teal)}
-.unknown{align-items:center}.unknown strong{color:var(--rust)}.msg time{align-self:center;margin-bottom:5px}
+.unknown{align-items:center}.unknown strong{color:var(--rust)}.media p{background:#f7f5ef;color:var(--sub);font-style:italic}
+.highlight{background:#fff3d6}
 footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#error{color:var(--rust)}
 [hidden]{display:none!important}
-@media(max-width:760px){#panes{display:block}#detail{display:none;position:static;max-height:none}main.focus #detail{display:block}main.focus #browse,main.focus #metrics{display:none}#metrics{gap:6px}.metric{padding:9px 8px}.metric b{font-size:21px}.metric small{font-size:11px}h1{font-size:19px}header{margin-bottom:12px}#browse{padding:0 10px}#search{font-size:16px}.entry{gap:9px}.avatar{width:30px;height:30px}#detail{padding:14px}}
+@media(max-width:760px){#panes{display:block}#detail{display:none;position:static;max-height:none}main.focus #detail{display:block}main.focus #browse,main.focus #metrics{display:none}main.focus .subbar{display:none}#metrics{gap:6px}.metric{padding:9px 8px}.metric b{font-size:21px}.metric small{font-size:11px}h1{font-size:19px}header{margin-bottom:12px}#browse{padding:0 10px}#search{font-size:16px}.entry{gap:9px}.avatar{width:30px;height:30px}#detail{padding:14px}}
 @media(max-width:385px){#metrics{grid-template-columns:repeat(2,1fr)}}
 </style></head>
 <body><main id="app">
-<header><div><h1>人脉工作台</h1><small id="stamp">正在读取微信人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="refresh">刷新</button></div></header>
+<header><div><h1>人脉工作台</h1><small id="stamp">正在读取微信人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="clear-filters" type="button">清空筛选</button><button id="refresh" type="button">刷新</button></div></header>
+<div class="subbar"><span id="scope">范围：有效私聊</span><span id="active-line">已确认活跃 — 人 · 时间未知 — 人</span><span>修改请返回对话</span></div>
 <p id="error" role="alert"></p>
+<p id="compat" hidden></p>
 <div id="metrics"></div>
 <div id="panes"><section class="panel" id="browse"><nav aria-label="人脉视图" id="tabs"></nav>
-<input id="search" type="search" autocomplete="off" placeholder="搜索姓名、公司、标签或待办" aria-label="搜索当前视图">
+<input id="search" type="search" autocomplete="off" placeholder="搜索姓名、公司、已确认标签或摘要" aria-label="搜索当前视图">
+<div id="buckets"></div>
 <div id="filters" class="tools"></div><small id="count" aria-live="polite"></small><div id="results"></div></section>
 <aside class="panel" id="detail" aria-label="联系人详情"></aside></div>
-<footer>仅展示有效私聊。修改档案、确认或完成待办，请回到微信人脉助手对话。</footer>
+<footer>仅展示有效私聊。两个工作台均只读；修改档案、确认或完成待办，请回到微信人脉助手对话。</footer>
 </main>
 <script nonce="__NONCE__">
 "use strict";
 const nonce=document.currentScript.nonce, $=id=>document.getElementById(id);
 const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办"};
-const states={all:"全部状态",candidate:"待确认",open:"进行中",overdue:"已逾期",today:"今天到期",done:"已完成",ignored:"已忽略"};
-const actors={all:"全部责任人",me:"我负责",other:"等对方",unknown:"责任人待确认"};
-let crm,view="contacts",bucket=null,statusKey="all",actor="all",missing=false,current="",serial=0;
-const people=new Map();
+const states={all:"全部状态",candidate:"待确认",open:"待办进行中",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
+const actors={all:"全部参与人",me:"我来办",other:"等对方",unknown:"责任人待确认"};
+const buckets={pending:"待确认",mine:"待我处理",other:"等待对方",joint:"双方约定",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
+const timeBasis={dated:"完整日期",inferred_year:"推断年份",relative:"相对日期",inferred_day:"当日时分推断",clock_only:"仅时分·日期未知",unknown:"时间未知"};
+const kindNames={voice:"语音",image:"图片",file:"文件",sticker:"贴图",quote:"引用回复",system:"系统",unknown:"未知"};
+let crm,capabilities=[],view="contacts",bucket=null,taskBucket=null,statusKey="all",actor="all",missing=false,current="",serial=0,savedScroll=0;
+const people=new Map(),entryButtons=new Map();
 function el(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n}
 function pill(s,cls=""){return el("span",s,"pill "+cls)}
-function button(s,fn,pressed){let b=el("button",s);b.type="button";b.onclick=fn;if(pressed!==undefined)b.setAttribute("aria-pressed",String(pressed));return b}
+function button(s,fn,pressed){const b=el("button",s);b.type="button";b.onclick=fn;if(pressed!==undefined)b.setAttribute("aria-pressed",String(pressed));return b}
 function time(s){return s?new Date(s).toLocaleString("zh-CN",{hour12:false}):"—"}
 function empty(s){return el("p",s,"empty")}
-async function load(path){const r=await fetch(path,{headers:{"X-WSA-Desk":nonce},cache:"no-store"});if(!r.ok)throw Error("工作台暂不可用，请在对话中重新打开。");return r.json()}
-function select(items,value,title,change){
- let n=el("select");n.setAttribute("aria-label",title);
- for(const [k,v] of Object.entries(items)){n.add(new Option(v,k))}n.value=value;n.onchange=()=>{change(n.value);renderList()};return n
+function hasCap(c){return capabilities.includes(c)}
+async function load(path){
+ let r;
+ try{r=await fetch(path,{headers:{"X-WSA-Desk":nonce},cache:"no-store"})}
+ catch(e){const err=Error("读取失败：无法连接本机工作台服务，请刷新或重新打开。");err.code="read_failed";throw err}
+ let body={};try{body=await r.json()}catch(e){}
+ if(!r.ok){const codes={no_match:"无匹配：该联系人当前不可访问。",unbound:"未绑定：尚未绑定资料库，请在对话中检查。",forbidden:"权限不足：系统拒绝读取资料库。",version_too_old:"版本过旧或结构不兼容：请在对话中处理升级。",read_failed:"读取失败：暂时无法读取资料。"};const err=Error(body.error||codes[body.code]||"读取失败");err.code=body.code||"read_failed";throw err}
+ return body
 }
-function resetDetail(){serial++;current="";$("app").classList.remove("focus");$("detail").replaceChildren(empty("选择联系人，查看档案、待办和谈话时间线"))}
+function select(items,value,title,change){
+ const n=el("select");n.setAttribute("aria-label",title);
+ for(const [k,v] of Object.entries(items))n.add(new Option(v,k));n.value=value;n.onchange=()=>{change(n.value);renderList()};return n
+}
+function closeDetail(restore){
+ serial++;current="";$("app").classList.remove("focus");$("detail").replaceChildren(empty("选择联系人，查看档案、待办和谈话时间线"));
+ if(restore){window.scrollTo(0,savedScroll);const btn=entryButtons.get(savedTriggerName);if(btn)btn.focus({preventScroll:true})}
+}
+let savedTriggerName="";
+function resetFilters(){
+ view="contacts";bucket=null;taskBucket=null;statusKey=actor="all";missing=false;$("search").value="";savedTriggerName="";closeDetail(false);renderNav();renderList()
+}
 function renderNav(){
- const tabs=$("tabs"),f=$("filters");tabs.replaceChildren();f.replaceChildren();
- for(const [k,v] of Object.entries(views))tabs.append(button(v,()=>{view=k;bucket=null;missing=false;actor=statusKey="all";$("search").value="";resetDetail();renderNav();renderList()},view===k));
- if(view==="contacts")f.append(button("资料待补全",()=>{missing=!missing;renderNav();renderList()},missing));
- else if(view==="tasks")f.append(select(states,statusKey,"待办状态",v=>statusKey=v),select(actors,actor,"责任人",v=>actor=v));
- else{
+ const tabs=$("tabs"),f=$("filters"),bk=$("buckets");tabs.replaceChildren();f.replaceChildren();bk.replaceChildren();
+ for(const [k,v] of Object.entries(views))tabs.append(button(v,()=>{view=k;bucket=null;taskBucket=null;missing=false;actor=statusKey="all";$("search").value="";closeDetail(false);renderNav();renderList()},view===k));
+ if(view==="contacts"){
+  f.append(button("资料待补全",()=>{missing=!missing;renderNav();renderList()},missing));
+  for(const cat of crm.categories.slice(0,8)){f.append(button(cat.label+"·"+cat.count,()=>{bucket=bucket===cat?null:cat;renderNav();renderList()},bucket===cat))}
+ }else if(view==="tasks"){
+  if(taskBucket==="joint"||hasCap("crm22.task_meta"))for(const [k,v] of Object.entries(buckets)){if(k==="joint"&&!hasCap("crm22.task_meta"))continue;bk.append(button(v,()=>{taskBucket=taskBucket===k?null:k;renderList()},taskBucket===k))}
+  f.append(select(states,statusKey,"状态筛选",v=>statusKey=v),select(actors,actor,"参与人筛选",v=>actor=v));
+ }else{
   f.append(button("全部",()=>{bucket=null;renderNav();renderList()},bucket===null));
   for(const group of crm[view])f.append(button(group.label+" · "+group.count+" 人",()=>{bucket=group;renderNav();renderList()},bucket===group))
  }
 }
-function taskInfo(t){
- const n=el("div",null,"task"), tags=el("div",null,"chips");
- tags.append(pill(states[t.stage],t.stage==="overdue"||t.stage==="candidate"?"warn":"good"),pill(actors[t.actor]));
- n.append(tags,el("b",t.title),el("small",(t.due?"截止 "+t.due:"未定期限")+" · 采集于 "+time(t.captured_at)));
- if(t.evidence&&t.evidence!==t.title)n.append(el("p",t.evidence,"muted"));return n
+function effActor(t){return t.actor&&t.actor!=="unknown"?t.actor:(t.followup_actor||t.suggested_actor||"unknown")}
+function taskInfo(t,onLocate){
+ const n=el("div",null,"task"),tags=el("div",null,"chips");
+ const label=t.stage==="candidate"?"待确认":(states[t.stage]||t.status);
+ tags.append(pill(label,t.stage==="overdue"||t.stage==="candidate"?"warn":"good"));
+ if(t.joint)tags.append(pill("双方约定","good"));
+ tags.append(pill("参与执行："+(actors[effActor(t)]||"待确认")));
+ if(t.historical_review)tags.append(pill("历史约见·待核对","warn"));
+ n.append(tags,el("b",t.title),el("small",(t.due?"截止 "+t.due+(t.due_basis&&t.due_basis!=="unknown"?"（推算日期）":""):"未定期限")));
+ if(t.evidence&&t.evidence!==t.title)n.append(el("p",t.evidence,"muted"));
+ if(onLocate){const act=el("div",null,"task-actions");act.append(button("定位证据",()=>onLocate(t)));n.append(act)}
+ return n
+}
+function matchTask(t,q){
+ if(taskBucket==="pending"&&t.status!=="candidate")return false;
+ if(taskBucket==="mine"&&!(effActor(t)==="me"&&(t.status==="candidate"||t.status==="open")))return false;
+ if(taskBucket==="other"&&!(effActor(t)==="other"&&(t.status==="candidate"||t.status==="open")))return false;
+ if(taskBucket==="joint"&&!(t.joint&&(t.status==="candidate"||t.status==="open")))return false;
+ if(taskBucket==="overdue"&&!(t.stage==="overdue"&&!t.historical_review))return false;
+ if(taskBucket==="done"&&t.status!=="done")return false;
+ if(taskBucket==="ignored"&&t.status!=="ignored")return false;
+ if(statusKey!=="all"&&!(statusKey===t.status||statusKey===t.stage))return false;
+ if(actor!=="all"&&effActor(t)!==actor)return false;
+ return [t.name,t.title].join(" ").toLowerCase().includes(q)
 }
 function renderList(){
  if(!crm)return;
- const root=$("results"),q=$("search").value.trim().toLowerCase(),tasks=view==="tasks";root.replaceChildren();
+ const root=$("results"),q=$("search").value.trim().toLowerCase(),tasks=view==="tasks";root.replaceChildren();entryButtons.clear();
  const matches=(tasks?crm.tasks:crm.contacts).filter(r=>{
-  if(tasks)return (actor==="all"||r.actor===actor)&&(statusKey==="all"||r.status===statusKey||r.stage===statusKey)&&[r.name,r.title].join(" ").toLowerCase().includes(q);
-  return (!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.company,r.category,r.tags,r.role,r.summary,...crm.tasks.filter(t=>t.name===r.name).map(t=>t.title)].join(" ").toLowerCase().includes(q)
+  if(tasks)return matchTask(r,q);
+  const tagsText=(r.tag_list||[]).join(" ");
+  return (!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.company,tagsText,r.summary].join(" ").toLowerCase().includes(q)
  });
  $("count").textContent="共 "+matches.length+(tasks?" 项":" 位");
- if(!matches.length)root.append(empty(q?"没有匹配结果":"当前条件下暂无记录"));
+ if(!matches.length)root.append(empty(q?"无匹配：换个关键词试试":"尚无数据：当前条件下暂无记录"));
  for(const row of matches){
-  const b=button("",()=>detail(row.name)), info=el("span",null,"copy");
+  const b=button("",()=>{savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name)}),info=el("span",null,"copy");
   b.className="entry"+(current===row.name?" current":"");
+  entryButtons.set(row.name,b);
   if(!tasks)b.append(el("span",Array.from(row.name)[0],"avatar"));
   info.append(el("b",row.name));
-  if(tasks)info.append(taskInfo(row));
+  if(tasks){b.onclick=()=>{savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name,{locate:row})};info.append(taskInfo(row))}
   else{
    const pills=el("span",null,"chips");pills.append(pill(row.category||"未分类","good"));
    for(const t of row.tag_list)pills.append(pill("#"+t));
    if(row.priority)pills.append(pill(row.priority));
-   if(row.open_count)pills.append(pill(row.open_count+" 项进行中","good"));
    if(row.candidate_count)pills.append(pill(row.candidate_count+" 项待确认","warn"));
-   info.append(pills,el("span",row.summary,"preview"),el("small","最近采集 "+time(row.last_seen_at)))
+   if(row.open_count)pills.append(pill(row.open_count+" 项进行中","good"));
+   info.append(pills,el("span",row.summary,"preview"),el("small","最近互动 "+(row.last_interaction_at?time(row.last_interaction_at):"时间未知")));
   }
   b.append(info,el("span","›","arrow"));root.append(b)
  }
 }
 function section(s){const n=el("section");n.append(el("h3",s));return n}
-async function detail(name){
+function findEvidenceNode(timelineNodes,t){
+ if(t.primary_message){const byId=timelineNodes.find(n=>n.dataset.eid===t.primary_message);if(byId)return byId}
+ const ev=(t.evidence||t.title||"").replace(/\s+/g,"");
+ if(!ev)return null;
+ return timelineNodes.find(n=>(n.dataset.text||"").includes(ev.slice(0,Math.min(ev.length,24)))||ev.includes(n.dataset.text.slice(0,20)))||null
+}
+async function detail(name,opt){
  const person=people.get(name);if(!person)return;
  const job=++serial;current=name;const root=$("detail");$("app").classList.add("focus");renderList();
- const back=button("返回列表",()=>{resetDetail();renderList();$("search").focus()});
- const head=el("div",null,"line");head.append(el("h2",name),back);root.replaceChildren(head,empty("正在读取档案…"));root.scrollTop=0;
+ const head=el("div",null,"line");head.append(el("h2",name),button("返回列表",()=>closeDetail(true)));
+ root.replaceChildren(head,empty("正在读取档案…"));root.scrollTop=0;
  if(innerWidth<=760)window.scrollTo(0,0);
  try{
   const {contact:c}=await load("/person/"+person.ref);
   if(job!==serial)return;
-  if(!c||c.name!==name||c.is_valid_contact!==true)throw Error("记录已变化，请刷新。");
+  if(!c||c.name!==name||c.is_valid_contact!==true)throw Error("no_match");
   root.replaceChildren(head);
+  if(c.identity_warning)root.append(el("p",c.identity_warning,"pill warn"));
   const profile=section("联系人档案"),dl=el("dl");
-  for(const [key,label] of Object.entries({category:"分类",tags:"标签",priority:"重要程度",company:"公司",role:"职务",context:"认识渠道",next_followup:"下次跟进",notes:"备注"})){
-   if(!c[key]&&!["category","tags","notes"].includes(key))continue;
-   dl.append(el("dt",label),el("dd",c[key]||"尚未填写"))
+  dl.append(el("dt","主分类"),el("dd",c.category||"未分类"));
+  const tagText=(c.tag_list||[]).join("、");
+  dl.append(el("dt","长期标签"),el("dd",tagText||"无标签"));
+  for(const [key,label] of Object.entries({priority:"重要程度",company:"公司",role:"职务",context:"认识渠道",next_followup:"下次跟进",notes:"备注"})){
+   if(c[key])dl.append(el("dt",label),el("dd",c[key]))
   }
   profile.append(dl);root.append(profile);
-  const tasks=section("关联待办 · "+c.tasks.length+" 项");
-  if(!c.tasks.length)tasks.append(el("small","暂无关联待办"));
-  c.tasks.forEach(t=>tasks.append(taskInfo(t)));root.append(tasks);
   const conv=section("谈话时间线 · "+c.timeline.length+" 条");
-  conv.append(el("small","按气泡位置推断发送者，界面时间标记仅供参考。"));
-  const stream=el("ol");let prev;
+  conv.append(el("small","分段标记与采集时间分开显示；仅见时分或回看历史时不推断当天日期。"));
+  const stream=el("ol"),timelineNodes=[];
   for(const m of c.timeline){
-   const side=["outgoing","incoming"].includes(m.direction)?m.direction:"unknown",li=el("li",null,"msg "+side);
-   if(!prev||m.captured_at!==prev.captured_at)li.append(el("time","采集于 "+time(m.captured_at)));
-   if(m.time_anchor&&m.time_anchor!==prev?.time_anchor)li.append(el("time","时间标记 · "+time(m.time_anchor)));
-   li.append(el("strong",m.speaker),el("p",m.summary));stream.append(li);prev=m
+   const side=["outgoing","incoming"].includes(m.direction)?m.direction:"unknown";
+   const media=m.kind&&m.kind!=="text"&&m.kind!=="quote";
+   const li=el("li",null,"msg "+side+(media?" media":""));
+   if(m.evidence_id)li.dataset.eid=m.evidence_id;
+   li.dataset.text=(m.summary||"").replace(/\s+/g,"");
+   if(m.time_anchor||m.anchor_raw){const label=m.anchor_raw||time(m.time_anchor);li.append(el("time","标记："+label+(m.time_quality==="clock_only"?"（日期未知）":"")))}
+   else{li.append(el("time","时间标记未知"))}
+   li.append(el("strong",m.speaker+(media?"（"+(kindNames[m.kind]||"媒体")+"）":"")),el("p",m.summary));
+   stream.append(li);timelineNodes.push(li)
   }
-  conv.append(stream);root.append(conv)
- }catch(e){if(job===serial)root.replaceChildren(head,empty("档案读取失败，请刷新或在对话中重新打开。"))}
+  conv.append(stream);
+  const tasks=section("关联待办 · "+c.tasks.length+" 项");
+  const locate=t=>{
+   const node=findEvidenceNode(timelineNodes,t);
+   if(!node)return;
+   node.scrollIntoView({block:"center",behavior:"smooth"});node.classList.add("highlight");setTimeout(()=>node.classList.remove("highlight"),2600)
+  };
+  if(!c.tasks.length)tasks.append(el("small","暂无关联待办"));
+  c.tasks.forEach(t=>tasks.append(taskInfo(t,locate)));
+  root.append(tasks,conv);
+  if(opt&&opt.locate)locate(opt.locate)
+ }catch(e){if(job===serial)root.replaceChildren(head,empty(e.code==="no_match"?"无匹配：该联系人已不可见。":"读取失败：档案读取失败，请刷新重试。"))}
+}
+function renderMetrics(data){
+ $("metrics").replaceChildren();
+ const st=crm.stats||{},uncat=crm.contacts.filter(c=>!c.category).length,untag=crm.contacts.filter(c=>!(c.tag_list||[]).length).length;
+ const mdefs=[
+  ["contacts","联系人",st.contacts,`未分类 ${uncat} 人`],
+  ["tags","标签",crm.tags.length,`无标签 ${untag} 人`],
+  ["categories","分类",crm.categories.filter(c=>c.value).length,`含未分类分组 ${crm.categories.length} 个`],
+  ["tasks","待办",crm.tasks.filter(t=>t.status!=="done"&&t.status!=="ignored").length,`候选 ${crm.tasks.filter(t=>t.status==="candidate").length} · 完成 ${crm.tasks.filter(t=>t.status==="done").length}`]
+ ];
+ for(const [key,label,val,sub] of mdefs){
+  const m=button("",()=>{if(view!==key){view=key;bucket=null;taskBucket=null;$("search").value="";renderNav();renderList()}window.scrollTo(0,0)});
+  m.className="metric"+(view===key?" active":"");m.append(el("b",val!=null?String(val):"—"),el("small",label),el("small",sub));$("metrics").append(m)
+ }
+ const active=st.active_7d!=null?st.active_7d:crm.contacts.filter(c=>c.last_interaction_at).length;
+ const unknown=st.interaction_unknown_count!=null?st.interaction_unknown_count:crm.contacts.filter(c=>!c.last_interaction_at).length;
+ $("active-line").textContent=`已确认活跃 ${active} 人 · 时间未知 ${unknown} 人`;
 }
 async function refresh(){
- const requested=current, prev=bucket?.value;serial++;$("refresh").disabled=true;
+ const prevView=view,prevBucket=bucket?bucket.value:null,prevTaskBucket=taskBucket;serial++;$("refresh").disabled=true;
  try{
-  const data=await load("/directory");crm=data.crm;people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="微信人脉助手 · "+time(data.generated_at)+" 更新";
-  $("metrics").replaceChildren();
-  for(const [key,label] of Object.entries({contacts:"有效联系人",interactions:"私聊记录",active_7d:"近 7 天活跃",followups:"建议跟进"})){
-   const m=el("div",null,"metric");m.append(el("b",crm.stats[key]),el("small",label));$("metrics").append(m)
-  }
-  bucket=prev!==undefined&&(view==="tags"||view==="categories")?crm[view].find(r=>r.value===prev)||null:null;
-  resetDetail();renderNav();renderList();if(people.has(requested))await detail(requested)
- }catch(e){$("error").textContent="无法刷新数据，请在微信人脉助手对话中重新打开工作台。"}
- finally{$("refresh").disabled=false}
+  const data=await load("/directory");crm=data.crm;capabilities=data.capabilities||[];
+  people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
+  $("error").textContent="";$("stamp").textContent="微信人脉助手 · "+time(data.generated_at)+" 更新 · 范围：有效私聊";
+  if(data.state==="no_data"){$("compat").hidden=true}
+  const compatMsg=!hasCap("crm22.task_meta")?"当前为旧版只读能力：部分新筛选暂不可用，可在对话中升级资料库。":(data.state==="no_data"?"尚无数据：暂未收录符合条件的私聊记录。":"");
+  $("compat").textContent=compatMsg;$("compat").hidden=!compatMsg;
+  view=prevView;taskBucket=prevTaskBucket;
+  bucket=prevBucket!==null&&(view==="tags"||view==="categories")?crm[view].find(r=>r.value===prevBucket)||null:null;
+  renderMetrics(data);renderNav();renderList();
+  if(current&&people.has(current))await detail(current);
+ }catch(e){
+  $("error").textContent=(e.code==="unbound"?"未绑定：":e.code==="version_too_old"?"版本过旧：":e.code==="forbidden"?"权限不足：":"读取失败：")+(e.message||"请在对话中重新打开工作台。");
+  if(!crm)$("metrics").replaceChildren();
+ }finally{$("refresh").disabled=false}
 }
-$("search").oninput=renderList;$("refresh").onclick=refresh;refresh()
+$("search").oninput=renderList;$("refresh").onclick=refresh;$("clear-filters").onclick=resetFilters;refresh()
 </script></body></html>

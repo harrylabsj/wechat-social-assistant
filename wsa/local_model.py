@@ -20,9 +20,10 @@ class Unavailable(Exception):
     pass
 
 
-def _ollama(path, payload=None):
+def _ollama(path, payload=None, *, timeout=None):
     # Direct HTTPConnection ignores proxy settings. No credentials or redirects.
-    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=40 if payload else 3)
+    default_timeout = 40 if payload else 3
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout or default_timeout)
     try:
         body = json.dumps(payload,ensure_ascii=False).encode() if payload else None
         conn.request("POST" if payload else "GET", path, body, {"Content-Type":"application/json"})

@@ -1,6 +1,7 @@
 """Read-only WorkBuddy workspace, scoped to the expert's existing private directory."""
 from __future__ import annotations
 
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
@@ -78,6 +79,16 @@ class Handler(BaseHTTPRequestHandler):
                 or not secrets.compare_digest(self.headers.get("X-WSA-Desk","").encode(),srv.key.encode())):
             return self.send(403, {})
         try:
+            if not Path(srv.db).is_file():
+                return self.send(503, {"code": "unbound", "error": "专家尚未绑定可用资料库，请在对话中检查绑定。"})
+            try:
+                with closing(sqlite3.connect(Path(srv.db).as_uri() + "?mode=ro", uri=True)) as meta_c:
+                    ver_row = meta_c.execute("select max(version) from schema_migrations").fetchone()
+                    schema_ver = int(ver_row[0] or 0) if ver_row else 0
+            except sqlite3.Error:
+                return self.send(503, {"code": "read_failed", "error": "无法读取资料库结构，请检查数据库状态。"})
+            if schema_ver > 9 or schema_ver < 6:
+                return self.send(503, {"code": "version_too_old", "error": "资料库版本与当前工作台不兼容，请在对话中处理升级。"})
             if self.path == "/directory":
                 data = read_directory(srv.db)
                 crm = data["crm"]
@@ -93,17 +104,20 @@ class Handler(BaseHTTPRequestHandler):
                 for task in crm["tasks"]:
                     task.pop("evidence",None)
                 srv.names = names
-                result = dict(crm=crm, generated_at=data["generated_at"])
+                result = dict(crm=crm, generated_at=data["generated_at"],
+                              capabilities=data.get("capabilities", []), state="ready" if crm["contacts"] else "no_data")
             elif self.path.startswith("/person/") and self.path[8:] in srv.names:
                 result = read_directory(srv.db,name=srv.names[self.path[8:]])
                 if not result.get("contact"):
-                    return self.send(404, {})
+                    return self.send(404, {"code": "no_match", "error": "该联系人当前不可访问。"})
             else:
-                return self.send(404, {})
+                return self.send(404, {"code": "no_match", "error": "未找到请求的内容。"})
             srv.last = time.monotonic()
             self.send(200,result)
+        except PermissionError:
+            return self.send(403, {"code": "forbidden", "error": "系统拒绝读取资料库，请检查文件权限。"})
         except (ValueError, OSError, sqlite3.Error, RuntimeError):
-            return self.send(503, {"error":"读取失败，请在对话中检查微信助手绑定。"})
+            return self.send(503, {"code": "read_failed", "error": "读取失败，请在对话中检查微信助手绑定。"})
 
 
 def _running(state):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from contextvars import ContextVar
 from pathlib import Path
 import sqlite3
 from . import direct
@@ -11,10 +12,13 @@ from .library import Library
 from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
-OPERATIONS = (*SHARED, "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
+OPERATIONS = (*SHARED, "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
+             "list_crm_suggestions", "preview_crm_changes", "apply_crm_changes", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
               "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
               "add_transcript", "feedback")
 WRITER = "workbuddy-writer"
+SESSION_SCOPE = ContextVar("workbuddy_session_scope", default=None)
+
 CONFIRM_REVIEW = "prepare workbuddy review"
 
 
@@ -174,10 +178,19 @@ def _dispatch(db, operation, args):
     db=Path(db).resolve()
     service=RelationshipService(db,"workbuddy")
     data=args.copy()
-    if {"db_path","db","agent","agent_id","requester","url","command","path"}.intersection(data):
+    if {"db_path","db","agent","agent_id","requester","url","command","path","session_scope"}.intersection(data):
         raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
     direct.guard(db, operation, data)
-    if operation in ("query_crm","get_contact_profile","update_contact_profiles","scan_crm_tasks"):
+    if operation in ("list_crm_suggestions", "preview_crm_changes", "apply_crm_changes"):
+        from . import crm_review
+        if operation == "list_crm_suggestions":
+            result = crm_review.list_suggestions(db, data)
+        elif operation == "preview_crm_changes":
+            result = crm_review.preview(db, data)
+        else:
+            _confirm(data, crm_review.APPLY_CONFIRM)
+            result = crm_review.apply(db, data)
+    elif operation in ("query_crm","get_contact_profile","update_contact_profiles","scan_crm_tasks"):
         from . import crm
         if operation == "scan_crm_tasks":
             _confirm(data,"extract private tasks")

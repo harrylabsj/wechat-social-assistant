@@ -68,6 +68,7 @@ class Bubble:
     speaker: str
     anchor: tuple[str, str] | None
     slots: tuple[int, ...]
+    anchor_raw: str | None = None
 
 
 def bubbles(layout, at):
@@ -80,12 +81,14 @@ def bubbles(layout, at):
     rows.sort(key=lambda v: -v[1].bbox_y)
     out = []
     mark = None
+    mark_raw = None
     prev = None
     for i, row in rows:
         x, y, width, height = row.bbox
         right = x + width
         if .43 < x+width/2 < .70 and width < .23 and CLOCK.fullmatch(normalized(row.text)):
             mark = separator(row.text, at)
+            mark_raw = row.text
             prev = None
             continue
         left = .18 <= x <= .41
@@ -101,7 +104,7 @@ def bubbles(layout, at):
         if side == "unknown" or (left and height < .012) or (x > .5 and right > .965):
             prev = None
             continue
-        out.append(Bubble(row.text, side, "", mark, (i,)))
+        out.append(Bubble(row.text, side, "", mark, (i,), mark_raw))
         prev = row
     return out
 

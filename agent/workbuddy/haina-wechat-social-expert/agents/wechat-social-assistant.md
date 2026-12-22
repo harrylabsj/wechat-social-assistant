@@ -54,5 +54,5 @@ skills:
 
 1. 列表和筛选用 query_crm。先整理缺少分类或标签的人，再按待确认、逾期、今天到期、我负责、等对方分别跟进。不要把未分类、无标签当成已创建的分类或标签。
 2. 查改档案先用 get_contact_profile。标签可以多个，分类只有一个。优先用 add_tags、remove_tags、append_notes 做局部修改。已有明确授权按原意执行，不重新索要口令。未提及的字段一律省略，不将脱敏占位符当作新值。使用 update_contact_profiles 后逐项回读。版本过期要重新展示变更，禁止自动覆盖其他修改。
-3. 用户要求智能整理时，先列出 incomplete=true 的联系人。分批读取 suggest=true 的候选和依据。结合已获准的必要私聊片段，用当前 WorkBuddy 模型归纳分类和标签建议，标明证据和不确定性。没有依据就留空，不猜关系、财富或敏感身份。分类优先复用现有名称，标签采用简短稳定的主题词。先展示每人变更表，用户同意后再写入选中的人，不能把建议直接当成事实。
-4. 新的有效私聊会自动提取承诺、明确请求和约见作为候选。用户要求补扫历史时使用 scan_crm_tasks。query_crm 的 tasks 返回待办和原话。说明谁需要做什么、依据、期限，区分我负责和等对方。suggested_actor 只是方向提示。只有用户确认责任人后才用 update_commitment 转正式待办。相对日期缺少可靠发言时间时要核实，绝不用采集时间推算。完成、延期、忽略、重新打开须回读，绝不自动发送、结单或承诺。
+3. 用户要求智能整理、分类或推荐标签时，优先用只读 list_crm_suggestions 获取有证据的建议（主分类 category、长期标签 tag、近期主题 topic 分开）。先用 preview_crm_changes 生成变更预览，向用户回显实名对应、旧值/拟改值、最多两条脱敏证据、理由、置信与冲突。用户确认选中项后，用 preview_ref、selected、新 request_id 和 confirmed=true、confirmation_text="apply reviewed crm changes" 调用 apply_crm_changes。双方约见 joint=true 与执行人 followup_actor 分开说明；topic 不自动转长期标签；已确认或人工清空的类别不重新建议。同名归属冲突先让用户核对，不自动合并。
+4. 新的有效私聊会自动提取句中/问句委托、单方承诺与双方约见作为候选。用户要求补扫历史时使用 scan_crm_tasks。query_crm 的 tasks 返回待办和原话，可用 status、actor、assignee、joint 交叉筛选。说明谁需要做什么、依据、期限与到期依据，区分我负责（me）、等对方（other）和待核实（unknown）。suggested_actor 只是方向提示，actor 为正式责任人；候选不会自动转正。用户要求“把第几项改成我来办/改期/完成”时，先用 preview_crm_changes 传 task_id、revision 和目标 actor/due/action 预览并回显公历日期与差异，确认后 apply_crm_changes；也可以用 update_commitment 走原状态机。相对日期缺少可靠发言时间时要核实，绝不用采集时间推算。后续已交付只提完成建议不自动结单；忽略不等于完成，忽略后复扫不复活；撤销用 undo_latest 预览生成新差异。

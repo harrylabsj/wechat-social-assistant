@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from . import direct, proactive, crm
+from . import direct, proactive, crm, crm22, structuring
 from .privacy import redact_text
 from .timefmt import parse_datetime
 from .web import _crm_content_noise, _crm_enrichment_map, _crm_noise_name, load_local_noise_terms
@@ -34,7 +34,7 @@ def _eligible(conn, path):
     """One row per eligible capture. Never infer eligibility from a people row alone."""
     noise = load_local_noise_terms(path)
     rows = conn.execute("""
-        select a.cid,a.title,c.captured_at,c.source,d.body,p.name as owner,
+        select a.cid,a.title,c.captured_at,c.source,d.body,p.name as owner,c.person_id as person_id,
                coalesce(t.name,a.title) as display_name, i.interaction_at
           from allowed a join captures c on c.id=a.cid
           join people p on p.id=c.person_id
@@ -75,15 +75,26 @@ def _conversation(conn, groups):
     seen_frames = set()
     messages = defaultdict(list)
 
-    def append(row, text, direction, *, anchor=None, inferred=False):
+    def append(row, text, direction, *, anchor=None, inferred=False, anchor_raw=None):
         body = _message_text(text, row["title"])
         if not body:
             return
+        info = structuring.classify(body)
+        if info["kind"] == "system":
+            return
         speaker = {"incoming": row["title"], "outgoing": "我", "unknown": "发送者待确认"}[direction]
+        basis = anchor[1] if anchor else "unknown"
+        quality = "clock_only" if basis == "inferred_day" else basis
+        summary = redact_text(info["summary"])
         messages[row["cid"]].append(dict(
             captured_at=row["captured_at"], source_chat=row["title"], speaker=speaker,
-            direction=direction, inferred=inferred, summary=body,
-            time_anchor=anchor[0] if anchor else None, time_basis=anchor[1] if anchor else "unknown",
+            direction=direction, inferred=inferred, summary=summary,
+            time_anchor=anchor[0] if anchor else None, time_basis=basis,
+            kind=info["kind"], body=summary if info["kind"] in ("text", "quote") else "",
+            quote_text=redact_text(info["quote_text"]) if info["quote_text"] else None,
+            extractable=info["extractable"], anchor_raw=anchor_raw,
+            time_quality=quality, message_at=None,
+            evidence_id=structuring.message_id(row["person_id"], info["kind"], summary, direction, anchor_raw),
         ))
 
     for cid, owner, _, at, batch in frames(conn):
@@ -93,7 +104,8 @@ def _conversation(conn, groups):
         overlap = stream.add(owner, at, batch)
         for index, bubble in enumerate(batch):
             if index not in overlap:
-                append(by_id[cid], bubble.body, bubble.direction, anchor=bubble.anchor, inferred=True)
+                append(by_id[cid], bubble.body, bubble.direction, anchor=bubble.anchor, inferred=True,
+                   anchor_raw=getattr(bubble, "anchor_raw", None))
 
     for cid, row in by_id.items():
         if cid in seen_frames:
@@ -133,7 +145,8 @@ def _directory(conn, path, now, requested):
         count += len(ids)
         manual = any(r["source"] in ("manual", "dashboard-text") for r in rows)
         timeline = [ev for row in reversed(rows) for ev in messages[row["cid"]]]
-        preview = _summary(rows[0]["body"], rows[0]["title"])
+        preview_texts = [e["summary"] for e in timeline if e["kind"] in ("text", "quote") and e["summary"]]
+        preview = ("；".join(preview_texts[-2:])[:160] if preview_texts else "暂无可展示的私聊摘要")
         total = len(timeline)
         if requested is None:
             timeline = [dict(ev, summary=ev["summary"][:160]) for ev in timeline[-12:]]
@@ -146,6 +159,7 @@ def _directory(conn, path, now, requested):
             next_action = dict(action=action["action"],why=action["reason"],draft=action["draft"])
             followups += 1
         fields = metadata.get(name, {})
+        person_ids = {r["person_id"] for r in rows}
         linked_tasks = by_name[name]
         tag_list = crm.tags(fields.get("tags",""))
         cards.append(dict(name=name, kind="direct", is_valid_contact=True,
@@ -154,14 +168,20 @@ def _directory(conn, path, now, requested):
                           open_count=sum(t["status"]=="open" for t in linked_tasks),
                           candidate_count=sum(t["status"]=="candidate" for t in linked_tasks),
                           contact_status="manual_entry" if manual else "direct_evidence",
+                          interaction_known=last is not None,
+                          identity_warning="同名显示名对应多个联系人记录，请核对" if len(person_ids) > 1 else "",
                           kind_label="手动录入" if manual else "私聊识别",
                           last_seen_at=rows[0]["captured_at"], last_interaction_at=last.isoformat() if last else None,
                           interaction_count=len(ids), summary=preview, timeline=timeline, message_count=total,
                           next_action=next_action, source_chats=list(dict.fromkeys(r["title"] for r in rows)),
                           **{field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}))
-    stats = dict(contacts=len(cards), interactions=count, captures=count, active_7d=active, followups=followups)
-    return dict(policy=POLICY, generated_at=now.isoformat(timespec="seconds"),
-                crm=dict(stats=stats, contacts=cards, tasks=tasks, **crm.dimensions(cards)), overview=dict(counts=dict(contacts=len(cards),captures=count)),
+    unknown_interaction = sum(1 for c in cards if not c["interaction_known"])
+    stats = dict(contacts=len(cards), interactions=count, captures=count, active_7d=active,
+                 active_7d_confirmed=active, interaction_unknown_count=unknown_interaction, followups=followups)
+    capabilities = crm22.capabilities(conn)
+    return dict(policy=POLICY, generated_at=now.isoformat(timespec="seconds"), capabilities=capabilities,
+                crm=dict(stats=stats, contacts=cards, tasks=tasks, capabilities=capabilities, **crm.dimensions(cards)),
+                overview=dict(counts=dict(contacts=len(cards),captures=count)),
                 outreach=[])
 
 

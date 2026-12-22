@@ -20,6 +20,8 @@
 | list_handoffs | 无参。仅当前 WorkBuddy 内置撰稿协作。stale 表示需要重新核对 |
 | list_drafts | 可选 name、status、page；默认 draft，其他状态 approved、dismissed、sent |
 | retention_preview | 无参。只读预览到期的已登记原图，绝不清除采集正文 |
+| list_crm_suggestions | 可选 person_ref 或 name、page。只读返回当前 pending 建议，field 区分 category（主分类）、tag（长期标签）、topic（近期主题）；带 suggestion_id、evidence_refs、evidence_excerpt、reason、confidence_level、last_evidence_at、conflicts。同证据已拒绝的不返回 |
+| preview_crm_changes | items 数组（1–30 项）。只读生成一次性签名预览引用 preview_ref、expires_at 与逐项 before/after，不写资料库。支持 suggestion_id+decision(accept/reject)、changes 档案字段、task_id+revision 待办变更，以及 undo_latest=true 或 undo_event_id 撤销预览 |
 
 ## 写入
 
@@ -35,6 +37,7 @@
 | feedback | record local feedback | person_name、action，如 do_not_contact 或 snooze，后者需 until_at |
 | record_brief_feedback | record brief feedback | key、action 为 tomorrow、week、dismiss、gentler 或 useful。不会完成待办 |
 | update_memory_card | update contact memory | name、action。add 与 edit 填 category 和 content，可选 expires_on；category 为 background、preference、progress、next、other。新增可引用本人的 capture_id。edit、archive、restore、remove 都需要原归属、memory_id 和 revision |
+| apply_crm_changes | apply reviewed crm changes | preview_ref、selected（选中的 item_id 列表）、request_id（助手生成的 1–128 位字母数字/._:-；同一次预览重试复用原值）。必须先向用户回显实名、前后差异、证据与原因，并取得针对该版本变更的明确同意后调用；返回 ok=false 且 code 为 STALE/PREVIEW_EXPIRED/NOT_VISIBLE/UNAVAILABLE/INVALID 时 written=0，需重新预览，禁止自动覆盖 |
 | update_commitment | update local commitment | task_id、revision、action 为 confirm、postpone、complete、ignore 或 reopen。确认时 actor 必填 me 或 other，可修改 title、due；延期需晚于原期限的 due |
 | review_draft | prepare workbuddy review | name、context_key、request_id，另可选 provider、tone。context_key 来自 prepare_followup。request_id 为助手生成的 8 至 80 位字母数字、短横线或下划线。重试及退回重写复用原值，replayed 时查询原稿 |
 | update_handoff | change relationship handoff | job_id、revision、action 仅 return、accept 或 cancel。accept 只存入人工草稿箱 |
@@ -79,3 +82,12 @@ bash scripts/run.sh watch_status
 成功后只使用本次 data.url（必须是 http://127.0.0.1:数字端口/contacts），使用 WorkBuddy 内置浏览器在右侧面板打开。不要用系统浏览器、shell open、外部网站或发布功能。不要把页面的联系人、聊天或待办抄进回复。看到加载结果才说已打开。若宿主未提供内置浏览器控制，给出可点击的本机链接“打开人脉工作台”，提醒在 WorkBuddy 右侧浏览器打开。不要在会话里替用户启用浏览器权限。
 
 只能在工作台浏览、筛选、搜索和刷新。修改仍由当前专家对话执行，写入后提示点击刷新。链接只在本机有效，闲置约 60 分钟自动关闭，再次打开重新调用。不得将链接分享、同步或发布到外部平台。
+
+
+### v2.2 预览-确认与回执说明
+
+- 推荐顺序：`list_crm_suggestions` 查询建议 → `preview_crm_changes` 生成预览 → 在对话中用中文回显联系人实名、旧值/拟改值（相对日期同时给出换算后的公历 YYYY-MM-DD）、证据摘要 → 用户明确确认后调用 `apply_crm_changes`。
+- 批次中任一项版本过期或证据失效，整批返回 `STALE` 且 `written=0`，不写任何人的数据。同一 `request_id` 重复提交只写一次并返回原回执（`data.duplicate=true`）；相同 `request_id` 携带不同内容返回 `INVALID`。
+- 主分类建议取商务关系、合作关系、职业关系、投资关系、社会关系、家庭关系、专业服务、生活服务；空值显示为“未分类”，历史自定义类别保留不重排。topic（发票、报价、会议等）是近期主题，接受 topic 不会自动写入长期标签 tags。
+- 待办区分 `status`（candidate/open/done/ignored）、`actor`（已确认执行人）、`suggested_actor`/`followup_actor`（建议跟进责任人）与 `joint`（是否双方约见）。`query_crm` tasks 支持 `assignee`（me/other/unknown/all）和 `joint`（布尔）交叉筛选；`historical_review=true` 的历史约见不催办、不计入正式逾期。
+- 撤销同样通过 `preview_crm_changes`（传 `undo_latest=true` 或 `undo_event_id`）生成逆变更预览，经用户确认后 `apply_crm_changes` 追加新事件，绝不删除历史或覆盖后续他人修改。确认词仅为内部适配参数，不能替代用户在对话中的真实授权。

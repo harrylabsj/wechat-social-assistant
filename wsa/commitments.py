@@ -24,7 +24,7 @@ TRANSITIONS = {
 }
 CONFIRMATION = "update local commitment"
 DATE = re.compile(r"(?<!\d)(?:(\d{4})[年./-])?(\d{1,2})[月./-](\d{1,2})日?(?!\d)")
-WEEK = re.compile(r"(下|本|这)?(?:周|星期)([一二三四五六日天])")
+WEEK = re.compile(r"(下|上|本|这)?(?:周|星期)([一二三四五六日天])")
 ACTION = re.compile(r"建群|拉群|发给|发送|发你|发您|给你发|提交|交付|回复|答复|确认|整理|安排|跟进|联系|提供|完成|交给|寄给|转给|补发|付款|归还|处理|准备")
 EXCLUDE = re.compile(r"[?？]|没有|没收到|还没|暂不|不打算|不方便|不负责|请你|需要你|希望你|收到你|等你|能否|可否|能不能|是不是|可以吗|是否|如果|假如|也许|可能|尽量|不一定|不用|不必|不再|不想|不能|不会|没法|无法|取消|别发|已经|发了|发过|好了|说过|转述|引用|[「“>]")
 FINISHED = re.compile(r"已(?:经)?.{0,12}(?:发|提交|完成|交付|寄|回复|处理|确认)|发给你了|发你了|交付了|提交了|办好了|处理好了")
@@ -59,6 +59,8 @@ def due_date(text, event):
             delta = "一二三四五六日天".index(day.replace("天", "日")) - anchor.weekday()
             if prefix == "下" or (prefix is None and delta < 0):
                 delta += 7
+            elif prefix == "上":
+                delta -= 7
             return (anchor + timedelta(days=delta)).isoformat()
     return None
 
@@ -162,9 +164,22 @@ def sync(conn, capture_id, *, add_only=False):
         if name in UNASSIGNED or source.startswith("pending:"):
             continue
         event = when or interaction
-        clauses = list(promises(body))
+        from . import structuring as _st
+        def _extractable_line(ln):
+            st = ln.strip()
+            st = re.sub(r"^\s*(?:我|" + re.escape(name) + r"|对方)\s*[：:]\s*", "", st)
+            return _st.classify(st)["extractable"]
+        rendered_lines = []
+        for ln in body.splitlines():
+            st_ln = ln.strip()
+            clean_st = re.sub(r"^\s*(?:我|" + re.escape(name) + r"|对方)\s*[：:]\s*", "", st_ln)
+            info_ln = _st.classify(clean_st)
+            if info_ln["extractable"]:
+                rendered_lines.append(info_ln["body"] or info_ln["summary"])
+        text_body = "\n".join(rendered_lines)
+        clauses = list(promises(text_body))
         if direct.acceptable(name) and source in ("manual","dashboard-text","workbuddy-watch","verified:workbuddy-watch","watch"):
-            request_body = re.sub(r"(?m)^\s*" + re.escape(name) + r"[:：]\s*", "", body)
+            request_body = re.sub(r"(?m)^\s*" + re.escape(name) + r"[:：]\s*", "", text_body)
             clauses.extend(requests(request_body))
             if source in ("watch", "workbuddy-watch") and not stamp and not when:
                 # Only join visual line wraps inside a single bubble, never across speakers.
@@ -184,7 +199,83 @@ def sync(conn, capture_id, *, add_only=False):
                         for clause in (*promises(joined), *requests(joined)):
                             if clause not in clauses and not any(c in clause for c in clauses):
                                 clauses.append(clause)
+        from . import task_extract, crm22
+        has_meta = crm22.has_tables(conn)
+
+        def _dir_of(raw_line):
+            st = raw_line.strip()
+            if st.startswith("我：") or st.startswith("我:"):
+                return "outgoing"
+            if st.startswith(name + "：") or st.startswith(name + ":") or st.startswith("对方："):
+                return "incoming"
+            if speaker == "我":
+                return "outgoing"
+            if speaker and speaker == name:
+                return "incoming"
+            return "unknown"
+
+        orig_lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+        meta_map = {}
+
+        def _meta_for(text, line_dir):
+            m = task_extract.analyze_turn(text, line_dir, event)
+            due = m["due"] or due_date(text, event)
+            basis = m["due_basis"] if m["due"] else ("explicit_date" if due and re.search(r"\d{1,2}月", text) else "unknown")
+            if m["outcome"] in ("candidate", "historical_review") and m["title"]:
+                executor = m["executor"] if m["executor"] in ("me", "other") else "unknown"
+                return dict(joint=int(m["joint"]), historical=int(m["outcome"] == "historical_review"),
+                            followup_actor=executor, due_basis=basis, due=due)
+            joint = bool(task_extract.MEET_WORD.search(text) and task_extract.TIME_WORD.search(text)
+                         and not task_extract.REQUEST_CUE.search(text))
+            hist = False
+            if due and event:
+                try:
+                    hist = due < parse_datetime(event).date().isoformat()
+                except (ValueError, TypeError):
+                    hist = False
+            req = bool(task_extract.REQUEST_CUE.search(text))
+            self_p = bool(re.search(r"(?:^|[，,\s])(?:我|由我)(?:会|来|负责|将|再|把|明天|后天|今天|下周|周五|周)", text))
+            if self_p:
+                exec_side = "me" if line_dir == "outgoing" else "other" if line_dir == "incoming" else "unknown"
+            elif req:
+                exec_side = "me" if line_dir == "incoming" else "other" if line_dir == "outgoing" else "unknown"
+            else:
+                exec_side = "unknown"
+            return dict(joint=int(joint), historical=int(hist and joint), followup_actor=exec_side,
+                        due_basis=basis if basis != "unknown" else ("relative_day" if due and any(w in text for w in ("明天", "今天", "后天")) else basis),
+                        due=due)
+
+        def _norm(t):
+            return re.sub(r"\s+", "", t)
+
+        base_clauses = list(dict.fromkeys(clauses))
+        for c in base_clauses:
+            ln = next((l for l in orig_lines if c in l), body)
+            meta_map[c] = _meta_for(c, _dir_of(ln))
+
+        permitted_source = direct.acceptable(name) and source in (
+            "manual", "dashboard-text", "workbuddy-watch", "verified:workbuddy-watch", "watch")
+        if permitted_source and has_meta:
+            for ln in orig_lines:
+                clean_ln = re.sub(r"^\s*(?:我|" + re.escape(name) + r"|对方)\s*[：:]\s*", "", ln).strip()
+                st_info = _st.classify(clean_ln)
+                if not st_info["extractable"]:
+                    continue
+                m = task_extract.analyze_turn(st_info["body"] or st_info["summary"], _dir_of(ln), event)
+                if m["outcome"] not in ("candidate", "historical_review") or not m["title"]:
+                    continue
+                title = m["title"]
+                nt = _norm(title)
+                if any(nt and (nt in _norm(c) or _norm(c) in nt) for c in meta_map):
+                    continue
+                title_due = m["due"]
+                meta_map[title] = dict(joint=int(m["joint"]), historical=int(m["outcome"] == "historical_review"),
+                                      followup_actor=m["executor"] if m["executor"] in ("me", "other") else "unknown",
+                                      due_basis=m["due_basis"], due=title_due)
+                clauses.append(title)
+
         for clause in dict.fromkeys(clauses):
+            meta = meta_map.get(clause) or _meta_for(clause, "unknown")
             # A repeated history screenshot may be additional evidence for the same task.
             # Keep the original first-occurrence key so unchanged, previously
             # confirmed evidence survives a duplicate ingest after upgrade.
@@ -209,11 +300,16 @@ def sync(conn, capture_id, *, add_only=False):
                     conn.execute("insert or ignore into commitment_sources values(?,?,?)",(tid,capture_id,slot))
                     existing.pop((tid,slot),None)
                     continue
+            due_val = meta["due"] if meta.get("due") is not None else due_date(clause, event)
             conn.execute("""insert or ignore into commitments
                 (fingerprint,owner_id,evidence,speaker,event_at,due,title,updated_at)
-                values(?,?,?,?,?,?,?,?)""", (digest,owner,clause,speaker,event,due_date(clause,event),clause,captured))
+                values(?,?,?,?,?,?,?,?)""", (digest,owner,clause,speaker,event,due_val,clause,captured))
             tid = conn.execute("select id from commitments where fingerprint=?", (digest,)).fetchone()[0]
             conn.execute("insert or ignore into commitment_sources values(?,?,?)", (tid,capture_id,slot))
+            if has_meta:
+                conn.execute("""insert or ignore into crm22_task_meta
+                    (task_id,joint,historical_review,followup_actor,due_basis) values(?,?,?,?,?)""",
+                    (tid, meta["joint"], meta["historical"], meta["followup_actor"], meta["due_basis"]))
             existing.pop((tid,slot),None)
     if add_only:
         return
