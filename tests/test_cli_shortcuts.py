@@ -84,7 +84,7 @@ class ShortcutCommandTests(unittest.TestCase):
                 exit_code = main(["--db", str(db_path), "watch-interval"])
 
         self.assertEqual(0, exit_code)
-        self.assertEqual("watch_interval_seconds=60 settings=data/settings.json\n", stdout.getvalue())
+        self.assertEqual("watch_interval_seconds=10 settings=data/settings.json\n", stdout.getvalue())
 
 
 if __name__ == "__main__":

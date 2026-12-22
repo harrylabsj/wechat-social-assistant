@@ -738,7 +738,7 @@ python3 -m wsa.cli import-image ./phone-screenshots --contact 张三
 
 登录项使用启用时的 Python 环境、源码或安装目录和资料库绝对路径。每个用户只能配置一个自启库。更换路径或资料库前，先用原配置关闭自启，再重新启用。同一个库只能运行一个新版 `watch`。退出 WorkBuddy 不会停止登录任务。
 
-登录任务与 WorkBuddy 共用后台服务，未单独设置时沿用 `watch-interval`（默认 60 秒）。当前微信窗口可能包括左栏预览和输入框。默认只保存识别文字，临时截图处理后清理。明确启用原图后，保存在数据库旁的 `captures/`，此任务不使用全局截图目录配置。识别文字写入本地资料库，日志写入同目录的 `watch.log`。请确保所选目录适合存放私人内容。
+登录任务与 WorkBuddy 共用后台服务，未单独设置时沿用 `watch-interval`（默认 10 秒）。当前微信窗口可能包括左栏预览和输入框。默认只保存识别文字，临时截图处理后清理。明确启用原图后，保存在数据库旁的 `captures/`，此任务不使用全局截图目录配置。识别文字写入本地资料库，日志写入同目录的 `watch.log`。请确保所选目录适合存放私人内容。
 
 登录项保存在 `~/Library/LaunchAgents/com.harrylabsj.wechat-social-assistant.watch.plist`。如 macOS 提示，请检查“系统设置”中的登录项与屏幕录制权限。任务加载不代表已成功截图，登录后请用 `status` 核对最近采集结果。
 
@@ -750,7 +750,7 @@ python3 -m wsa.cli import-image ./phone-screenshots --contact 张三
 python3 -m wsa.cli watch
 ```
 
-这会按 `watch-interval` 保存的间隔检查一次前台应用，默认是 60 秒。只有当前台应用名是 `WeChat` 或 `微信` 时才截图、OCR、入库。前台运行时按 `Ctrl-C` 停止；也可以临时用 `--interval 10` 覆盖本次运行。
+这会按 `watch-interval` 保存的间隔检查一次前台应用，默认是 10 秒。只有当前台应用名是 `WeChat` 或 `微信` 时才截图、OCR、入库。前台运行时按 `Ctrl-C` 停止；也可以临时用 `--interval 30` 覆盖本次运行。
 
 如果 `watch` 在后台运行，可以先预览将要停止的进程，再停止：
 

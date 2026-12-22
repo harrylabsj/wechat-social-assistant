@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch, Mock
 
 from wsa import cli, mcp_server, watch_service as service
+from wsa.settings import save_watch_interval
 from wsa.store import connect
 
 
@@ -27,6 +28,13 @@ class ServiceTests(unittest.TestCase):
 
     def call(self, name, **opts):
         return service.control(self.db, name, approval(name, **opts))
+
+    def test_default_interval_and_explicit_overrides(self):
+        self.assertEqual(service.status(self.db)["interval_seconds"], 10)
+        save_watch_interval(self.db, 60)
+        self.assertEqual(service.status(self.db)["interval_seconds"], 60)
+        self.call("watch_config", interval_seconds=15)
+        self.assertEqual(service.status(self.db)["interval_seconds"], 15)
 
     def test_rpc_status_and_confirmation(self):
         def rpc(name, args):

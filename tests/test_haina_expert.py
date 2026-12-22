@@ -84,6 +84,64 @@ class HainaTests(unittest.TestCase):
         draft, = self.call("list_drafts")["items"]
         self.assertEqual(draft["status"], "draft")
 
+    def test_attached_stdin_marker(self):
+        self.seed()
+        def attached(op, **data):
+            with patch("sys.stdin", io.StringIO(json.dumps(data))):
+                return bridge.handle([op + "-"])
+
+        for op in ("search_messages", "search_transcripts"):
+            self.assertEqual(attached(op, query="方案"), self.call(op, query="方案"))
+        with patch("sys.stdin", io.StringIO("{}")):
+            self.assertEqual(bridge.respond(["watch_config-"])["code"], "INVALID_ARGUMENT")
+        self.assertFalse(watch_service._file(self.db, "policy").exists())
+        if sys.platform == "darwin":
+            self.assertEqual(attached("watch_config", confirmed=True, confirmation_text="watch config",
+                                       interval_seconds=14)["interval_seconds"], 14)
+        for op in ("send-", "search_messages--", "-"):
+            self.assertEqual(bridge.respond([op])["code"], "UNKNOWN_OPERATION")
+
+    def test_error_categories(self):
+        import sqlite3
+        self.assertEqual(bridge.respond(["watch_status"])["code"], "BINDING_ERROR")
+        with patch("sys.stdin", io.StringIO("{bad")):
+            self.assertEqual(bridge.respond(["search_messages", "-"])["code"], "INVALID_ARGUMENT")
+        for error, code in [(PermissionError("private"), "PERMISSION_DENIED"),
+                            (sqlite3.OperationalError("private"), "DATABASE_ERROR")]:
+            with patch.object(bridge, "locate", side_effect=error):
+                response = bridge.respond(["probe"])
+                self.assertEqual(response["code"], code)
+                self.assertNotIn("private", response["error"])
+
+    def test_recent_window(self):
+        from datetime import datetime, timedelta, timezone
+        from contextlib import closing
+        import sqlite3
+        now = datetime(2026, 1, 2, 0, 20, tzinfo=timezone.utc)
+        for n, seconds in enumerate([0, 3600, 3601, -1, 30, 40, 50, 60]):
+            stamp = (now-timedelta(seconds=seconds)).astimezone(timezone(timedelta(hours=8))).isoformat()
+            ingest_capture(self.db, raw_text=f"测试记录{n} 验证码 123456", contact_hint="张三",
+                           captured_at=stamp, source="workbuddy-watch", message_at="2025-12-01T12:00")
+        ingest_capture(self.db, raw_text="手工录入", contact_hint="张三", captured_at=now.isoformat())
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("update captures set source='pending:workbuddy-watch' where id=5")
+            c.execute("insert or ignore into library_dirty values(6)")
+            c.execute("update captures set source='verified:workbuddy-watch' where id=2")
+            c.execute("update library_documents set zone='左栏' where capture_id=7")
+        with patch("datetime.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            data = self.call("recent_captures")
+            self.assertEqual([data[k] for k in ("total","available","pending","other")], [6,3,1,2])
+            self.assertEqual([x["capture_id"] for x in data["items"]], [1,8,2])
+            self.assertNotIn("123456", str(data))
+            self.assertNotIn("items", self.call("recent_captures", summary_only=True))
+            self.assertEqual(self.call("recent_captures", page=2)["items"], [])
+            clock.now.return_value = now + timedelta(hours=3)
+            self.assertEqual(self.call("recent_captures")["total"], 0)
+        for args in ({"page": True}, {"summary_only": "true"}, {"minutes": 120}):
+            with self.assertRaises(ValueError):
+                self.call("recent_captures", **args)
+
     def test_manifest(self):
         meta = json.loads((ROOT / ".codebuddy-plugin/plugin.json").read_text())
         self.assertEqual(meta["name"], ROOT.name)
@@ -139,6 +197,7 @@ class CleanInstallTests(unittest.TestCase):
         self.assertFalse(self.app.exists())
         self.assertTrue(self.initialize()["created"])
         status = self.request("watch_status")
+        self.assertEqual(status["interval_seconds"], 10)
         self.assertEqual((status["state"], status["login_enabled"], status["retention_days"]),
                          ("stopped", False, 7))
         self.request("watch_start", ok=False)

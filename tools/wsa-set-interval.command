@@ -10,7 +10,7 @@ CURRENT="$(
   python3 -m wsa.cli --db data/social.db watch-interval \
     | sed -n 's/^watch_interval_seconds=\([0-9][0-9]*\).*/\1/p'
 )"
-: "${CURRENT:=60}"
+: "${CURRENT:=10}"
 ANSWER="$(
   osascript -e "text returned of (display dialog \"WSA 扫描间隔（秒，最小 5）\" default answer \"$CURRENT\" buttons {\"取消\", \"保存\"} default button \"保存\")"
 )"

@@ -10,7 +10,7 @@ from .library import Library
 from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
-OPERATIONS = (*SHARED, "search_messages", "search_contacts", "search_transcripts",
+OPERATIONS = (*SHARED, "recent_captures", "search_messages", "search_contacts", "search_transcripts",
               "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
               "add_transcript", "feedback")
 WRITER = "workbuddy-writer"
@@ -40,6 +40,56 @@ def _search(db, operation, payload):
         items.append(dict(name=r["name"],capture_id=r["id"],captured_at=r["at"],
                           speaker=r["speaker"],message_at=r["message_at"],excerpt=body[pos:pos+180]))
     return dict(items=items,total=result["total"],page=page,more=start+5<result["total"])
+
+
+def _recent_captures(db, payload):
+    """Look back one elapsed hour using acquisition time, never the OCR message clock."""
+    from datetime import datetime, timedelta, timezone
+    from .privacy import redact_text
+
+    page = payload.get("page", 1)
+    summary = payload.get("summary_only", False)
+    if (set(payload) - {"page", "summary_only"} or type(page) is not int
+            or not 1 <= page <= 100000 or type(summary) is not bool):
+        raise ValueError("最近一小时查询仅接受正整数 page 和布尔值 summary_only。")
+    end = datetime.now(timezone.utc).replace(microsecond=0)
+    start = end - timedelta(hours=1)
+    bounds = (start.isoformat(), end.isoformat())
+    # Only the reviewed projection can supply text. Never fall back to raw window OCR.
+    window = """
+        from captures c join people p on p.id=c.person_id
+        left join library_documents d on d.capture_id=c.id and d.zone='正文'
+        where c.source in ('workbuddy-watch','verified:workbuddy-watch','pending:workbuddy-watch')
+          and julianday(c.captured_at) between julianday(?) and julianday(?)
+    """
+    readable = """c.source != 'pending:workbuddy-watch' and length(trim(d.body)) > 0
+        and not exists (select 1 from library_dirty x where x.capture_id=c.id)
+        and not exists (select 1 from library_documents x
+                        where x.capture_id=c.id and x.zone='待确认')"""
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        conn.execute("pragma trusted_schema=off")
+        conn.execute("pragma query_only=on")
+        conn.execute("begin")
+        total, available, pending = conn.execute(f"""
+            select count(*), count(case when {readable} then 1 end),
+                   count(case when c.source='pending:workbuddy-watch' or exists
+                     (select 1 from library_documents x where x.capture_id=c.id and x.zone='待确认')
+                     then 1 end)
+            {window}""", bounds).fetchone()
+        result = dict(start=start.astimezone().isoformat(), end=end.astimezone().isoformat(),
+                      total=total, available=available, pending=pending, other=total-available-pending)
+        if summary:
+            return result
+        offset = (page - 1) * 5
+        rows = conn.execute(f"""
+            select c.id,c.captured_at,coalesce(nullif(d.title,''),p.name),d.body
+            {window}
+              and {readable}
+            order by julianday(c.captured_at) desc,c.id desc limit 5 offset ?
+            """, (*bounds, offset))
+        items = [dict(capture_id=cid, captured_at=at, name=name[:80],
+                      excerpt=redact_text(body.strip())[:180]) for cid, at, name, body in rows]
+        return dict(result, page=page, items=items, more=offset+len(items)<available)
 
 
 def _drafts(db, data):
@@ -93,6 +143,8 @@ def call(db, operation, args):
         raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
     if operation in ("search_messages","search_contacts","search_transcripts"):
         result=_search(db,operation,data)
+    elif operation=="recent_captures":
+        result=_recent_captures(db,data)
     elif operation=="get_reminder":
         if data:
             raise ValueError("提示无需参数。")

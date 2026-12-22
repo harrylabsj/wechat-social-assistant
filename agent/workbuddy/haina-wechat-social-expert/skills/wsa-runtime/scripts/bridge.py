@@ -5,17 +5,25 @@ import json
 import sqlite3
 import sys
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 READ = {
     "watch_status", "get_daily_brief", "get_memory_card", "list_commitments",
     "prepare_followup", "local_model_status", "list_handoffs", "list_drafts",
-    "retention_preview", "search_messages", "search_contacts", "search_transcripts",
+    "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",
     "record_brief_feedback", "update_memory_card", "update_commitment", "review_draft",
     "update_handoff", "update_draft", "add_transcript", "feedback",
 }
+
+
+class BindingError(ValueError):
+    pass
+
+
+class UnsupportedOperation(ValueError):
+    pass
 
 
 def locate():
@@ -32,10 +40,10 @@ def locate():
     db = watch_service.login_db() if sys.platform == "darwin" else None
     if pointer.exists() or pointer.is_symlink() or (scripts / "checkout").exists():
         if pointer.is_symlink() or not pointer.is_file():
-            raise ValueError("已有技能绑定不完整。")
+            raise BindingError("已有技能绑定不完整。")
         pinned = Path(pointer.read_text().strip())
         if db is not None and db != pinned:
-            raise ValueError("登录项和原技能绑定冲突。")
+            raise BindingError("登录项和原技能绑定冲突。")
         db = pinned
     own = app / "workbuddy/social.db"
     legacy = app / "profiles/workbuddy-default/data/social.db"
@@ -44,37 +52,37 @@ def locate():
         candidates.add(own)
     if db is not None:
         if own.exists() and own != db:
-            raise ValueError("独立资料库与已有绑定冲突，请核对。")
+            raise BindingError("独立资料库与已有绑定冲突，请核对。")
         if not db.is_file():
-            raise ValueError("已绑定的主库不存在。")
+            raise BindingError("已绑定的主库不存在。")
     elif len(candidates) > 1:
-        raise ValueError("存在多份资料库，请先核对主库。")
+        raise BindingError("存在多份资料库，请先核对主库。")
     elif candidates:
         db = candidates.pop()
     else:
         if own.resolve() != own or own.is_symlink() or own.parent.exists():
-            raise ValueError("本地目录异常或初始化未完成。")
+            raise BindingError("本地目录异常或初始化未完成。")
         if legacy.exists():
             if legacy.resolve() != legacy or not legacy.is_file():
-                raise ValueError("旧版库位置异常。")
+                raise BindingError("旧版库位置异常。")
             with closing(sqlite3.connect(legacy.as_uri()+"?mode=ro", uri=True)) as conn:
                 conn.execute("pragma trusted_schema=off")
                 if conn.execute("select max(version) from schema_migrations").fetchone()[0] not in (5, 6, 7, 8):
-                    raise ValueError("旧库版本不支持。")
+                    raise BindingError("旧库版本不支持。")
             return "legacy", own, legacy
         return "needs_init", own, None
     if (not db.is_absolute() or db.resolve() != db or not db.is_file()
             or db.name != "social.db" or db.parent.parent != app
             or not (db == own or db.parent.name.startswith("data"))):
-        raise ValueError("主库位置异常，已停止操作。")
+        raise BindingError("主库位置异常，已停止操作。")
     with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=3)) as c:
         c.execute("pragma query_only=on")
         c.execute("pragma trusted_schema=off")
         if c.execute("select max(version) from schema_migrations").fetchone()[0] != 8:
-            raise ValueError("主库结构不匹配，未执行升级或写入。")
+            raise BindingError("主库结构不匹配，未执行升级或写入。")
         tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
         if not {"captures","people","library_documents","commitments","contact_memories"} <= tables:
-            raise ValueError("主库尚未就绪，未创建或补写表。")
+            raise BindingError("主库尚未就绪，未创建或补写表。")
     return "ready", db, None
 
 
@@ -101,7 +109,7 @@ def setup(name, data, state, db, legacy):
         else:
             init_db(staging / "social.db")
         if locate()[0] != state:
-            raise ValueError("资料绑定已变化，未覆盖现有资料。")
+            raise BindingError("资料绑定已变化，未覆盖现有资料。")
         staging.rename(db.parent)
     return {"install_state": "ready", "created": True}
 
@@ -110,9 +118,12 @@ def handle(argv):
     from wsa import workbuddy
     if not 1 <= len(argv) <= 2:
         raise ValueError("操作参数错误。")
+    # Recover only one attached stdin marker on an allowlisted operation.
+    if len(argv) == 1 and argv[0].endswith("-") and argv[0][:-1] in READ | WRITE | set(SETUP):
+        argv = [argv[0][:-1], "-"]
     name = {"status":"watch_status","doctor":"probe"}.get(argv[0],argv[0])
     if name not in READ | WRITE | set(SETUP) | {"probe","get_reminder"}:
-        raise ValueError("当前专家不支持该操作。")
+        raise UnsupportedOperation("操作名无效。请核对操作表，操作名和标准输入标记 - 之间应有空格。")
     if len(argv)==2 and argv[1]=="-":
         raw = sys.stdin.read(65537)
         if len(raw)>65536:
@@ -143,7 +154,7 @@ def handle(argv):
                 "channel":"workbuddy","shared_database":state=="ready" and db.parent.name!="workbuddy",
                 "capture_supported":sys.platform=="darwin"}
     if state != "ready":
-        raise ValueError("尚未初始化，请先检查资料状态。")
+        raise BindingError("尚未初始化，请先检查资料状态。")
     if sys.platform != "darwin" and (name.startswith("watch_") or name=="retention_preview"):
         raise ValueError("本平台仅支持文字资料整理。")
     if name == "update_handoff":
@@ -156,16 +167,36 @@ def handle(argv):
     return result
 
 
-if __name__ == "__main__":
+def respond(argv):
     try:
-        runtime = Path(__file__).resolve().parent / "runtime"
-        if sys.version_info < (3, 11) or not (runtime/"wsa/__init__.py").is_file():
-            raise ValueError("请检查 Python 3.11+ 和专家包完整性。")
+        return {"ok": True, "data": handle(argv)}
+    except BindingError as exc:
+        code, message = "BINDING_ERROR", str(exc)
+    except UnsupportedOperation as exc:
+        code, message = "UNKNOWN_OPERATION", str(exc)
+    except PermissionError:
+        code, message = "PERMISSION_DENIED", "系统拒绝访问所需文件，请检查本机访问权限。"
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorname", "") in {"SQLITE_AUTH", "SQLITE_PERM", "SQLITE_READONLY"}:
+            code, message = "PERMISSION_DENIED", "资料库拒绝本次访问，请检查访问权限。"
+        else:
+            code, message = "DATABASE_ERROR", "无法完成资料库操作，请检查文件状态或稍后重试。"
+    except json.JSONDecodeError:
+        code, message = "INVALID_ARGUMENT", "标准输入需要合法的 JSON 对象。"
+    except (ValueError, TypeError, RecursionError) as exc:
+        code = "INVALID_ARGUMENT"
+        message = str(exc) if isinstance(exc, ValueError) else "请检查输入参数和类型。"
+    except (OSError, ImportError, RuntimeError):
+        code, message = "SERVICE_UNAVAILABLE", "本机服务暂不可用，未切换到其他资料库。"
+    return {"ok": False, "code": code, "error": message}
+
+
+if __name__ == "__main__":
+    runtime = Path(__file__).resolve().parent / "runtime"
+    if sys.version_info < (3, 11) or not (runtime/"wsa/__init__.py").is_file():
+        response = {"ok": False, "code": "RUNTIME_MISSING", "error": "请检查 Python 3.11+ 和专家包完整性。"}
+    else:
         sys.path.insert(0, str(runtime))
-        response = {"ok":True,"data":handle(sys.argv[1:])}
-    except ValueError as exc:
-        response = {"ok":False,"code":"INVALID_REQUEST_OR_BINDING","error":str(exc)}
-    except (OSError, sqlite3.Error, ImportError, RuntimeError, TypeError, RecursionError):
-        response = {"ok":False,"code":"SERVICE_UNAVAILABLE","error":"本机服务或统一主库暂不可用，未切换到其他资料库。"}
-    print(json.dumps(response,ensure_ascii=False))
+        response = respond(sys.argv[1:])
+    print(json.dumps(response, ensure_ascii=False))
     sys.exit(0 if response["ok"] else 2)

@@ -10,6 +10,7 @@
 | watch_status | 无参。state 为 running、paused、scheduled、stopping、stopped；last_capture 指本次进程最后一次成功处理时间。today.fragments 为当天已归属的新增片段数，非完整消息数 |
 | get_reminder | 无参。只返回通用提示句 |
 | get_daily_brief | 无参。最多三人，按 items 顺序展示。保留 key 以接受追问 |
+| recent_captures | 过去 60 分钟后台入库记录，默认每页 5 条，page 从 1 开始。summary_only=true 时只返回起止时间与数量。total 总数，available 可读正文数，pending 待确认数，other 其余不可展示数。more 表示还有下一页。 |
 | search_contacts、search_messages、search_transcripts | query 必填，page 从 1 开始，每页 5 条。分别为会话线索、带时间消息和正文。不要把左栏标题当好友身份 |
 | get_memory_card | name 为完整私聊名称。confirmed、recent、inactive、open_tasks 分开展示 |
 | list_commitments | 可选 query、status、page。状态 all、candidate、open、done、ignored |
@@ -37,3 +38,9 @@
 | review_draft | prepare workbuddy review | name、context_key、request_id，另可选 provider、tone。context_key 来自 prepare_followup。request_id 为助手生成的 8 至 80 位字母数字、短横线或下划线。重试及退回重写复用原值，replayed 时查询原稿 |
 | update_handoff | change relationship handoff | job_id、revision、action 仅 return、accept 或 cancel。accept 只存入人工草稿箱 |
 | update_draft | update outreach draft | draft_id、action 为 edit、approve 或 dismiss，仅 edit 附加 draft_text。没有代发功能 |
+
+仅在用户已明确要求设置为 10 秒时，示例调用为
+```bash
+printf '%s' '{"confirmed":true,"confirmation_text":"watch config","interval_seconds":10}' | bash scripts/run.sh watch_config -
+bash scripts/run.sh watch_status
+```
