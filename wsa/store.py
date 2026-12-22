@@ -31,7 +31,7 @@ class DatabaseMigrationError(RuntimeError):
     """Raised when a database is newer than the running WSA schema."""
 
 _AUTO_INTERACTION = object()
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 SCHEMA = """
@@ -432,8 +432,8 @@ def init_db(db_path: Path | str, *, upgrade=False) -> None:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
             if reader.execute(
                 "select 1 from sqlite_master where type='table' and name='schema_migrations'"
-            ).fetchone() and reader.execute("select max(version) from schema_migrations").fetchone()[0] == 5:
-                raise DatabaseMigrationError("保留原 v1.5 资料库，请用 upgrade-copy --into 新目录 创建 v1.6 副本。")
+            ).fetchone() and reader.execute("select max(version) from schema_migrations").fetchone()[0] in (5, 6):
+                raise DatabaseMigrationError("保留原资料库，请用 upgrade-copy --into 新目录 创建 v1.7 副本。")
     secure_directory(path.parent)
     with connect(path) as conn:
         conn.executescript(SCHEMA)
@@ -904,6 +904,7 @@ def _apply_schema_migrations(conn: sqlite3.Connection) -> None:
         raise DatabaseMigrationError(
             f"database schema version {current} is newer than supported {SCHEMA_VERSION}"
         )
+    from . import commitments
     migrations = {
         1: _migration_v1_structured_ocr,
         2: _migration_v2_ocr_reviews,
@@ -911,6 +912,7 @@ def _apply_schema_migrations(conn: sqlite3.Connection) -> None:
         4: _migration_v4_evidence_and_derived_facts,
         5: _migration_v5_outreach_drafts,
         6: messages.install,
+        7: commitments.install,
     }
     for version in range(current + 1, SCHEMA_VERSION + 1):
         migrations[version](conn)

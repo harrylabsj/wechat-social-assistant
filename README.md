@@ -11,15 +11,35 @@
 
 本地数据按「仅本人可读」创建：数据目录 `0700`，数据库、截图、`settings.json`、日志、报告和导出文件 `0600`。同一台 Mac 上的其他账户无法读取你的聊天记录。
 
-## v1.6 消息检索与试用
+## v1.7 承诺与待办
 
-新建资料库使用 schema 6。原 v1.5（schema 5）库仍可通过查阅面板、`messages` 和只读 MCP 检索。写入、分析或启动新版采集前，先建立独立试用副本。v1.5.3 继续使用原库，不要拿它打开新版副本。
+在本机查阅面板打开“承诺与待办”。本页只查主库，默认按进行中、待确认和已关闭分组，并优先显示较早的截止日。
+
+1. **核对候选**。本地规则从已归属的正文或带时间的消息提取“我周五把方案发给你”等表述。展开证据可查原话、来源编号和发言人。左栏和待确认的混合画面不生成候选。规则会漏判或误判，聊天里的“我”不一定是你。
+2. **确认责任人**。可改写事项，选择“我负责”或“对方负责”，校对截止日后确认。已知消息时间优先于互动时间。缺少可靠时间时，不按截图日期推算“明天”“周五”等相对日期。明确的年月日可直接识别。只有确认后的事项参与逾期统计和关系驾驶舱的待办列表。
+3. **跟进与完成**。可以延期、标记完成、忽略或重新核对。后续同一会话、同一发言人标记的消息出现“方案已经发给你了”时，只显示可能完成的线索；发言人缺失时同样需要核实。不自动发送消息、添加日历或自动完成。
+4. **证据与清理**。重复历史画面可以共享一条待办。改归属或 OCR 修改会同步候选。若编辑将移除进行中待办的唯一证据，请先完成或忽略。清空、删除联系人或按保留期清理最后一份证据时，关联的事项和操作记录一起删除。
+
+```bash
+./start.sh --db ./data-v17/social.db tasks --status candidate
+# 用返回的 id 和 revision 替换示例编号。每次写入后 revision 都会增加。
+./start.sh --db ./data-v17/social.db task 1 confirm --revision 0 --actor me --title "发送方案" --due 2026-12-25 --yes
+./start.sh --db ./data-v17/social.db tasks --status open
+./start.sh --db ./data-v17/social.db task 1 postpone --revision 1 --due 2026-12-28 --yes
+./start.sh --db ./data-v17/social.db task 1 complete --revision 2 --yes
+```
+
+MCP 提供 `list_commitments` 和 `update_commitment`。只控制绑定库。写入要求明确同意、当前版本号、`confirmed=true` 及 `confirmation_text="update local commitment"`。列表文字可能包含私人信息，仅在用户需要时调用。
+
+## 消息检索与副本试用
+
+新建资料库使用 schema 7。原 v1.5（schema 5）和 v1.6（schema 6）库仍可通过查阅面板、`messages` 和只读 MCP 检索。写入、分析或启动新版采集前，先建立独立试用副本。原版本继续使用原库，不要拿它打开新版副本。
 
 ```bash
 # --into 必须是尚不存在的目录。请替换源路径。
-./start.sh --db "/path/to/social.db" upgrade-copy --into ./data-v16
-./start.sh --db ./data-v16/social.db messages --query "项目进度"
-./start.sh --db ./data-v16/social.db ui --port 0
+./start.sh --db "/path/to/social.db" upgrade-copy --into ./data-v17
+./start.sh --db ./data-v17/social.db messages --query "项目进度"
+./start.sh --db ./data-v17/social.db ui --port 0
 ```
 
 副本包含私人对话与索引。复制使用 SQLite 一致性备份，保留原图引用，不复制图片，也不取得原图删除权。原库后续新增内容不会自动同步，不要同时启动两套采集。试用不会切换现有登录项、WorkBuddy 技能或默认资料库。若需回退，请继续使用原版本与原库。

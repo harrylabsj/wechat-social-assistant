@@ -2,6 +2,13 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 1.7.0 - Unreleased
+
+- Add evidence-backed commitment candidates, responsibility review, editable due dates and manual completion hints.
+- Support confirmation, postponement, completion, dismissal and renewed review in Web, CLI and MCP with revision checks.
+- Count only confirmed open tasks in the relationship dashboard. Clean up task history with the last source.
+- Build schema 7 on a separate copy of a schema 5 or 6 database.
+
 ## 1.6.0 - Unreleased
 
 - Store timestamped messages separately from raw evidence with source, speaker, review state and current conversation ownership.

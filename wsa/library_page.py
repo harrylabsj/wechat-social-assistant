@@ -1,6 +1,23 @@
 """Embedded local library view. No CDN, no external image or analytics requests."""
 
 LIBRARY_CSS = """
+#tasks {max-width:1000px;margin:auto}
+#tasks input,#tasks select{font:inherit;color:var(--text);background:#101924;border:1px solid var(--line);border-radius:9px;padding:9px;min-width:0}
+#tasks input[type=date]{color-scheme:dark}
+#tasks .primary,#taskTabs button[aria-pressed=true]{color:#092823;background:var(--accent);font-weight:650}
+#taskList{margin:18px 0;display:grid;gap:12px}
+.task-card{padding:18px;border:1px solid var(--line);border-radius:14px;background:var(--panel);overflow-wrap:anywhere}
+.task-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.task-date{margin-left:auto;color:var(--muted);font-size:13px}
+.task-card h2{margin:12px 0 8px}
+.task-card details{font-size:13px;color:var(--muted);margin-bottom:15px}
+.task-card summary{cursor:pointer}
+.task-card details p{white-space:pre-wrap}
+.task-card input:not([type=date]){flex:1;min-width:155px!important}
+.task-hint{padding:9px 12px;color:var(--accent);background:#163136;border-radius:8px}
+.task-error,.task-date.late{color:var(--warn)}
+.task-error:not(:empty){display:block;margin-top:10px}
+
 [hidden]{display:none!important}
 .library-nav,.lib-tools,.lib-search,.lib-pager,.lib-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .library-nav{margin-bottom:24px;border-bottom:1px solid var(--line)}
@@ -33,7 +50,15 @@ LIBRARY_CSS = """
 
 LIBRARY_HTML = """
 <nav class="library-nav"><button id="libraryTab" aria-pressed="true">查聊天记录</button>
-<button id="crmTab" aria-pressed="false">关系面板</button></nav>
+<button id="crmTab" aria-pressed="false">关系面板</button><button id="tasksTab" aria-pressed="false">承诺与待办</button></nav>
+<section id="tasks" hidden>
+<header><div><div class="eyebrow">主库 · 仅本机</div><h1>承诺与待办</h1>
+<p class="muted" id="taskCount" aria-live="polite">正在读取…</p></div>
+<div class="lib-tools"><input type="search" id="taskQuery" placeholder="查找会话、发言人或事项" aria-label="查找待办"><button id="taskReload">刷新</button></div></header>
+<div class="lib-tools" id="taskTabs"></div>
+<p class="muted small">请核实原话和责任人后再确认。完成线索仅供参考，不自动结单或发送消息。</p>
+<div id="taskList"></div><div class="lib-pager"><button id="taskPrev">上一页</button><span id="taskPage"></span><button id="taskNext">下一页</button></div>
+</section>
 <section id="library">
 <header><div><div class="eyebrow">微信助手 · 仅本机 <span id="libVersion"></span></div><h1>查聊天记录</h1>
 <p class="muted intro">搜索已保存的片段。可按实际消息时间查找带时间的消息。月份筛选始终按采集时间。</p></div>
@@ -216,7 +241,7 @@ $('libExport').onclick=async()=>{
 const status=msg=>$('intakeStatus').textContent=msg;
 function working(value){
  busy=value;cancelled=false;
- for(const id of ['once','historyBtn','liveLabel','openImages','importText','retry','importName','importLabel','messageAt','distinct','pasteBody','crmTab'])$(id).disabled=value;
+ for(const id of ['once','historyBtn','liveLabel','openImages','importText','retry','importName','importLabel','messageAt','distinct','pasteBody','crmTab','tasksTab'])$(id).disabled=value;
  $('stopIntake').hidden=!value;
 }
 $('stopIntake').onclick=()=>{cancelled=true;status('正在停止，已提交的一屏可能仍会保存。');};
@@ -276,12 +301,85 @@ $('images').onchange=e=>{upload(Array.from(e.target.files));e.target.value='';};
 $('retry').onclick=()=>upload(failed);
 $('library').ondragover=e=>e.preventDefault();
 $('library').ondrop=e=>{e.preventDefault();$('uploadBox').hidden=false;upload(Array.from(e.dataTransfer.files));};
-function mode(crm){
- $('crm').hidden=!crm;$('library').hidden=crm;
- $('crmTab').setAttribute('aria-pressed',String(crm));$('libraryTab').setAttribute('aria-pressed',String(!crm));
- if(crm)refresh();else load();
+let taskPage=1, taskFilter='all', taskSerial=0;
+const taskStates={all:'全部',candidate:'待确认',open:'进行中',done:'已完成',ignored:'已忽略'};
+const taskActions={confirm:'确认待办',complete:'标记完成',postpone:'延期',ignore:'忽略',reopen:'重新核对'};
+function taskCard(r){
+ const card=make('article','','task-card');
+ const head=make('div','','task-line'), line=make('div','','lib-tools');
+ const actor=r.actor==='me'?'我负责':r.actor==='other'?'等对方':'责任人待确认';
+ head.append(make('strong',r.name),make('span',taskStates[r.status],'pill '+(r.status==='open'?'good':'')),
+             make('span',actor,'muted small'));
+ const date=r.due?'截止 '+r.due:'未设截止日';
+ head.append(make('span',(r.overdue?'已逾期 · ':'')+date,r.overdue?'task-date late':'task-date'));
+ card.append(head,make('h2',r.title));
+ const detail=make('details'), meta=[r.event_at?'消息 / 互动 '+r.event_at.slice(0,16).replace('T',' '):'消息时间未知',
+   r.speaker?'发言人 '+r.speaker:'发言人未识别','采集 #'+r.capture_id+' · '+r.source_count+' 份证据'];
+ detail.append(make('summary',meta.join('　')),make('p',r.evidence));
+ if(r.owner!==r.name)detail.append(make('p','原归属 · '+r.owner,'muted'));
+ card.append(detail);
+ if(r.hint)card.append(make('p','可能已完成，请核对采集 #'+r.hint.capture_id+' · '+r.hint.excerpt,'task-hint'));
+ const title=make('input'),due=make('input'),who=make('select'),note=make('span','','task-error');
+ due.type='date';due.value=r.due||'';due.setAttribute('aria-label','截止日期');
+ title.value=r.title;title.maxLength=220;title.setAttribute('aria-label','待办事项');
+ who.setAttribute('aria-label','责任人');
+ who.append(new Option('选择责任人',''),new Option('我负责','me'),new Option('对方负责','other'));
+ function button(action){
+  const b=make('button',taskActions[action],action==='confirm'||action==='complete'?'primary':'');
+  b.onclick=async()=>{
+   const data={operation:'update',task_id:r.id,revision:r.revision,action,confirmed:true,confirmation_text:'update local commitment'};
+   let target=r.title;
+   if(action==='confirm'){
+    if(!who.value||!title.value.trim()){note.textContent='请填写事项并选择责任人。';return;}
+    data.actor=who.value;data.due=due.value;
+    if(title.value.trim()!==r.title)data.title=title.value.trim();
+    target=title.value.trim()+' · '+who.selectedOptions[0].text+' · '+(due.value||'未设截止日');
+   }else if(action==='postpone'){
+    if(!due.value||due.value<=(r.due||'')){note.textContent='请选择晚于原截止日的日期。';return;}
+    data.due=due.value;target+=' → '+due.value;
+   }
+   if(!confirm(taskActions[action]+'？\n'+r.name+' · '+target))return;
+   b.disabled=true;
+   try{await post('tasks',data);await loadTasks(taskPage);}
+   catch(e){note.textContent=e.message;b.disabled=false;}
+  };
+  line.append(b);
+ }
+ if(r.status==='candidate'){line.append(title,who,due);button('confirm');button('ignore');}
+ else if(r.status==='open'){button('complete');line.append(due);button('postpone');button('ignore');}
+ else button('reopen');
+ card.append(line,note);
+ return card;
 }
-$('libraryTab').onclick=()=>mode(false);$('crmTab').onclick=()=>mode(true);
+async function loadTasks(page=1){
+ const request=++taskSerial;
+ try{
+  const d=await post('tasks',{status:taskFilter,query:$('taskQuery').value.trim(),page});
+  if(request!==taskSerial)return;
+  if(!d.items.length&&page>1)return loadTasks(page-1);
+  taskPage=page;
+  $('taskCount').textContent=d.counts.open+' 项进行中 · '+d.overdue+' 项逾期 · '+d.counts.candidate+' 项待确认';
+  $('taskTabs').replaceChildren(...Object.entries(taskStates).map(([k,label])=>{
+   const count=k==='all'?Object.values(d.counts).reduce((a,b)=>a+b,0):d.counts[k];
+   const b=make('button',label+' '+count);b.setAttribute('aria-pressed',String(k===taskFilter));
+   b.onclick=()=>{taskFilter=k;loadTasks();};return b;
+  }));
+  $('taskList').replaceChildren(...d.items.map(taskCard));
+  if(!d.items.length)$('taskList').append(make('p','暂无匹配事项。仅明确的承诺语句会进入待确认列表。','muted'));
+  $('taskPrev').disabled=page===1;$('taskNext').disabled=!d.more;$('taskPage').textContent='第 '+page+' 页';
+ }catch(e){if(request===taskSerial){$('taskCount').textContent=e.message;$('taskList').replaceChildren();}}
+}
+$('taskPrev').onclick=()=>loadTasks(taskPage-1);$('taskNext').onclick=()=>loadTasks(taskPage+1);
+$('taskReload').onclick=()=>loadTasks(taskPage);
+let taskDelay;
+$('taskQuery').oninput=()=>{clearTimeout(taskDelay);taskSerial++;taskDelay=setTimeout(()=>loadTasks(),180);};
+function mode(name){
+ for(const id of ['library','crm','tasks']){
+  $(id).hidden=name!==id;$(id+'Tab').setAttribute('aria-pressed',String(name===id));
+ }
+ if(name==='crm')refresh();else if(name==='tasks')loadTasks();else load();
+}
+$('libraryTab').onclick=()=>mode('library');$('crmTab').onclick=()=>mode('crm');$('tasksTab').onclick=()=>mode('tasks');
 load();
 })();
 """

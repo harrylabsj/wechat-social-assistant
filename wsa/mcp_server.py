@@ -10,7 +10,7 @@ import sys
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import watch_service
+from . import commitments, watch_service
 from .audit import audit_report_to_dict, build_audit_report, render_audit_report_markdown
 from .benchmark import benchmark_report_to_dict, run_perception_benchmark
 from .cli import (
@@ -109,7 +109,7 @@ from .web import build_crm_view, save_contact_meta
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.7.0"
 SERVER_SCHEMA_VERSION = "1.4.0"
 MCP_CAPABILITIES = (
     "read_relationship_memory",
@@ -461,6 +461,27 @@ MCP_TOOLS = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "list_commitments",
+        "description": "只读查看承诺候选和待办。候选及完成线索需人工核实，不代表事实。",
+        "inputSchema": {"type":"object","additionalProperties":False,"properties":{
+            "status":{"type":"string","enum":["all", *commitments.STATES]},
+            "query":{"type":"string","maxLength":200},"page":{"type":"integer","minimum":1}}},
+        "annotations": {"readOnlyHint":True,"destructiveHint":False,"idempotentHint":True},
+    },
+    {
+        "name": "update_commitment",
+        "description": "仅在用户明确授权后更新一条待办。确认时必须明确责任人。不会发送消息。",
+        "inputSchema": {"type":"object","additionalProperties":False,
+            "required":["task_id","revision","action","confirmed","confirmation_text"],
+            "properties":{"task_id":{"type":"integer","minimum":1},"revision":{"type":"integer","minimum":0},
+                "action":{"type":"string","enum":list(commitments.TRANSITIONS)},
+                "actor":{"type":"string","enum":["me","other"]},"title":{"type":"string","maxLength":220},
+                "due":{"type":"string","description":"YYYY-MM-DD；确认时传空字符串可清除日期"},
+                "confirmed":{"type":"boolean","enum":[True]},
+                "confirmation_text":{"type":"string","enum":[commitments.CONFIRMATION]}}},
+        "annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False},
     },
     {
         "name": "search_messages",
@@ -877,6 +898,10 @@ def _handle_tool_call(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("tools/call requires a tool name")
     if not isinstance(arguments, dict):
         raise ValueError("tools/call arguments must be an object")
+    if name in {"list_commitments","update_commitment"}:
+        operation = "list" if name == "list_commitments" else "update"
+        result = commitments.dispatch(_db_path({}), operation, arguments)
+        return _tool_result(json.dumps(result, ensure_ascii=False), result)
     if name in watch_service.TOOLS:
         # Bind to the host-selected database. No model-supplied paths or process IDs.
         payload = watch_service.control(_db_path({}), name, arguments)

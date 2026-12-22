@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import time
 
+from . import commitments
 from .audit import (
     build_audit_report,
     delete_contact_data,
@@ -186,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ingest error: {exc}", file=sys.stderr)
         return 2
     except (ValueError, OSError, sqlite3.Error) as exc:
-        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy"}:
+        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task"}:
             raise
         print(f"操作失败。{exc}", file=sys.stderr)
         return 2
@@ -205,6 +206,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     init_cmd = sub.add_parser("init", help="Create the local SQLite database.")
     init_cmd.set_defaults(func=cmd_init)
+
+    tasks = sub.add_parser("tasks", help="查看承诺候选、已确认待办和完成线索。")
+    tasks.add_argument("--status", choices=("all", *commitments.STATES), default="all")
+    tasks.add_argument("--query", default="")
+    tasks.add_argument("--page", type=int, default=1)
+    tasks.set_defaults(func=cmd_tasks)
+    task = sub.add_parser("task", help="确认、延期、完成、忽略或重新核对一条待办。")
+    task.add_argument("task_id", type=int)
+    task.add_argument("action", choices=tuple(commitments.TRANSITIONS))
+    task.add_argument("--revision", type=int, required=True)
+    task.add_argument("--actor", choices=("me","other"))
+    task.add_argument("--due", help="YYYY-MM-DD，确认时传空字符串可清除建议日期")
+    task.add_argument("--title")
+    task.add_argument("--yes", action="store_true", help="明确同意本次操作")
+    task.set_defaults(func=cmd_tasks)
 
     messages = sub.add_parser("messages", help="只读查找带时间的消息，按消息时间倒序，每页 40 条。")
     messages.add_argument("--query", default="")
@@ -656,6 +672,17 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_init(args: argparse.Namespace) -> int:
     init_db(args.db)
     print(f"initialized {args.db} schema={schema_version(args.db)}")
+    return 0
+
+
+def cmd_tasks(args: argparse.Namespace) -> int:
+    if args.command == "tasks":
+        result = commitments.list_tasks(args.db, status=args.status, query=args.query, page=args.page)
+    else:
+        result = commitments.update_task(args.db, task_id=args.task_id, action=args.action,
+            revision=args.revision, actor=args.actor, title=args.title, due=args.due,
+            confirmed=args.yes, confirmation_text=commitments.CONFIRMATION)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 

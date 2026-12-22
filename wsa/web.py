@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
+from . import commitments
 from .connectors import connector_statuses
 from .identity import change, links
 from .library import Library, IMAGE_LIMIT
@@ -1273,7 +1274,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not self._trusted_origin():
             self._send_error_json(403, "cross-origin request rejected")
             return
-        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity"}:
+        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity", "/api/tasks"}:
             self._send_error_json(404, "not found")
             return
         # A JSON content type cannot be produced by a CORS "simple request",
@@ -1304,7 +1305,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "invalid JSON body")
             return
         try:
-            if parsed.path == "/api/identity":
+            if parsed.path == "/api/tasks":
+                operation = payload.pop("operation", "list")
+                result = commitments.dispatch(self.server.db_path, operation, payload)
+            elif parsed.path == "/api/identity":
                 result = change(self.server.db_path, payload)
             elif parsed.path == "/api/library":
                 if payload.get("action") == "evidence":

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .commitments import list_tasks
 from .candidates import RelationshipCandidate, discover_relationship_candidates
 from .profiles import ContactProfile, build_profiles
 from .relationship_quality import RelationshipQualityCard, build_relationship_quality_cards
@@ -15,7 +16,6 @@ from .suggestions import Suggestion, build_suggestions
 from .timefmt import format_display_time, normalize_datetime
 
 
-COMMITMENT_ACTIONS = {"补回复", "确认时间", "项目跟进", "回答问题"}
 NOISE_NAMES = {
     "时间",
     "来源",
@@ -65,7 +65,7 @@ def build_relationship_dashboard(
     analysis_time = _analysis_time(as_of)
     profiles = build_profiles(db_path)
     suggestions = build_suggestions(db_path, as_of=analysis_time, limit=1000, min_score=min_score)
-    all_suggestions = build_suggestions(db_path, as_of=analysis_time, limit=1000, min_score=0)
+    tasks = list_tasks(db_path, status="open", as_of=analysis_time)
     cards = build_relationship_quality_cards(
         db_path,
         profiles=profiles,
@@ -81,11 +81,13 @@ def build_relationship_dashboard(
         priority_followups=tuple(_priority_followups(suggestions, limit=limit)),
         cooling_contacts=tuple(_cooling_contacts(cards, limit=limit)),
         candidate_opportunities=tuple(_candidate_opportunities(candidates, limit=limit)),
-        open_commitments=tuple(_open_commitments(all_suggestions, limit=limit)),
+        open_commitments=tuple(_open_commitments(tasks["items"], limit=limit)),
         high_value_groups=tuple(_high_value_groups(profiles, candidates, limit=limit)),
         noisy_groups=tuple(_noisy_groups(profiles, candidates, limit=limit)),
         source_updates=tuple(_source_updates(sources, limit=limit)),
-        stats=_dashboard_stats(profiles, suggestions, candidates, sources),
+        stats={**_dashboard_stats(profiles, suggestions, candidates, sources),
+               "commitments_open": tasks["counts"]["open"], "commitments_pending": tasks["counts"]["candidate"],
+               "commitments_overdue": tasks["overdue"]},
     )
 
 
@@ -178,14 +180,19 @@ def _candidate_opportunities(candidates: list[RelationshipCandidate], *, limit: 
     ]
 
 
-def _open_commitments(suggestions: list[Suggestion], *, limit: int) -> list[DashboardEntry]:
-    commitments = [
-        _entry_from_suggestion(suggestion)
-        for suggestion in suggestions
-        if not _is_noise_name(suggestion.person_name)
-        if suggestion.action in COMMITMENT_ACTIONS
-    ]
-    return commitments[:limit]
+def _open_commitments(tasks, *, limit: int) -> list[DashboardEntry]:
+    result = []
+    for task in tasks[:limit]:
+        due = task["due"] or "未设截止日"
+        actor = "我负责" if task["actor"] == "me" else "等对方"
+        if task["overdue"]:
+            due += " · 已逾期"
+        result.append(DashboardEntry(
+            name=task["name"], kind="commitment", score=100 if task["overdue"] else 50,
+            reason=f"{actor} · {due} · {task['title']}",
+            action="核对完成线索" if task["hint"] else "跟进待办",
+            source=f"采集 #{task['capture_id']}", evidence_at=task["event_at"]))
+    return result
 
 
 def _high_value_groups(

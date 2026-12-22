@@ -157,7 +157,7 @@ class MessageTests(unittest.TestCase):
                 conn.execute(f"drop trigger library_observation_{action}")
             conn.executescript("""drop view message_records; drop table library_documents;
                drop table if exists library_fts; drop table library_dirty;
-               drop index library_month; delete from schema_migrations where version=6;""")
+               drop index library_month; delete from schema_migrations where version>=6;""")
         before = self.db.read_bytes()
         self.assertEqual(search_messages(self.db,"示例")["engine"],"legacy")
         with self.assertRaises(DatabaseMigrationError):
@@ -168,7 +168,7 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(self.rows("select image_managed from captures"),[(1,)])
         with connect(copy) as conn:
             self.assertEqual(conn.execute("select image_managed from captures").fetchone()[0],0)
-            self.assertEqual(conn.execute("select max(version) from schema_migrations").fetchone()[0],6)
+            self.assertEqual(conn.execute("select max(version) from schema_migrations").fetchone()[0],7)
         with self.assertRaises(FileExistsError):
             upgrade_copy(self.db,copy.parent)
 

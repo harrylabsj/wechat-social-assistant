@@ -49,6 +49,8 @@ class MCPServerContractTests(unittest.TestCase):
                 "confirm_relationship_candidate",
                 "list_feedback",
                 "record_feedback",
+                "list_commitments",
+                "update_commitment",
                 "search_messages",
                 "list_recent_captures",
                 "get_capture_observations",

@@ -22,6 +22,9 @@ AUDIT_TABLES = (
     "contact_links",
     "message_times",
     "message_records",
+    "commitments",
+    "commitment_sources",
+    "commitment_events",
     "capture_interactions",
     "captures",
     "perception_runs",
@@ -231,6 +234,8 @@ def _table_counts(conn) -> dict[str, int]:
 
 
 def _table_rows(conn, table: str) -> list[dict[str, Any]]:
+    if table == "commitments":
+        return [dict(r) for r in conn.execute("select id,owner_id,evidence,speaker,event_at,due,title,actor,status,revision,updated_at from commitments order by id")]
     order = "capture_id,slot" if table == "message_records" else "rowid"
     return [dict(row) for row in conn.execute(f"select * from {table} order by {order}").fetchall()]
 

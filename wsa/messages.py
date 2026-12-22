@@ -80,12 +80,12 @@ def rebuild(conn):
     conn.execute("delete from library_documents")
     count = 0
     for row in conn.execute("select id from captures order by id"):
-        refresh(conn, row[0], new=True)
+        refresh(conn, row[0], new=True, sync_tasks=False)
         count += 1
     return count
 
 
-def refresh(conn, capture_id, *, new=False):
+def refresh(conn, capture_id, *, new=False, sync_tasks=True):
     """Replace only this capture's derived rows inside the caller's write transaction."""
     row = conn.execute("""select p.name,c.clean_text,c.corrected_text,c.source,m.message_at
             from captures c join people p on p.id=c.person_id
@@ -155,6 +155,9 @@ def refresh(conn, capture_id, *, new=False):
     conn.executemany("""insert into library_documents
         (capture_id,slot,zone,title,body,message_at,speaker,stamp,occurrence,reviewed,terms)
         values(?,?,?,?,?,?,?,?,?,?,?)""", documents)
+    if sync_tasks:
+        from .commitments import sync
+        sync(conn, capture_id)
 
 
 def _matching_owners(conn, query):

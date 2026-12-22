@@ -28,7 +28,7 @@ class RelationshipDashboardTests(unittest.TestCase):
         self.assertTrue(any(item.name == "张三" for item in dashboard.priority_followups))
         self.assertTrue(any(item.name == "李四" for item in dashboard.cooling_contacts))
         self.assertTrue(any(item.name == "赵六" for item in dashboard.candidate_opportunities))
-        self.assertTrue(any(item.name == "张三" for item in dashboard.open_commitments))
+        self.assertFalse(dashboard.open_commitments)  # A follow-up suggestion is not a confirmed promise.
         self.assertTrue(any(item.name == "医疗AI路演群（6）" for item in dashboard.high_value_groups))
         self.assertTrue(any(item.name == "闲聊群（20）" for item in dashboard.noisy_groups))
         self.assertTrue(any(item.name == "陈明" for item in dashboard.source_updates))
