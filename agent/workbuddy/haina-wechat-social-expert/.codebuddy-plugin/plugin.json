@@ -1,6 +1,6 @@
 {
   "name": "haina-wechat-social-expert",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "WorkBuddy relationship assistant with bundled wechat-watch, local search, commitments and reviewed drafts. Python 3.11+ required. Foreground capture on macOS only.",
   "author": {
     "name": "HaiDong Jiang"
@@ -26,7 +26,7 @@
     "en": "Social Assistant"
   },
   "displayDescription": {
-    "zh": "在对话中整理微信跟进、承诺和联系人记忆，审核草稿。内置采集服务，需 Python 3.11+，仅 Mac 支持授权后采集前台微信窗口。",
+    "zh": "在对话中还原微信私聊、整理跟进、承诺和联系人记忆，审核草稿。仅限一对一私聊，需 Python 3.11+，仅 Mac 支持授权后采集前台微信窗口。",
     "en": "Search locally captured chats, review priorities, manage commitments and approve drafts in WorkBuddy. No automatic sending."
   },
   "avatar": "avatars/wechat-social-assistant.png",

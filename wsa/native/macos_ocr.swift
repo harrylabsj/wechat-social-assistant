@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import Vision
 
-if CommandLine.arguments.count != 2 {
+if ![2, 3, 5].contains(CommandLine.arguments.count) {
     fputs("usage: macos_ocr IMAGE_PATH\n", stderr)
     exit(64)
 }
@@ -21,7 +21,27 @@ request.recognitionLevel = .accurate
 request.usesLanguageCorrection = true
 request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
 
-let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+// Crop pixels before Vision sees them. Project normalized coordinates back to the window.
+let width = CGFloat(cgImage.width)
+let height = CGFloat(cgImage.height)
+var area = CGRect(x: 0, y: 0, width: width, height: height)
+let args = CommandLine.arguments
+if args.count == 3 && args[2] == "header" {
+    area.size.height = ceil(height * 0.065)
+} else if args.count == 5 && args[2] == "body",
+          let x = Double(args[3]), x >= 0.16 && x <= 0.46 {
+    area = CGRect(x: width * CGFloat(x), y: height * 0.06,
+                  width: width * (1 - CGFloat(x)), height: height * 0.825).integral
+} else if args.count != 2 {
+    exit(64)
+}
+guard let cropped = cgImage.cropping(to: area) else { exit(65) }
+if args.count == 5 && args[4] == "retain" {
+    guard let png = NSBitmapImageRep(cgImage: cropped).representation(using: .png, properties: [:])
+    else { exit(65) }
+    do { try png.write(to: imageURL, options: .atomic) } catch { exit(65) }
+}
+let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
 do {
     try handler.perform([request])
 } catch {
@@ -57,10 +77,10 @@ let observations = (request.results ?? [])
             text: text,
             confidence: observation.confidence,
             bbox: BoundingBox(
-                x: Double(box.origin.x),
-                y: Double(box.origin.y),
-                width: Double(box.size.width),
-                height: Double(box.size.height)
+                x: Double((area.minX + box.origin.x * area.width) / width),
+                y: Double((height - area.maxY + box.origin.y * area.height) / height),
+                width: Double(box.size.width * area.width / width),
+                height: Double(box.size.height * area.height / height)
             ),
             source: "vision"
         )

@@ -507,6 +507,14 @@ def ingest_capture(
     captured_at = captured_at or now_iso()
     if interaction_at is _AUTO_INTERACTION:
         interaction_at = captured_at
+    if source in ("watch", "workbuddy-watch"):
+        from .direct import header
+        from .layout import interface_kind
+        if observations and any(o.bbox for o in observations):
+            if not header(observations):
+                raise EmptyCaptureError("跳过非私聊或无法确认的界面")
+        elif interface_kind(raw_text):
+            raise EmptyCaptureError("跳过非聊天界面")
     layout = split_window(observations or ())
     parsed = parse_capture(
         layout.transcript if layout else raw_text,

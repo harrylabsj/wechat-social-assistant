@@ -114,7 +114,7 @@ class ServiceTests(unittest.TestCase):
     def test_pause_during_ocr_discards_frame(self):
         ocr = self.simulate_frame()
         self.call("watch_config", keep_images=True)
-        def pause(_):
+        def pause(_, **kwargs):
             self.call("watch_pause")
             return "合成数据"
         ocr.side_effect = pause

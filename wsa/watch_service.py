@@ -19,7 +19,7 @@ from threading import Thread
 from . import proactive, retention
 from .watch_menu import WatchMenu
 from .autostart import LABEL, _job, _read_job
-from .ocr import CaptureError, capture_screenshot, frontmost_app_status, frontmost_window_id, next_capture_path, ocr_image
+from .ocr import CaptureError, capture_screenshot, frontmost_app_status, frontmost_window_id, next_capture_path, direct_ocr as ocr_image
 from .settings import load_settings, secure_directory
 from .status import _registered, _watch_file
 from .store import EmptyCaptureError, ingest_capture, now_iso
@@ -158,7 +158,8 @@ def _today(db):
     if not db.is_file():
         return {"fragments": 0, "conversations": 0}
     try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+        from . import direct
+        with closing(direct.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             conn.execute("pragma trusted_schema=off")
             row = conn.execute("""
                 select count(*), count(distinct person_id) from captures
@@ -183,7 +184,7 @@ def status(db):
             "paused": phase == "paused",
             "resume_at": datetime.fromtimestamp(until).astimezone().isoformat() if until else None,
             **{k: policy[k] for k in OPTIONS},
-            **{k: info[k] for k in ("pid", "started", "inserted", "duplicates", "unchanged",
+            **{k: info[k] for k in ("pid", "started", "inserted", "duplicates", "unchanged", "filtered",
                                      "errors", "last_result", "last_capture") if k in info}}
 
 
@@ -271,7 +272,9 @@ def _frame(db, session, policy, previous):
             return "unchanged", previous
         if not _allowed(db, session, policy):
             return "cancelled", None
-        text = ocr_image(frame)
+        text = ocr_image(frame, retain=policy["keep_images"])
+        if text is None:
+            return "filtered", fingerprint
         if frontmost_window_id() != window or not _allowed(db, session, policy):
             return "cancelled", None
         image = None
@@ -306,7 +309,7 @@ def run(db, log):
     """Caller owns the same exclusive watch_registration as the interactive CLI."""
     db = Path(db).resolve()
     info = dict(pid=os.getpid(), session=secrets.token_hex(16), started=now_iso(),
-                inserted=0, duplicates=0, unchanged=0, errors=0, last_result="starting")
+                inserted=0, duplicates=0, unchanged=0, filtered=0, errors=0, last_result="starting")
     previous = None
     last_check = last_frame = float("-inf")
     policy = _policy(db)
@@ -338,7 +341,7 @@ def run(db, log):
             phase = _phase(current, datetime.now())
             if reminder is not None:
                 reminder.tick(menu,current["brief_at"],paused=phase=="paused")
-            failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "cancelled"}
+            failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "filtered", "cancelled"}
             menu.update("error" if failure and phase == "running" else phase)
             now = time.monotonic()
             if _capture_changed(current, policy) or phase != "running":
@@ -354,7 +357,7 @@ def run(db, log):
                     elif due:
                         last_frame = now
                         result, previous = _frame(db, info["session"], policy, previous)
-                        if result in {"inserted", "duplicates", "unchanged"}:
+                        if result in {"inserted", "duplicates", "unchanged", "filtered"}:
                             info[result] += 1
                         if result in {"inserted", "duplicates"}:
                             info["last_capture"] = now_iso()

@@ -5,6 +5,10 @@ description: 在社交助手中检查微信采集服务、调整时段和间隔�
 
 # 微信后台采集
 
+仅处理一对一私聊。顶部标题含括号人数的窗口为群聊，群聊、系统页、未知页均跳过，不查群聊、不读左栏、不绕过过滤查看历史原文。截图时间不等于发言时间，误识别时请提醒用户核对。
+
+“过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查截图入库次数才用 recent_captures。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
+
 只通过本专家的 wsa-runtime 和它的调用表操作。不要寻找同名全局技能。用户只在当前对话里选择和确认。不要将脚本、路径、确认词或记录编号交给用户操作。
 
 - 问“现在会截屏吗”先看 watch_status。依次核对 state、hours、paused、last_capture、last_result 和 errors。没有 last_capture 时说明本进程暂无成功记录。即使运行中也只处理前台可见的微信窗口。今天新增的片段不代表完整聊天。

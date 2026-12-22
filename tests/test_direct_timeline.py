@@ -1,0 +1,131 @@
+import _env_guard  # noqa: F401
+
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from wsa import direct, timeline, workbuddy, ocr
+from wsa.layout import split_window
+from wsa.observations import OCRObservation
+from wsa.store import EmptyCaptureError, ingest_capture
+
+
+def box(text, x, y, width=.09, confidence=.99):
+    return OCRObservation(text, confidence, x, y, width, .018)
+
+
+def screen(title="张三"):
+    return [box("搜索",.05,.96), box(title,.25,.96),box("侧栏测试",.1,.6),
+            box("昨天 21:15",.58,.81),box("第一行",.3,.76),box("第二行",.3,.74),
+            box("收到（12）",.85,.64),box("输入区",.3,.04)]
+
+
+class DirectTests(unittest.TestCase):
+    def setUp(self):
+        self.db = Path(self.enterContext(TemporaryDirectory())) / "social.db"
+        self.now = datetime.fromisoformat("2026-12-22T12:00:00+08:00")
+
+    def add(self, rows, **kw):
+        return ingest_capture(self.db, raw_text="\n".join(r.text for r in rows),
+                              observations=rows, source="workbuddy-watch", distinct=True, **kw)
+
+    def test_header_gate(self):
+        for name in ["班级（１２）", "同事( 13 )", "开发群", "公众号", "文件传输助手",
+                     "设置", "切换账号", "搜索结果", "朋友 (5", "服务通知"]:
+            with self.subTest(name=name):
+                self.assertIsNone(direct.header(screen(name)))
+        for extra in [[box("（",.33,.96),box("12",.35,.96),box("）",.39,.96)],
+                      [box("( ８ )",.4,.95)], [box("群聊",.8,.97)]]:
+            self.assertIsNone(direct.header(screen()+extra))
+        self.assertEqual(direct.header(screen()).text,"张三")
+        self.assertIsNone(direct.header(screen()[1:]))
+        self.assertIsNone(direct.header([screen()[0], box("张三",.25,.96,confidence=.3)]))
+
+    def test_group_rejected_before_body_ocr(self):
+        with patch.object(ocr,"ensure_ocr_helper",return_value="ocr"), patch.object(ocr,"_run") as run, \
+                patch.object(ocr,"_parse_ocr_output",return_value=screen("同事（18）")[:2]):
+            run.return_value.returncode = 0
+            self.assertIsNone(ocr.direct_ocr("mock.png",retain=True))
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-1],"header")
+        with self.assertRaises(EmptyCaptureError):
+            self.add(screen("同事（18）"))
+        with self.assertRaises(EmptyCaptureError):
+            ingest_capture(self.db,raw_text="进入微信\n切换账号",source="watch")
+
+    def test_regions(self):
+        with patch.object(ocr,"ensure_ocr_helper",return_value="ocr"), patch.object(ocr,"_run") as run, \
+                patch.object(ocr,"_parse_ocr_output",side_effect=[screen()[:2],screen()]):
+            run.return_value.returncode = 0
+            text = ocr.direct_ocr("mock.png",retain=True)
+            self.assertNotIn("侧栏测试",text)
+            self.assertNotIn("输入区",text)
+            self.assertIn("收到（12）",text)
+            self.assertEqual(run.call_args.args[0][-1],"retain")
+
+    def test_boundary_direction_anchor(self):
+        rows = timeline.bubbles(split_window(screen()),self.now)
+        self.assertEqual([m.body for m in rows], ["第一行\n第二行","收到（12）"])
+        self.assertEqual([m.direction for m in rows],["incoming","outgoing"])
+        self.assertEqual(rows[0].anchor, ("2026-12-21T21:15:00+08:00","relative"))
+
+    def test_calendar(self):
+        for raw, expected in [("昨天 晚上9：03","2026-12-21T21:03"),("星期一 08:00","2026-12-21T08:00"),
+                              ("2024年2月29日 18:20","2024-02-29T18:20"),("12月31日 23:59","2025-12-31T23:59"),
+                              ("上午12:01","2026-12-22T00:01"),("11:25","2026-12-22T11:25")]:
+            self.assertEqual(timeline.separator(raw,self.now)[0][:16],expected)
+        for raw in ("13:00", "2026年2月30日 09:10", "10:60", "明天 07:00", "方案11:00"):
+            self.assertIsNone(timeline.separator(raw,self.now))
+
+    def test_overlap_and_identity(self):
+        batch = timeline.bubbles(split_window(screen()),self.now)
+        stream = timeline.Stream()
+        self.assertFalse(stream.add(1,self.now,batch))
+        self.assertFalse(stream.add(2,self.now,batch))
+        self.assertEqual(len(stream.add(1,self.now,batch+[batch[1]])), 2)
+        self.assertFalse(stream.add(1,self.now+timedelta(days=1),batch))
+        self.assertFalse(timeline.overlap([batch[0]], [batch[0]]))
+        self.assertFalse(timeline.overlap([batch[0]]*2, [batch[0]]*3))
+        other = timeline.bubbles(split_window(screen()),self.now)
+        other[0].body = "第一行\n第二行 123"
+        self.assertFalse(timeline.overlap(batch, other))
+
+    def test_next_day_requires_strong_overlap(self):
+        msgs = [timeline.Bubble(f"这是第{i}条不同的正文", "incoming", "", None, (i,)) for i in range(6)]
+        stream = timeline.Stream()
+        stream.add("A", self.now, msgs)
+        self.assertEqual(len(stream.add("A", self.now + timedelta(days=1), msgs[1:])), 5)
+        self.assertFalse(stream.add("A", self.now + timedelta(days=4), msgs[1:]))
+
+    def test_workbuddy_read_only_isolation(self):
+        import sqlite3
+        from contextlib import closing
+        self.add(screen())
+        ingest_capture(self.db,raw_text="我会提交方案",contact_hint="项目群（2）",source="manual")
+        # Simulate a pre-upgrade capture misattributed to the same person.
+        old = screen("同事(8)")
+        old[4] = box("不应展示",.3,.76)
+        ingest_capture(self.db,raw_text="不应展示",contact_hint="张三",observations=old,source="legacy")
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("update captures set source='workbuddy-watch' where source='legacy'")
+        before=self.db.read_bytes()
+        call=lambda op,**kw: workbuddy.call(self.db,op,kw)
+        self.assertEqual(call("recent_captures")["total"],1)
+        res=call("recent_messages")
+        self.assertEqual(res["total"],2)
+        self.assertIsNone(res["items"][0]["message_at"])
+        self.assertNotIn("items",call("recent_messages",summary_only=True))
+        for op in ("search_messages","search_transcripts","search_contacts"):
+            for q in ("不应展示","侧栏测试","项目群（2）"):
+                self.assertEqual(call(op,query=q)["total"],0)
+        self.assertEqual(call("search_messages",query="第一行")["total"],1)
+        self.assertNotIn("不应展示",str(call("get_memory_card",name="张三")))
+        self.assertEqual(call("list_commitments")["items"],[])
+        self.assertEqual(call("get_daily_brief")["counts"]["review"],0)
+        for op,args in [("get_memory_card",{"name":"项目群（2）"}),("recent_messages",{"page":True}),
+                        ("add_transcript",dict(name="新群（4）",content="不能录入",confirmed=True,
+                                               confirmation_text="save provided transcript"))]:
+            with self.assertRaises(ValueError):
+                call(op,**args)
+        self.assertEqual(before,self.db.read_bytes())

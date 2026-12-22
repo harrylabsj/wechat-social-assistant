@@ -118,3 +118,19 @@ def history_messages(layout: Layout, edits: dict[int, str] | None = None, speake
         overrides = {speakers[r.sequence] for r in block if speakers and r.sequence in speakers}
         if block and len(overrides) <= 1:
             yield effective(stamp), next(iter(overrides), names[0]), "\n".join(map(effective, block))
+
+
+def interface_kind(text: str) -> str | None:
+    """Only classify compact, multi-control screens, never individual chat keywords."""
+    lines = {re.sub(r"\s+", "", s).casefold() for s in text.splitlines() if s.strip()}
+    if len(lines) > 24 or len(text) > 500:
+        return None
+    if ({"进入微信", "切换账号"} <= lines or {"登录", "切换账号"} <= lines
+            or {"切换帐号", "进入微信"} <= lines or {"login", "switchaccount"} <= lines
+            or {"请在手机上确认登录", "取消"} <= lines):
+        return "login"
+    if len(lines & {"账号设置", "通用设置", "快捷键", "消息通知", "文件管理", "关于微信"}) >= 3:
+        return "settings"
+    if "搜索" in lines and len(lines & {"搜索结果", "搜一搜", "聊天记录", "最近搜索", "搜索指定内容"}) >= 2:
+        return "search"
+    return None

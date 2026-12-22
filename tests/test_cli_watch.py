@@ -28,7 +28,7 @@ class WatchLogTests(unittest.TestCase):
     def test_window_ocr_prefers_right_panel_chat_title_over_chat_list_rows(self):
         observations = (
             OCRObservation(text="Q 搜索", bbox_x=0.05, bbox_y=0.96, bbox_width=0.03, bbox_height=0.02),
-            OCRObservation(text="李四』", bbox_x=0.21, bbox_y=0.96, bbox_width=0.04, bbox_height=0.02),
+            OCRObservation(text="李四』", confidence=1, bbox_x=0.21, bbox_y=0.96, bbox_width=0.04, bbox_height=0.02),
             OCRObservation(text="好的，周六见", bbox_x=0.25, bbox_y=0.88, bbox_width=0.12, bbox_height=0.02),
         )
 
@@ -47,7 +47,7 @@ class WatchLogTests(unittest.TestCase):
                 "Q 搜索\n李四』\n好的，周六见",
                 (
                     OCRObservation(text="Q 搜索", bbox_x=0.05, bbox_y=0.96, bbox_width=0.03, bbox_height=0.02),
-                    OCRObservation(text="李四』", bbox_x=0.21, bbox_y=0.96, bbox_width=0.04, bbox_height=0.02),
+                    OCRObservation(text="李四』", confidence=1, bbox_x=0.21, bbox_y=0.96, bbox_width=0.04, bbox_height=0.02),
                     OCRObservation(text="好的，周六见", bbox_x=0.25, bbox_y=0.88, bbox_width=0.12, bbox_height=0.02),
                 ),
             )
@@ -60,7 +60,7 @@ class WatchLogTests(unittest.TestCase):
                 patch("wsa.cli.frontmost_app_status", return_value=SimpleNamespace(name="微信", method="swift", detail="ok")),
                 patch("wsa.cli.next_capture_path", return_value=image_path),
                 patch("wsa.cli.capture_screenshot", side_effect=fake_capture),
-                patch("wsa.cli.ocr_image", return_value=ocr_result),
+                patch("wsa.ocr.direct_ocr", return_value=ocr_result),
                 patch("wsa.cli.time.sleep", side_effect=KeyboardInterrupt),
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
@@ -285,7 +285,7 @@ class WatchLogTests(unittest.TestCase):
                 ),
                 patch("wsa.cli.next_capture_path", return_value=image_path),
                 patch("wsa.cli.capture_screenshot", side_effect=fake_capture),
-                patch("wsa.cli.ocr_image", return_value="李四\n最近看到一篇文章，挺有意思。"),
+                patch("wsa.ocr.direct_ocr", return_value="李四\n最近看到一篇文章，挺有意思。"),
                 patch("wsa.cli.time.sleep", side_effect=KeyboardInterrupt),
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
@@ -333,7 +333,7 @@ class WatchLogTests(unittest.TestCase):
                 ),
                 patch("wsa.cli.next_capture_path", return_value=image_path),
                 patch("wsa.cli.capture_screenshot", side_effect=fake_capture),
-                patch("wsa.cli.ocr_image", return_value=" \n\t\n"),
+                patch("wsa.ocr.direct_ocr", return_value=" \n\t\n"),
                 patch("wsa.cli.time.sleep", side_effect=KeyboardInterrupt),
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
@@ -377,7 +377,7 @@ class WatchLogTests(unittest.TestCase):
                 patch("wsa.cli.frontmost_app_status", side_effect=frontmost_sequence),
                 patch("wsa.cli.next_capture_path", return_value=image_path),
                 patch("wsa.cli.capture_screenshot", side_effect=fake_capture),
-                patch("wsa.cli.ocr_image", return_value="名称\n修改日期\n最近使用"),
+                patch("wsa.ocr.direct_ocr", return_value="名称\n修改日期\n最近使用"),
                 patch("wsa.cli.time.sleep", side_effect=KeyboardInterrupt),
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),

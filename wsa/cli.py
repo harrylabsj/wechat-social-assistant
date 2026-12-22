@@ -844,11 +844,25 @@ def cmd_quick_capture(args: argparse.Namespace) -> int:
     return cmd_capture(args)
 
 
+def _screen_text(args, path):
+    if getattr(args, "command", None) != "watch":
+        return ocr_image(path)
+    from .ocr import direct_ocr
+    text = direct_ocr(path, retain=True)
+    if text is None:
+        raise EmptyCaptureError("跳过非私聊或无法确认的界面")
+    return text
+
+
 def _capture_once(args: argparse.Namespace) -> CaptureOutcome:
     root = Path(args.db).parent
     captures_dir = resolve_captures_dir(args.db, getattr(args, "captures_dir", None))
     keep_failed_image = bool(getattr(args, "keep_failed_image", False))
     use_accessibility = args.mode == "accessibility"
+    if getattr(args, "command", None) == "watch":
+        keep_failed_image = False
+        if use_accessibility:
+            raise CaptureError("自动采集仅支持可核验私聊标题的窗口")
     contact_hint = _clean_window_title(getattr(args, "contact", None))
     image_path = None if use_accessibility else next_capture_path(root, captures_dir=captures_dir)
     capture_frames = 1
@@ -894,7 +908,7 @@ def _capture_once(args: argparse.Namespace) -> CaptureOutcome:
                     allowed_apps=tuple(getattr(args, "app", None) or ()),
                     backend=getattr(args, "capture_backend", "legacy"),
                 )
-                ocr_result = ocr_image(image_path)
+                ocr_result = _screen_text(args, image_path)
                 text = str(ocr_result)
                 observations = getattr(ocr_result, "observations", None)
                 if not contact_hint:
@@ -916,7 +930,7 @@ def _capture_once(args: argparse.Namespace) -> CaptureOutcome:
                 allowed_apps=tuple(getattr(args, "app", None) or ()),
                 backend=getattr(args, "capture_backend", "legacy"),
             )
-            ocr_result = ocr_image(image_path)
+            ocr_result = _screen_text(args, image_path)
             text = str(ocr_result)
             observations = getattr(ocr_result, "observations", None)
             if not contact_hint:

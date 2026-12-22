@@ -4,13 +4,14 @@ from __future__ import annotations
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+from . import direct
 
 from . import collaboration, local_model, outreach, retention, watch_service
 from .library import Library
 from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
-OPERATIONS = (*SHARED, "recent_captures", "search_messages", "search_contacts", "search_transcripts",
+OPERATIONS = (*SHARED, "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
               "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
               "add_transcript", "feedback")
 WRITER = "workbuddy-writer"
@@ -23,23 +24,49 @@ def _confirm(payload, phrase):
 
 
 def _search(db, operation, payload):
+    from . import timeline
+    from .privacy import redact_text
     query = payload.get("query")
     page = payload.get("page", 1)
     if (set(payload) - {"query","page"} or not isinstance(query,str) or not query.strip()
             or len(query)>120 or type(page) is not int or not 1<=page<=100000):
         raise ValueError("请输入明确的查询词，页码从 1 开始。")
-    zone = {"search_messages":"消息", "search_transcripts":"正文", "search_contacts":"名称"}[operation]
+    if not db.is_file():
+        return dict(items=[], total=0, page=page, more=False)
+    key = timeline.normalized(query)
     start = (page-1)*5
-    result = Library(db).search(dict(zone=zone,query=query,page=start//40,sort="message"))
-    if result["sources"][0]["error"] not in ("","尚未采集"):
-        raise ValueError("资料库暂时无法读取。")
-    items=[]
-    for r in result["items"][start%40:start%40+5]:
-        body=r["body"]
-        pos=max(0,body.casefold().find(query.strip().casefold())-42)
-        items.append(dict(name=r["name"],capture_id=r["id"],captured_at=r["at"],
-                          speaker=r["speaker"],message_at=r["message_at"],excerpt=body[pos:pos+180]))
-    return dict(items=items,total=result["total"],page=page,more=start+5<result["total"])
+    hits = []
+    with closing(direct.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
+        conn.execute("pragma query_only=on")
+        conn.execute("begin")
+        if operation == "search_contacts":
+            for title, last in conn.execute("""select title,max(captured_at) from allowed
+                    join captures on cid=id group by title order by 2 desc"""):
+                if key in timeline.normalized(title):
+                    hits.append(dict(name=title, captured_at=last))
+        else:
+            def add(item):
+                body = item.pop("body")
+                if not any(key in timeline.normalized(f) for f in (body,item["name"],item["speaker"])):
+                    return
+                body = redact_text(body)
+                pos = max(0,body.casefold().find(query.strip().casefold())-42)
+                hits.append(dict(item, excerpt=body[pos:pos+180]))
+
+            zone = "消息" if operation=="search_messages" else "正文"
+            for cid,stamp,name,body,speaker,when in conn.execute("""
+                    select c.id,c.captured_at,a.title,d.body,d.speaker,d.message_at
+                    from library_documents d join captures c on c.id=d.capture_id
+                    join allowed a on a.cid=c.id where d.zone=?
+                    and not exists(select 1 from library_dirty where capture_id=c.id)""", (zone,)):
+                add(dict(capture_id=cid,captured_at=stamp,name=name,body=body,
+                         speaker=speaker,message_at=when,inferred=False))
+            if zone == "消息":
+                for item in timeline.reconstruct(conn):
+                    add(item)
+            hits.sort(key=lambda x:(x["message_at"] or x.get("time_anchor") or x["captured_at"],
+                                    x["capture_id"]),reverse=True)
+    return dict(items=hits[start:start+5], total=len(hits), page=page, more=start+5<len(hits))
 
 
 def _recent_captures(db, payload):
@@ -66,7 +93,7 @@ def _recent_captures(db, payload):
         and not exists (select 1 from library_dirty x where x.capture_id=c.id)
         and not exists (select 1 from library_documents x
                         where x.capture_id=c.id and x.zone='待确认')"""
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+    with closing(direct.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
         conn.execute("pragma trusted_schema=off")
         conn.execute("pragma query_only=on")
         conn.execute("begin")
@@ -101,7 +128,7 @@ def _drafts(db, data):
         raise ValueError("草稿查询参数无效。")
     if not db.is_file():
         return {"items":[],"more":False}
-    with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+    with closing(direct.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
         c.row_factory=sqlite3.Row
         c.execute("pragma trusted_schema=off")
         rows=c.execute("""select id,person_name,draft_text,status,updated_at from outreach_drafts
@@ -134,6 +161,14 @@ def _writer_review(service, data):
 
 
 def call(db, operation, args):
+    token = direct.ACTIVE.set(True)
+    try:
+        return _dispatch(db, operation, args)
+    finally:
+        direct.ACTIVE.reset(token)
+
+
+def _dispatch(db, operation, args):
     if operation not in OPERATIONS or not isinstance(args,dict):
         raise ValueError("不支持的 WorkBuddy 操作。")
     db=Path(db).resolve()
@@ -141,7 +176,11 @@ def call(db, operation, args):
     data=args.copy()
     if {"db_path","db","agent","agent_id","requester","url","command","path"}.intersection(data):
         raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
-    if operation in ("search_messages","search_contacts","search_transcripts"):
+    direct.guard(db, operation, data)
+    if operation == "recent_messages":
+        from .timeline import recent
+        result = recent(db,data)
+    elif operation in ("search_messages","search_contacts","search_transcripts"):
         result=_search(db,operation,data)
     elif operation=="recent_captures":
         result=_recent_captures(db,data)

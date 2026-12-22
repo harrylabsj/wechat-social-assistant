@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from . import direct
 
 from . import local_model
 from .commitments import OBJECTS, _completion_hint
@@ -40,7 +41,7 @@ def _read(db):
     path=Path(db).resolve()
     if not path.is_file():
         raise ValueError("尚未创建主库。")
-    conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=3)
+    conn=direct.connect(path.as_uri()+"?mode=ro",uri=True,timeout=3)
     conn.row_factory=sqlite3.Row
     conn.execute("pragma trusted_schema=off")
     conn.execute("pragma query_only=on")

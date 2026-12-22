@@ -38,7 +38,7 @@ if (SOURCE_ROOT / "macos_ocr.swift").exists() and os.access(PROJECT_ROOT, os.W_O
     BINARY_ROOT = PROJECT_BINARY_ROOT
 else:
     BINARY_ROOT = Path.home() / "Library" / "Caches" / "wechat-social-assistant" / "bin"
-OCR_BINARY = BINARY_ROOT / "macos_ocr"
+OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v21"
 FRONTMOST_BINARY = BINARY_ROOT / "macos_frontmost_app"
 FRONTMOST_WINDOW_BINARY = BINARY_ROOT / "macos_frontmost_window"
 
@@ -479,3 +479,28 @@ def _needs_build(source: Path, binary: Path) -> bool:
     except FileNotFoundError:
         return True
     return source_mtime > binary_mtime
+
+
+def direct_ocr(image_path, *, retain=False):
+    """Inspect the same immutable snapshot twice. Only OCR the chat if the header passes."""
+    from .direct import header
+    binary = ensure_ocr_helper()
+
+    def scan(*args):
+        result = _run([str(binary), str(image_path), *args], timeout=OCR_TIMEOUT_SECONDS)
+        if result.returncode:
+            raise CaptureError("私聊区域识别失败")
+        return _parse_ocr_output(result.stdout)
+
+    top = scan("header")
+    title = header(top)
+    if not title:
+        return None
+    x = max(.16, title.bbox_x - .004)
+    body = scan("body", str(x), "retain" if retain else "discard")
+    search = next(r for r in top if r.bbox_x < .2 and r.bbox_y >= .94
+                  and ("搜索" in r.text or r.text.lower().endswith("search")))
+    rows = (search, title, *(r for r in body if r.bbox and r.bbox_x >= x and .115 <= r.bbox_y < .94))
+    if len(rows) == 2:
+        return None
+    return OCRText("\n".join(r.text for r in rows), rows)

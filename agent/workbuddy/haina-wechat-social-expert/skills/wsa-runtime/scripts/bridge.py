@@ -5,11 +5,11 @@ import json
 import sqlite3
 import sys
 
-VERSION = "2.0.2"
+VERSION = "2.1.0"
 READ = {
     "watch_status", "get_daily_brief", "get_memory_card", "list_commitments",
     "prepare_followup", "local_model_status", "list_handoffs", "list_drafts",
-    "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
+    "recent_messages", "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",

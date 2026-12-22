@@ -117,10 +117,14 @@ class HainaTests(unittest.TestCase):
         from datetime import datetime, timedelta, timezone
         from contextlib import closing
         import sqlite3
+        from wsa.observations import OCRObservation
         now = datetime(2026, 1, 2, 0, 20, tzinfo=timezone.utc)
         for n, seconds in enumerate([0, 3600, 3601, -1, 30, 40, 50, 60]):
             stamp = (now-timedelta(seconds=seconds)).astimezone(timezone(timedelta(hours=8))).isoformat()
-            ingest_capture(self.db, raw_text=f"测试记录{n} 验证码 123456", contact_hint="张三",
+            text = f"测试记录{n} 验证码 123456"
+            rows = [OCRObservation(t, 1, x, y, .09, .02) for t,x,y in
+                    [("搜索",.06,.96),("张三",.25,.96),(text,.31,.6)]]
+            ingest_capture(self.db, raw_text=text, observations=rows, contact_hint="张三",
                            captured_at=stamp, source="workbuddy-watch", message_at="2025-12-01T12:00")
         ingest_capture(self.db, raw_text="手工录入", contact_hint="张三", captured_at=now.isoformat())
         with closing(sqlite3.connect(self.db)) as c, c:
@@ -131,7 +135,7 @@ class HainaTests(unittest.TestCase):
         with patch("datetime.datetime", wraps=datetime) as clock:
             clock.now.return_value = now
             data = self.call("recent_captures")
-            self.assertEqual([data[k] for k in ("total","available","pending","other")], [6,3,1,2])
+            self.assertEqual([data[k] for k in ("total","available","pending","other")], [5,3,0,2])
             self.assertEqual([x["capture_id"] for x in data["items"]], [1,8,2])
             self.assertNotIn("123456", str(data))
             self.assertNotIn("items", self.call("recent_captures", summary_only=True))

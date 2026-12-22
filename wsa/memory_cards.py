@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from . import direct
 
 from .layout import UNASSIGNED
 from .privacy import redact_payload
@@ -56,7 +57,7 @@ def card(db, name):
     path = Path(db).resolve()
     if not path.is_file():
         raise ValueError("主库尚未建立。")
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as conn:
+    with closing(direct.connect(path.as_uri()+"?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("pragma trusted_schema=off")
         conn.execute("pragma query_only=on")

@@ -5,6 +5,10 @@ description: 供海纳在 WorkBuddy 内检查并调用本专家内置的微信�
 
 # 本机服务
 
+仅处理一对一私聊。顶部标题含括号人数的窗口为群聊，群聊、系统页、未知页均跳过，不查群聊、不读左栏、不绕过过滤查看历史原文。截图时间不等于发言时间，误识别时请提醒用户核对。
+
+“过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查截图入库次数才用 recent_captures。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
+
 以下操作由专家内部执行，用户只在 WorkBuddy 中作决定。通过本技能目录定位 scripts，不依赖工作目录。先看 references/commands.md 的操作表。不要猜测 API。
 
 1. 已内置服务，无需安装其他技能。首次访问用本技能 scripts/run.sh probe。Windows 使用 scripts/run.ps1 加同样参数。需要 Python 3.11+，未检测到时说明前提，可先根据用户提供的文字在对话内整理。ready 可直接使用。needs_init 表示没有主库，说明将在本机创建私人资料库，用户明确同意后用 initialize。legacy 表示发现旧资料，说明将创建升级副本，保留原库且不会管理旧图，获得单独授权后才用 upgrade-copy。两种操作均需按调用表通过标准输入传确认参数，执行后重新探测。初始化不授权截图，也不设置提醒。固定提醒无需探测。

@@ -2,6 +2,12 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 2.1.0 - Unreleased
+
+- Gate foreground OCR on a private chat header. Exclude group counts, ambiguous windows and system pages.
+- Reconstruct direct chat bubbles with inferred directions and separate time anchors. Suppress matched scrolling overlaps without rewriting original records.
+- Add WorkBuddy recent_messages and restrict its local relationship queries to eligible direct evidence.
+
 ## 2.0.0 - Unreleased
 
 - Keep user decisions in the WorkBuddy conversation. Add scoped search, draft review, a local writer role and content-free reminder responses. Background capture is status-only by default.

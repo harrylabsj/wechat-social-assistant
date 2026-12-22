@@ -10,8 +10,9 @@
 | watch_status | 无参。state 为 running、paused、scheduled、stopping、stopped；last_capture 指本次进程最后一次成功处理时间。today.fragments 为当天已归属的新增片段数，非完整消息数 |
 | get_reminder | 无参。只返回通用提示句 |
 | get_daily_brief | 无参。最多三人，按 items 顺序展示。保留 key 以接受追问 |
+| recent_messages | 过去一小时一对一私聊文字气泡，按采集时间倒序，每页 10 条。page 从 1 开始，summary_only=true 仅返回统计。unknown_time 统计无时间标签的气泡。|
 | recent_captures | 过去 60 分钟后台入库记录，默认每页 5 条，page 从 1 开始。summary_only=true 时只返回起止时间与数量。total 总数，available 可读正文数，pending 待确认数，other 其余不可展示数。more 表示还有下一页。 |
-| search_contacts、search_messages、search_transcripts | query 必填，page 从 1 开始，每页 5 条。分别为会话线索、带时间消息和正文。不要把左栏标题当好友身份 |
+| search_contacts、search_messages、search_transcripts | query 必填，page 从 1 开始，每页 5 条。分别为会话线索、私聊气泡和带时间消息和正文。不要把左栏标题当好友身份 |
 | get_memory_card | name 为完整私聊名称。confirmed、recent、inactive、open_tasks 分开展示 |
 | list_commitments | 可选 query、status、page。状态 all、candidate、open、done、ignored |
 | local_model_status | provider 必填，取值为 rules、ollama 或 apple |

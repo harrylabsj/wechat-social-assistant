@@ -3,7 +3,13 @@
 [![PyPI](https://img.shields.io/pypi/v/wechat-social-assistant)](https://pypi.org/project/wechat-social-assistant/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-本地优先的微信社交记录助手 MVP：从电脑版微信的可见窗口截图，使用 macOS 系统 OCR 识别文字，写入本地 SQLite，并生成关系跟进建议。
+## v2.1.0 私聊采集
+
+WorkBuddy 和后台服务只处理可识别的一对一私聊。临时截图先在本机识别标题区，出现括号人数、群聊标识、系统页或标题不清时跳过。通过后只识别右侧正文区。即使启用留图，也只保存裁剪区域。旧库不迁移，历史记录按标题证据筛选，不把侧栏、群聊和未知窗口提供给专家。手动导入仅提供已核实的私聊内容。标题识别不保证完全准确。
+
+在 WorkBuddy 询问「过去一小时有哪些私聊消息」调用 `recent_messages`。窗口按采集时间计算，用同会话连续画面的重叠片段去重。左右方向为推断，时间标签仅指附近的分隔时间，无标签时返回未知。可用 `search_messages` 检索还原结果，`recent_captures` 统计采集次数。还原结果按需生成，不作为确认的任务或关系事实。
+
+本地优先的微信社交记录助手，从电脑版微信的可见窗口截图，使用 macOS 系统 OCR 识别文字，写入本地 SQLite，并生成关系跟进建议。
 
 它不读取微信数据库，不破解加密，不注入微信进程，也不会自动发送消息。
 
