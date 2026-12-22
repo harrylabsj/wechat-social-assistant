@@ -148,8 +148,24 @@ def requests(text):
             yield clause
 
 
-def sync(conn, capture_id, *, add_only=False):
-    """Reconcile evidence in the ingest/review transaction. Keep unchanged decisions."""
+def _norm_text(value):
+    return re.sub(r"\s+", "", value or "")
+
+
+def sync(conn, capture_id, *, add_only=False, model_items=None):
+    """Reconcile evidence in the ingest/review transaction. Keep unchanged decisions.
+
+    Extraction runs per structured bubble (with bubble geometry direction) for
+    layout captures, or per classified text line for manual/text captures.
+    Never auto-confirms tasks; never writes formal actor on candidates.
+    """
+    from . import task_extract, crm22, structuring
+    from .observations import OCRObservation
+    from .layout import split_window
+    from .timeline import bubbles
+
+    has_meta = crm22.has_tables(conn)
+    today_iso = date.today().isoformat()
     existing = {(r[0], r[1]): r[2] for r in conn.execute("""
         select s.task_id,s.slot,t.status from commitment_sources s
         join commitments t on t.id=s.task_id where s.capture_id=?""", (capture_id,))}
@@ -159,167 +175,161 @@ def sync(conn, capture_id, *, add_only=False):
         left join capture_interactions i on i.capture_id=c.id
         where d.capture_id=? and (d.zone='消息' or
           (d.zone='正文' and not exists(select 1 from library_documents m
-           where m.capture_id=d.capture_id and m.zone='消息'))) order by d.slot""", (capture_id,))
-    for slot, body, speaker, when, stamp, occurrence, owner, name, captured, interaction, source in rows:
+           where m.capture_id=d.capture_id and m.zone='消息'))) order by d.slot""", (capture_id,)).fetchall()
+
+    # Geometry bubbles computed once per capture (same function as contact_directory timeline).
+    obs_rows = conn.execute("""select text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,source,sequence,role,subrole
+        from ocr_observations where capture_id=? and bbox_x is not null order by sequence""", (capture_id,)).fetchall()
+    bubble_units = None
+    if obs_rows and rows:
+        points = [OCRObservation(*tuple(r[:7]), sequence=r[7], role=r[8], subrole=r[9]) for r in obs_rows]
+        win = split_window(points)
+        cap_stamp = rows[0][8]
+        if win and not win.history and direct.acceptable(win.title) and not rows[0][4]:
+            try:
+                at = parse_datetime(cap_stamp)
+                batch = bubbles(win, at)
+                bubble_units = []
+                for b in batch:
+                    info = structuring.classify(b.body)
+                    if info["kind"] not in ("text", "quote") or not info["extractable"]:
+                        continue
+                    txt = (info["body"] or info["summary"]).replace("\n", "").strip()
+                    anchor_day = (b.anchor[0][:10] if b.anchor and b.anchor[1] != "inferred_day" else None)
+                    bubble_units.append((txt, b.direction, anchor_day))
+            except (ValueError, TypeError):
+                bubble_units = None
+
+    model_by_capture = list(model_items or [])
+
+    for row in rows:
+        slot, body, speaker, when, stamp, occurrence, owner, name, captured, interaction, source = tuple(row)
         if name in UNASSIGNED or source.startswith("pending:"):
             continue
         event = when or interaction
-        from . import structuring as _st
-        def _extractable_line(ln):
-            st = ln.strip()
-            st = re.sub(r"^\s*(?:我|" + re.escape(name) + r"|对方)\s*[：:]\s*", "", st)
-            return _st.classify(st)["extractable"]
-        rendered_lines = []
-        for ln in body.splitlines():
-            st_ln = ln.strip()
-            clean_st = re.sub(r"^\s*(?:我|" + re.escape(name) + r"|对方)\s*[：:]\s*", "", st_ln)
-            info_ln = _st.classify(clean_st)
-            if info_ln["extractable"]:
-                rendered_lines.append(info_ln["body"] or info_ln["summary"])
-        text_body = "\n".join(rendered_lines)
-        clauses = list(promises(text_body))
-        if direct.acceptable(name) and source in ("manual","dashboard-text","workbuddy-watch","verified:workbuddy-watch","watch"):
-            request_body = re.sub(r"(?m)^\s*" + re.escape(name) + r"[:：]\s*", "", text_body)
-            clauses.extend(requests(request_body))
-            if source in ("watch", "workbuddy-watch") and not stamp and not when:
-                # Only join visual line wraps inside a single bubble, never across speakers.
-                from .timeline import bubbles
-                from .observations import OCRObservation
-                from .layout import split_window
-                points = [OCRObservation(*r[:7], sequence=r[7], role=r[8], subrole=r[9])
-                          for r in conn.execute("""select text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,
-                              source,sequence,role,subrole from ocr_observations where capture_id=? order by sequence""",(capture_id,))]
-                win = split_window(points)
-                if win and not win.history and not conn.execute(
-                        "select 1 from library_documents where capture_id=? and reviewed=1",(capture_id,)).fetchone():
-                    for bubble in bubbles(win, parse_datetime(captured)):
-                        if "\n" not in bubble.body:
-                            continue
-                        joined = bubble.body.replace("\n","")
-                        for clause in (*promises(joined), *requests(joined)):
-                            if clause not in clauses and not any(c in clause for c in clauses):
-                                clauses.append(clause)
-        from . import task_extract, crm22
-        has_meta = crm22.has_tables(conn)
 
-        def _dir_of(raw_line):
-            st = raw_line.strip()
-            if st.startswith("我：") or st.startswith("我:"):
-                return "outgoing"
-            if st.startswith(name + "：") or st.startswith(name + ":") or st.startswith("对方："):
-                return "incoming"
-            if speaker == "我":
-                return "outgoing"
-            if speaker and speaker == name:
-                return "incoming"
-            return "unknown"
+        if bubble_units is not None:
+            units = list(bubble_units)
+        else:
+            units = []
+            for ln in (body or "").splitlines():
+                st = ln.strip()
+                if not st:
+                    continue
+                direction = "unknown"
+                m_pre = re.match(r"^\s*(我|" + re.escape(name) + r"|对方)\s*[：:]\s*(.+)$", st)
+                clean_st = st
+                if m_pre:
+                    direction = "outgoing" if m_pre.group(1) == "我" else "incoming"
+                    clean_st = m_pre.group(2).strip()
+                elif speaker == "我":
+                    direction = "outgoing"
+                elif speaker and speaker == name:
+                    direction = "incoming"
+                info = structuring.classify(clean_st)
+                if info["kind"] in ("text", "quote") and info["extractable"]:
+                    units.append((info["body"] or info["summary"], direction, None))
 
-        orig_lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-        meta_map = {}
+        entries = []
+        seen_norm = []
 
-        def _meta_for(text, line_dir):
-            m = task_extract.analyze_turn(text, line_dir, event)
-            due = m["due"] or due_date(text, event)
-            basis = m["due_basis"] if m["due"] else ("explicit_date" if due and re.search(r"\d{1,2}月", text) else "unknown")
+        def _add_entry(clause, meta, *, overwrite=False):
+            nc = _norm_text(clause)
+            if not nc:
+                return
+            for idx_n, prev in enumerate(seen_norm):
+                if nc == prev or (len(nc) >= 4 and (nc in prev or prev in nc)):
+                    if overwrite or len(nc) < len(prev):
+                        entries[idx_n] = (clause, meta)
+                        seen_norm[idx_n] = nc
+                    return
+            seen_norm.append(nc)
+            entries.append((clause, meta))
+
+        def _fallback_meta(clause, u_dir):
+            m2 = task_extract.analyze_turn(clause, u_dir, event, review_day=today_iso)
+            if m2["outcome"] in ("candidate", "historical_review") and m2["title"]:
+                return dict(joint=int(m2["joint"]), historical=int(m2["outcome"] == "historical_review"),
+                            followup_actor=m2["executor"] if m2["executor"] in ("me", "other") else "unknown",
+                            due_basis=m2["due_basis"], due=m2["due"])
+            due = due_date(clause, event)
+            basis = "explicit_date" if due else "unknown"
+            return dict(joint=0, historical=0, followup_actor=task_extract.actor_for_clause(clause, u_dir),
+                        due_basis=basis, due=due)
+
+        for u_text, u_dir, anchor_day in units:
+            m = task_extract.analyze_turn(u_text, u_dir, event, anchor_day=anchor_day, review_day=today_iso)
+            unit_had_new = False
             if m["outcome"] in ("candidate", "historical_review") and m["title"]:
-                executor = m["executor"] if m["executor"] in ("me", "other") else "unknown"
-                return dict(joint=int(m["joint"]), historical=int(m["outcome"] == "historical_review"),
-                            followup_actor=executor, due_basis=basis, due=due)
-            joint = bool(task_extract.MEET_WORD.search(text) and task_extract.TIME_WORD.search(text)
-                         and not task_extract.REQUEST_CUE.search(text))
-            hist = False
-            if due and event:
-                try:
-                    hist = due < parse_datetime(event).date().isoformat()
-                except (ValueError, TypeError):
-                    hist = False
-            req = bool(task_extract.REQUEST_CUE.search(text))
-            self_p = bool(re.search(r"(?:^|[，,\s])(?:我|由我)(?:会|来|负责|将|再|把|明天|后天|今天|下周|周五|周)", text))
-            if self_p:
-                exec_side = "me" if line_dir == "outgoing" else "other" if line_dir == "incoming" else "unknown"
-            elif req:
-                exec_side = "me" if line_dir == "incoming" else "other" if line_dir == "outgoing" else "unknown"
-            else:
-                exec_side = "unknown"
-            return dict(joint=int(joint), historical=int(hist and joint), followup_actor=exec_side,
-                        due_basis=basis if basis != "unknown" else ("relative_day" if due and any(w in text for w in ("明天", "今天", "后天")) else basis),
-                        due=due)
-
-        def _norm(t):
-            return re.sub(r"\s+", "", t)
-
-        base_clauses = list(dict.fromkeys(clauses))
-        for c in base_clauses:
-            ln = next((l for l in orig_lines if c in l), body)
-            meta_map[c] = _meta_for(c, _dir_of(ln))
-
-        permitted_source = direct.acceptable(name) and source in (
-            "manual", "dashboard-text", "workbuddy-watch", "verified:workbuddy-watch", "watch")
-        if permitted_source and has_meta:
-            for ln in orig_lines:
-                clean_ln = re.sub(r"^\s*(?:我|" + re.escape(name) + r"|对方)\s*[：:]\s*", "", ln).strip()
-                st_info = _st.classify(clean_ln)
-                if not st_info["extractable"]:
+                meta = dict(joint=int(m["joint"]), historical=int(m["outcome"] == "historical_review"),
+                            followup_actor=m["executor"] if m["executor"] in ("me", "other") else "unknown",
+                            due_basis=m["due_basis"], due=m["due"])
+                _add_entry(m["title"], meta)
+                unit_had_new = True
+            # Preserve legacy promise phrasing only when it is clean and non-duplicative.
+            for pc in promises(u_text):
+                if task_extract.is_noise_statement(pc) or task_extract.NEGATION.search(pc):
                     continue
-                m = task_extract.analyze_turn(st_info["body"] or st_info["summary"], _dir_of(ln), event)
-                if m["outcome"] not in ("candidate", "historical_review") or not m["title"]:
+                nc = _norm_text(pc)
+                if any(nc and (nc in p or p in nc) for p in seen_norm):
                     continue
-                title = m["title"]
-                nt = _norm(title)
-                if any(nt and (nt in _norm(c) or _norm(c) in nt) for c in meta_map):
-                    continue
-                title_due = m["due"]
-                meta_map[title] = dict(joint=int(m["joint"]), historical=int(m["outcome"] == "historical_review"),
-                                      followup_actor=m["executor"] if m["executor"] in ("me", "other") else "unknown",
-                                      due_basis=m["due_basis"], due=title_due)
-                clauses.append(title)
+                _add_entry(pc, _fallback_meta(pc, u_dir))
 
-        for clause in dict.fromkeys(clauses):
-            meta = meta_map.get(clause) or _meta_for(clause, "unknown")
-            # A repeated history screenshot may be additional evidence for the same task.
-            # Keep the original first-occurrence key so unchanged, previously
-            # confirmed evidence survives a duplicate ingest after upgrade.
+        # Model-assisted validated items (precomputed outside write transaction).
+        for ev_item, m_res in model_by_capture:
+            if m_res.get("outcome") in ("candidate", "historical_review") and m_res.get("title"):
+                title = m_res["title"].strip()[:180]
+                due = m_res.get("due")
+                meta = dict(joint=int(bool(m_res.get("joint"))),
+                            historical=int(m_res.get("outcome") == "historical_review"),
+                            followup_actor=m_res.get("executor") if m_res.get("executor") in ("me", "other") else "unknown",
+                            due_basis=m_res.get("due_basis") or ("model" if due else "unknown"), due=due)
+                _add_entry(title, meta, overwrite=False)
+
+        for clause, meta in entries:
             identity = [owner, when, speaker, occurrence, clause, 1,
                         None if stamp else capture_id]
             digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
-            # Same request visible in two adjacent passive screenshots. Keep both
-            # evidence references and retain any confirmed or dismissed decision.
-            if not when and source in ("watch","workbuddy-watch","verified:workbuddy-watch"):
-                candidates=conn.execute("""select t.id,d.body from commitments t
-                     join commitment_sources s on s.task_id=t.id join captures c on c.id=s.capture_id
-                     join library_documents d on d.capture_id=c.id and d.slot=s.slot
-                     where t.owner_id=? and t.evidence=? and t.speaker=? and c.source=?
-                     and c.id!=? and abs(julianday(c.captured_at)-julianday(?))<=900.0/86400
-                     and not exists(select 1 from commitments where fingerprint=?) order by c.id desc limit 20""",
-                     (owner,clause,speaker,source,capture_id,captured,digest))
-                context={line.strip() for line in body.splitlines() if len(line.strip())>=6 and clause not in line}
-                repeated=next((r for r in candidates if r[1]==body or
-                               len(context.intersection(line.strip() for line in r[1].splitlines()))>=2),None)
-                if repeated:
-                    tid=repeated[0]
-                    conn.execute("insert or ignore into commitment_sources values(?,?,?)",(tid,capture_id,slot))
-                    existing.pop((tid,slot),None)
-                    continue
+            tid_row = conn.execute("select id from commitments where fingerprint=?", (digest,)).fetchone()
+            tid = tid_row[0] if tid_row else None
             due_val = meta["due"] if meta.get("due") is not None else due_date(clause, event)
-            conn.execute("""insert or ignore into commitments
-                (fingerprint,owner_id,evidence,speaker,event_at,due,title,updated_at)
-                values(?,?,?,?,?,?,?,?)""", (digest,owner,clause,speaker,event,due_val,clause,captured))
-            tid = conn.execute("select id from commitments where fingerprint=?", (digest,)).fetchone()[0]
-            conn.execute("insert or ignore into commitment_sources values(?,?,?)", (tid,capture_id,slot))
+
+            if tid is None:
+                # Merge identical candidate evidence from nearby frames of the same person.
+                if direct.acceptable(name) and source in ("manual", "dashboard-text", "workbuddy-watch", "verified:workbuddy-watch", "watch"):
+                    cand_dups = conn.execute("""select t.id,t.title from commitments t
+                        where t.owner_id=? and t.status='candidate' and exists(
+                            select 1 from commitment_sources s2 join captures c2 on c2.id=s2.capture_id
+                            where s2.task_id=t.id and abs(julianday(c2.captured_at)-julianday(?))<=2.0)""",
+                        (owner, captured)).fetchall()
+                    nc_clause = _norm_text(clause)
+                    for dup_id, dup_title in cand_dups:
+                        if _norm_text(dup_title) == nc_clause:
+                            tid = dup_id
+                            break
+
+            if tid is None:
+                conn.execute("""insert or ignore into commitments
+                    (fingerprint,owner_id,evidence,speaker,event_at,due,title,updated_at)
+                    values(?,?,?,?,?,?,?,?)""", (digest, owner, clause, speaker, event, due_val, clause, captured))
+                tid = conn.execute("select id from commitments where fingerprint=?", (digest,)).fetchone()[0]
+
+            conn.execute("insert or ignore into commitment_sources values(?,?,?)", (tid, capture_id, slot))
             if has_meta:
                 conn.execute("""insert or ignore into crm22_task_meta
                     (task_id,joint,historical_review,followup_actor,due_basis) values(?,?,?,?,?)""",
                     (tid, meta["joint"], meta["historical"], meta["followup_actor"], meta["due_basis"]))
-            existing.pop((tid,slot),None)
+            existing.pop((tid, slot), None)
+
     if add_only:
         return
-    for (tid,slot), state in existing.items():
+    for (tid, slot), state in existing.items():
         if state == "open" and conn.execute(
             "select count(*) from commitment_sources where task_id=?", (tid,)
         ).fetchone()[0] == 1:
             raise ValueError("此操作会移除待办的唯一证据，请先完成或忽略该待办。")
         conn.execute("delete from commitment_sources where task_id=? and capture_id=? and slot=?",
-                     (tid,capture_id,slot))
+                     (tid, capture_id, slot))
 
 
 def _completion_hint(conn, item):

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import closing
 from hashlib import sha256
+import os
 import json
 import re
 import sqlite3
@@ -249,156 +250,249 @@ def query(db,data):
         items=[t for t in crm["tasks"] if t["name"] in names
                and data.get("status","all") in (t["status"],t["stage"],"all")
                and data.get("actor",t["actor"]) in (t["actor"],"all")
-               and (assignee == "all" or t.get("followup_actor") == assignee or (assignee != "unknown" and t.get("actor") == assignee and t["actor"] != "unknown"))
+               and (assignee == "all" or (t["actor"] != "unknown" and t["actor"] == assignee) or (t["actor"] == "unknown" and t.get("followup_actor") == assignee))
                and ("joint" not in data or t.get("joint", False) == data["joint"])]
     else:
         items=dimensions(cards)[view]
     return dict(view=view,total=len(items),page=page,more=len(items)>page*20,items=items[(page-1)*20:page*20])
 
 
+def _norm(value):
+    return re.sub(r"\s+", "", value or "")
+
+
+def _match_task_events(events, evidence, title):
+    ne, nt = _norm(evidence), _norm(title)
+    out = []
+    for e in events:
+        if e.get("kind", "text") not in ("text", "quote") or not e.get("extractable", True):
+            continue
+        es = _norm(e.get("summary", ""))
+        if not es:
+            continue
+        if (ne and (ne in es or (len(es) >= 3 and es in ne))) or (nt and (nt in es or (len(es) >= 3 and es in nt))):
+            out.append(e)
+    return out
+
+
+def _canonical_actor(evidence, direction, joint=False):
+    from . import task_extract
+    if joint:
+        return "unknown"
+    a = task_extract.actor_for_clause(evidence, direction)
+    return a if a in ("me", "other") else "unknown"
+
+
 def task_view(conn, groups, messages, today):
-    from . import crm22, task_extract, commitments as _cm
-    from .commitments import due_date
-    by_capture={r["cid"]: name for name, rows in groups.items() for r in rows}
+    from . import crm22, task_extract
+    by_capture = {r["cid"]: name for name, rows in groups.items() for r in rows}
     has_meta = crm22.has_tables(conn)
     meta_map = {r["task_id"]: r for r in conn.execute("select * from crm22_task_meta")} if has_meta else {}
-    result=[]
-    events_by_name = {}
-    for _cid, _name in by_capture.items():
-        events_by_name.setdefault(_name, []).extend(messages.get(_cid, []))
-    seen=set()
+
+    ordered_name_events = {}
+    for name, rows in groups.items():
+        ordered_name_events[name] = [e for r in reversed(rows) for e in messages.get(r["cid"], [])]
+
+    task_rows = {}
     for row in conn.execute("""select t.id,t.revision,t.status,t.title,t.evidence,t.actor,t.due,
                       s.capture_id,c.captured_at,p.name as owner
              from commitments t join commitment_sources s on t.id=s.task_id
              join captures c on c.id=s.capture_id join people p on p.id=t.owner_id
-             where c.person_id=t.owner_id order by t.id desc,c.captured_at desc"""):
-        cid=row["capture_id"]
-        if cid not in by_capture or row["id"] in seen:
+             where c.person_id=t.owner_id order by t.id desc,c.captured_at desc,s.capture_id desc"""):
+        tid = row["id"]
+        cid = row["capture_id"]
+        if cid not in by_capture:
             continue
-        seen.add(row["id"])
-        evidence=redact_text(row["evidence"])
-        direction={m["direction"] for m in messages[cid] if evidence in m["summary"].replace("\n","")}
-        hint="unknown"
-        if len(direction)==1 and row["status"]=="candidate":
-            side=next(iter(direction))
-            request=bool(re.search(r"(?:^|[。！])(?:请|麻烦|劳烦|记得|别忘了)",evidence))
-            if side in ("incoming","outgoing") and (request or re.search("我",evidence)):
-                hint="me" if ((side=="incoming")==request) else "other"
-        m = meta_map.get(row["id"])
+        if tid not in task_rows:
+            task_rows[tid] = (row, [])
+        cids = task_rows[tid][1]
+        if cid not in cids:
+            cids.append(cid)
+
+    result = []
+    for tid, (row, source_cids) in task_rows.items():
+        name = by_capture[source_cids[0]]
+        m = meta_map.get(tid)
+        pool = []
+        for cid in source_cids:
+            pool.extend(messages.get(cid, []))
+        matched = _match_task_events(pool, row["evidence"], row["title"])
+        contact_events = ordered_name_events.get(name, [])
+        contact_eids = {e["evidence_id"] for e in contact_events}
+        primary = None
+        if m and m["primary_message"] and m["primary_message"] in contact_eids:
+            primary = m["primary_message"]
+        elif matched:
+            primary = matched[0]["evidence_id"]
+        elif m and m["primary_message"] in contact_eids:
+            primary = m["primary_message"]
+
+        dir0 = matched[0]["direction"] if matched and matched[0]["direction"] in ("incoming", "outgoing") else "unknown"
         joint = bool(m["joint"]) if m else False
         hist = bool(m["historical_review"]) if m else False
-        followup = m["followup_actor"] if m and m["followup_actor"] in ("me", "other") else hint
-        if m and followup in ("me", "other"):
-            hint = followup
-        due=row["due"]
-        stage=row["status"]
-        if stage=="open" and due and not hist:
-            stage="overdue" if due<today else "today" if due==today else "open"
-        if hist and stage == "candidate":
-            stage = "candidate"
+        followup = _canonical_actor(row["evidence"] or row["title"], dir0, joint=joint)
+        if followup == "unknown" and m and m["followup_actor"] in ("me", "other"):
+            # Only fall back to stored meta if it agrees with known direction or direction is unknown.
+            if dir0 == "unknown":
+                followup = m["followup_actor"]
+        due = row["due"]
+        stage = row["status"]
+        if stage == "open" and due and not hist:
+            stage = "overdue" if due < today else "today" if due == today else "open"
+
         lifecycle = None
         if row["status"] in ("candidate", "open") and not hist:
-            for e in sorted(events_by_name.get(by_capture[cid], []), key=lambda x: x.get("captured_at", "")):
-                if e.get("captured_at", "") <= row["captured_at"] or e.get("kind", "text") != "text":
+            src_eids = {e["evidence_id"] for e in pool}
+            last_src_pos = max((idx for idx, e in enumerate(contact_events) if e["evidence_id"] in src_eids), default=-1)
+            seen_text_after = 0
+            for e in contact_events[last_src_pos + 1:]:
+                if e.get("kind", "text") not in ("text", "quote") or not e.get("extractable", True):
                     continue
-                txt = e.get("summary", "")
-                if task_extract.RESCHEDULE.search(txt) and task_extract.TIME_WORD.search(txt):
-                    lifecycle = dict(action="suggest_reschedule", due=due_date(txt, e.get("captured_at")), evidence_ref=e.get("evidence_id"))
+                seen_text_after += 1
+                hm = task_extract.lifecycle_match(row["title"], row["evidence"], e["summary"],
+                                                  joint=joint, is_next_message=(seen_text_after == 1))
+                if hm:
+                    lifecycle = dict(action=hm["action"], evidence_ref=e.get("evidence_id"), excerpt=hm["excerpt"][:100])
                     break
-                objs = set(_cm.OBJECTS.findall(evidence)) & set(_cm.OBJECTS.findall(txt))
-                if objs and task_extract.DONE_SIGNAL.search(txt) and "？" not in txt and "?" not in txt:
-                    lifecycle = dict(action="suggest_complete", evidence_ref=e.get("evidence_id"))
-                    break
-        result.append(dict(task_id=row["id"],revision=row["revision"],name=by_capture[cid],
+
+        result.append(dict(task_id=tid, revision=row["revision"], name=name,
                            lifecycle_hint=lifecycle,
-                           title=redact_text(row["title"]),evidence=evidence,actor=row["actor"],
-                           suggested_actor=hint,status=row["status"],stage=stage,due=due,
+                           title=redact_text(row["title"]), evidence=redact_text(row["evidence"]), actor=row["actor"],
+                           suggested_actor=followup, status=row["status"], stage=stage, due=due,
                            joint=joint, historical_review=hist, followup_actor=followup,
                            due_basis=m["due_basis"] if m else "unknown",
-                           primary_message=m["primary_message"] if m else None,
-                           captured_at=row["captured_at"],capture_id=cid))
-    order=["overdue","today","open","candidate","done","ignored"]
-    result.sort(key=lambda t:(order.index(t["stage"]),t["due"] or "9999-12-31",-t["task_id"]))
+                           primary_message=primary,
+                           captured_at=row["captured_at"], capture_id=source_cids[0]))
+    order = ["overdue", "today", "open", "candidate", "done", "ignored"]
+    result.sort(key=lambda t: (order.index(t["stage"]), t["due"] or "9999-12-31", -t["task_id"]))
     return result
 
 
-def _index_capture_messages(conn, cid):
-    from . import structuring, crm22
-    if not crm22.has_tables(conn):
-        return {}
-    row = conn.execute("""select c.person_id,p.name as name,c.captured_at from captures c
-        join people p on p.id=c.person_id where c.id=?""", (cid,)).fetchone()
-    if not row:
-        return {}
-    from .contact_directory import _message_text
-    docs = conn.execute("""select d.body,d.speaker,d.message_at from library_documents d
-        where d.capture_id=? and (d.zone='消息' or (d.zone='正文' and not exists(
-            select 1 from library_documents m where m.capture_id=d.capture_id and m.zone='消息')))
-        order by d.slot""", (cid,)).fetchall()
-    items = []
-    norm_map = {}
-    owner = int(row["person_id"])
-    title = row["name"]
-    for body, spk, msg_at in docs:
-        for line in (body or "").splitlines():
-            cleaned = _message_text(line, title)
-            if not cleaned:
+def _merge_duplicate_candidates(conn):
+    """Merge only duplicate candidate rows with identical owner and clause; keep one row."""
+    groups = {}
+    for r in conn.execute("select id,owner_id,evidence,title from commitments where status='candidate' order by id"):
+        key = (r[1], _norm(r[3] or r[2]))
+        groups.setdefault(key, []).append(r[0])
+    merged = 0
+    for ids in groups.values():
+        if len(ids) < 2:
+            continue
+        keep = ids[0]
+        for dup in ids[1:]:
+            conn.execute("""insert or ignore into commitment_sources(task_id,capture_id,slot)
+                select ?,capture_id,slot from commitment_sources where task_id=?""", (keep, dup))
+            conn.execute("delete from commitments where id=?", (dup,))
+            merged += 1
+    # Second pass: same owner, overlapping source capture, and clause containment
+    # (legacy full-sentence candidate vs cleaned specific-clause candidate).
+    cand = [r for r in conn.execute("select id,owner_id,title,evidence from commitments where status='candidate' order by id")]
+    for i, a in enumerate(cand):
+        still = conn.execute("select 1 from commitments where id=? and status='candidate'", (a[0],)).fetchone()
+        if not still:
+            continue
+        for b in cand[i + 1:]:
+            if b[1] != a[1]:
                 continue
-            info = structuring.classify(cleaned)
-            if info["kind"] == "system":
+            if not conn.execute("select 1 from commitments where id=? and status='candidate'", (b[0],)).fetchone():
                 continue
-            direction = "unknown"
-            m = re.match(r"^\s*(我|" + re.escape(title) + r")\s*[:：]\s*(.+)$", cleaned)
-            text = cleaned
-            if m:
-                direction = "outgoing" if m.group(1) == "我" else "incoming"
-                text = m.group(2)
-                info = structuring.classify(text)
-                if info["kind"] == "system":
-                    continue
-            summary = redact_text(info["summary"])
-            mid = structuring.message_id(owner, info["kind"], summary, direction, None)
-            items.append(dict(message_id=mid, owner_id=owner, kind=info["kind"], direction=direction,
-                              confidence=None, anchor_raw=None, time_anchor=None, time_basis="unknown",
-                              message_at=None))
-            if info["kind"] in ("text", "quote"):
-                norm_map.setdefault(re.sub(r"\s+", "", summary), mid)
-    crm22.index_messages(conn, cid, items)
-    return norm_map
+            shared_src = conn.execute("""select 1 from commitment_sources s1 join commitment_sources s2
+                on s1.capture_id=s2.capture_id where s1.task_id=? and s2.task_id=? limit 1""", (a[0], b[0])).fetchone()
+            na, nb = _norm(a[2]), _norm(b[2])
+            if shared_src and min(len(na), len(nb)) >= 4 and (na in nb or nb in na):
+                shorter_id = a[0] if len(na) <= len(nb) else b[0]
+                longer_id = b[0] if shorter_id == a[0] else a[0]
+                keep, drop = (shorter_id, longer_id)
+                conn.execute("""insert or ignore into commitment_sources(task_id,capture_id,slot)
+                    select ?,capture_id,slot from commitment_sources where task_id=?""", (keep, drop))
+                row_keep = conn.execute("select title from commitments where id=?", (keep,)).fetchone()
+                conn.execute("update commitments set title=? where id=?", (row_keep[0], keep))
+                conn.execute("delete from commitments where id=?", (drop,))
+                merged += 1
+    return merged
 
 
 def scan(db):
     """Add candidates from permitted evidence only. Preserve all past decisions."""
-    from .contact_directory import _eligible
-    from . import commitments, crm22
+    from .contact_directory import _eligible, conversation_events
+    from . import commitments, crm22, local_extract
     if not db.is_file():
         raise ValueError("资料库尚未初始化。")
+
+    # Read canonical events and model results outside the write transaction.
+    with closing(direct.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+        reader.row_factory = sqlite3.Row
+        reader.execute("pragma query_only=on")
+        reader.execute("begin")
+        eligible_rows = list(_eligible(reader, db))
+        ids = [r["cid"] for r in eligible_rows]
+        groups = defaultdict(list)
+        owner_of_cid = {}
+        for r in eligible_rows:
+            groups[r["display_name"]].append(r)
+            owner_of_cid[r["cid"]] = r["person_id"]
+        canon_by_cid = conversation_events(reader, groups)
+
+    provider = os.environ.get("WSA_EXTRACT_PROVIDER", "rules").strip() or "rules"
+    model_items_by_cid = {}
+    model_calls = model_fb = model_used = 0
+    if provider not in ("rules", ""):
+        for cid in sorted(ids):
+            evs = [e for e in canon_by_cid.get(cid, []) if e.get("kind") == "text" and e.get("extractable")]
+            for e in evs:
+                model_calls += 1
+                res = local_extract.extract_task(e["summary"], e["direction"], reference_at=e.get("message_at"),
+                                                 evidence_ids=[e["evidence_id"]], provider=provider)
+                if res.get("fallback"):
+                    model_fb += 1
+                elif res.get("source") == "ollama":
+                    model_used += 1
+                    model_items_by_cid.setdefault(cid, []).append((e, res))
+    model_stats = dict(provider=provider if provider in ("rules", "ollama") else "rules",
+                       calls=model_calls, model_candidates=model_used, fallbacks=model_fb,
+                       model_code="MODEL_FALLBACK" if model_fb else None)
+
     with connect(db) as conn:
         conn.execute("begin immediate")
-        with closing(direct.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
-            reader.row_factory=sqlite3.Row
-            reader.execute("pragma query_only=on")
-            ids=[r["cid"] for r in _eligible(reader,db)]
-        before=conn.execute("select count(*) from commitments").fetchone()[0]
+        before_ids = {r[0] for r in conn.execute("select id from commitments")}
         has_crm = crm22.has_tables(conn)
         if has_crm:
             marks = ",".join("?" for _ in ids) or "-1"
             conn.execute(f"delete from crm22_sources where extractor='v2.2.0' and capture_id not in ({marks})", ids)
+
         for cid in sorted(ids):
-            commitments.sync(conn,cid,add_only=True)
+            commitments.sync(conn, cid, add_only=True, model_items=model_items_by_cid.get(cid))
             if has_crm:
-                norm_map = _index_capture_messages(conn, cid)
-                if norm_map:
-                    for t in conn.execute("""select t.id,t.evidence from commitments t
-                            join commitment_sources s on s.task_id=t.id
-                            left join crm22_task_meta m on m.task_id=t.id
-                            where s.capture_id=? and (m.primary_message is null)""", (cid,)).fetchall():
-                        ne = re.sub(r"\s+", "", t["evidence"])
-                        mid = norm_map.get(ne) or next((v for k, v in norm_map.items() if ne and ne in k), None)
-                        if mid:
-                            conn.execute("""insert into crm22_task_meta(task_id,primary_message) values(?,?)
-                                on conflict(task_id) do update set primary_message=coalesce(crm22_task_meta.primary_message,excluded.primary_message)""",
-                                (t["id"], mid))
+                items = []
+                for e in canon_by_cid.get(cid, []):
+                    items.append(dict(
+                        message_id=e["evidence_id"], owner_id=owner_of_cid[cid], kind=e["kind"],
+                        direction=e["direction"], confidence=None, anchor_raw=e.get("anchor_raw"),
+                        time_anchor=e.get("time_anchor"), time_basis=e.get("time_basis") or "unknown",
+                        message_at=e.get("message_at")))
+                crm22.index_messages(conn, cid, items)
+
         if has_crm:
+            # Populate canonical primary_message and direction-bound followup_actor on meta.
+            for row in conn.execute("""select t.id,t.evidence,t.title,s.capture_id from commitments t
+                    join commitment_sources s on s.task_id=t.id order by s.capture_id asc""").fetchall():
+                tid, cid = row[0], row[3]
+                if cid not in owner_of_cid:
+                    continue
+                matched = _match_task_events(canon_by_cid.get(cid, []), row[1], row[2])
+                mid = matched[0]["evidence_id"] if matched else None
+                dir0 = matched[0]["direction"] if matched and matched[0]["direction"] in ("incoming", "outgoing") else "unknown"
+                jrow = conn.execute("select joint from crm22_task_meta where task_id=?", (tid,)).fetchone()
+                joint = bool(jrow[0]) if jrow else False
+                fu = _canonical_actor(row[1] or row[2], dir0, joint=joint) if dir0 != "unknown" else "unknown"
+                if mid:
+                    conn.execute("""insert into crm22_task_meta(task_id,primary_message,followup_actor) values(?,?,?)
+                        on conflict(task_id) do update set
+                        primary_message=excluded.primary_message,
+                        followup_actor=case when excluded.followup_actor in ('me','other') then excluded.followup_actor else crm22_task_meta.followup_actor end""",
+                        (tid, mid, fu if fu in ("me", "other") else "unknown"))
+            _merge_duplicate_candidates(conn)
             crm22.prune_orphans(conn)
-        return dict(scanned=len(ids),added=conn.execute("select count(*) from commitments").fetchone()[0]-before)
+
+        after_ids = {r[0] for r in conn.execute("select id from commitments")}
+        return dict(scanned=len(ids), added=len(after_ids - before_ids), model=model_stats)

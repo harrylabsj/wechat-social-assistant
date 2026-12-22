@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from contextvars import ContextVar
+import secrets
 from pathlib import Path
 import sqlite3
 from . import direct
@@ -17,7 +18,8 @@ OPERATIONS = (*SHARED, "query_crm", "get_contact_profile", "update_contact_profi
               "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
               "add_transcript", "feedback")
 WRITER = "workbuddy-writer"
-SESSION_SCOPE = ContextVar("workbuddy_session_scope", default=None)
+_PROCESS_SESSION_SCOPE = "process:" + secrets.token_hex(16)
+SESSION_SCOPE = ContextVar("workbuddy_session_scope", default=_PROCESS_SESSION_SCOPE)
 
 CONFIRM_REVIEW = "prepare workbuddy review"
 

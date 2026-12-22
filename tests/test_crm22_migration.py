@@ -44,11 +44,15 @@ class Crm22MigrationTests(unittest.TestCase):
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
 
     def test_second_migration_is_noop_and_preserves_old_rows(self):
-        self.to_v8()
         store.ingest_capture(self.db, raw_text="我明天提交方案", contact_hint="张三", source="manual")
         with closing(sqlite3.connect(self.db)) as conn:
             conn.execute("insert into contact_enrichments(person_name,source,fields_json,raw_text,imported_at,updated_at) values('张三','manual','{\"category\":\"朋友\"}','','2026-12-22','2026-12-22')")
             conn.commit()
+        self.to_v8()
+        with self.assertRaises(store.DatabaseMigrationError):
+            store.init_db(self.db)
+        with self.assertRaises(store.DatabaseMigrationError):
+            store.ingest_capture(self.db, raw_text="李四：不可隐式迁移写入", contact_hint="李四", source="manual")
         store.init_db(self.db, upgrade=True)
         with closing(sqlite3.connect(self.db)) as conn:
             first = table_counts(conn)
@@ -64,12 +68,8 @@ class Crm22MigrationTests(unittest.TestCase):
                 conn.execute("insert into commitments(fingerprint,owner_id,evidence,speaker,title,actor,updated_at) values('x',1,'e','s','t','both','now')")
 
     def test_read_only_directory_does_not_migrate_or_create_tables(self):
-        self.to_v8()
         store.ingest_capture(self.db, raw_text="张三：明天见", contact_hint="张三", source="manual")
-        with closing(sqlite3.connect(self.db)) as conn, conn:
-            for t in CRM22_TABLES:
-                conn.execute(f"drop table if exists {t}")
-            conn.execute("delete from schema_migrations where version >= 9")
+        self.to_v8()
         before = self.db.read_bytes()
         data = read_directory(self.db)
         self.assertEqual(data["policy"], "wsa.direct.v1")

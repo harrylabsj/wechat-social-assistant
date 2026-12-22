@@ -215,7 +215,8 @@ class BridgeSubprocessCrm22Tests(unittest.TestCase):
         def req(op, ok=True, **args):
             r = subprocess.run(["/bin/bash", str(runner), op, "-"], cwd=home,
                                input=json.dumps(args), text=True,
-                               env={"PATH": "/usr/bin:/bin", "HOME": str(home), "WSA_DB": str(home / "wrong.db")},
+                               env={"PATH": "/usr/bin:/bin", "HOME": str(home), "WSA_DB": str(home / "wrong.db"),
+                                    "WORKBUDDY_CONVERSATION_ID": "conv-sub-main"},
                                capture_output=True, timeout=20)
             obj = json.loads(r.stdout)
             self.assertEqual(obj["ok"], ok, (op, obj))

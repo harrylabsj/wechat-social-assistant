@@ -4,6 +4,13 @@ All notable changes to WeChat Social Assistant are documented here.
 
 ## v2.2.0 - 未发布（待验收）
 
+- 首轮独立验收返工修复（待复验）：
+  - 统一规范事件与证据 ID 源（`conversation_events` 供目录与 `scan` 索引共用），`primary_message` 100% 指向时间线内 `evidence_id`，候选执行人绑定气泡方向而非整句代词启发式；相邻帧同文候选合并来源并保留正式状态，候选包含关系重复合并。
+  - 布局/气泡层识别真实 OCR 语音时长与“转文字”按钮、文件卡（文件名/角标/大小/微信电脑版）与截图小行高/符号图片块，媒体不参与文字合并、摘要、任务或标签提取。
+  - 改期信号不再新建候选任务；后续改期提示校验事项内容重合或紧邻纯时间变更，过滤“我团队开发了”等完成体陈述、营销拉票与泛邀请；补充口语评审委托、非委托问句反例与“楼下见/约见”及历史锚点复核标记。
+  - 会话隔离改用宿主注入的 `WORKBUDDY_CONVERSATION_ID` 推导会话范围，无宿主会话上下文时采用每进程随机范围（禁止跨进程沿用预览/回执）。默认 `init_db()` 和旧库首次写入拒绝隐式迁移 8→9，必须显式 `upgrade=True` 或 `upgrade-copy`；`schema_version()` 改为只读查询。
+  - 本地模型结构化适配器正式接入 `scan_crm_tasks` 任务提取与 `list_crm_suggestions`/档案建议业务路径（默认 rules 关闭，显式开启 ollama 时调用，伪证据/跨人证据拒绝并返回 `MODEL_FALLBACK` 规则降级）；专家 README 版本同步 2.2.0。
+
 - 版本与迁移：服务与内置运行时升至 `2.2.0`，专家 `haina-wechat-social-expert` 版本 `2.2.0`；SQLite schema 升至 `9`，仅通过 WSA 显式迁移新增 `crm22_*` 增量表（消息元数据、来源映射、建议与证据、待办扩展元数据、幂等回执），只读目录与工作台绝不建表。通过 `capabilities` 能力标识区分新旧能力，旧 schema 8 库保留只读兼容。
 - 消息结构化（P0）：统一 `structuring.py` 分离文字、语音、图片、文件、贴图、引用与系统提示；媒体只展示占位与可靠元数据、不参与任务或标签提取；引用只对新回复提取。目录摘要与时间线使用同一过滤流；区分分段标记 `anchor_raw`/`time_anchor`、时间质量与 `message_at`（仅见时分或回看历史时不推断当天日期）；目录统计增加已确认活跃与互动时间未知人数。采集循环记录后台/锁屏等跳过原因计数。
 - 智能待办（P0）：`task_extract.py` 支持句中逗号委托、问句委托、单方承诺、条件句提示、双方约见（`joint` 与执行人 `followup_actor` 分离）与过期历史约见核对（`historical_review`）；`query_crm` tasks 支持 `assignee` 与 `joint` 交叉筛选；后续完成/改期只给 `lifecycle_hint`，不自动改状态；源删除/改判群聊后目录、任务、建议、简报与索引同步失效。

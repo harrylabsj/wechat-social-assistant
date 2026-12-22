@@ -103,9 +103,10 @@ def anchor_details(anchor_text: str | None, at, *, historical_view: bool = False
                 message_at=None, time_quality=quality, timezone=tz_name)
 
 
-def message_id(owner_id: int, kind: str, summary: str, direction: str, anchor_raw: str | None) -> str:
+def message_id(owner_id: int, kind: str, summary: str, direction: str, anchor_raw: str | None,
+               occurrence: int = 0, salt: str = "") -> str:
     key = [int(owner_id), kind, direction, "".join(unicodedata.normalize("NFKC", summary).split()),
-           anchor_raw or ""]
+           anchor_raw or "", int(occurrence), salt or ""]
     return "m_" + sha256(json.dumps(key, ensure_ascii=False).encode()).hexdigest()[:24]
 
 

@@ -451,10 +451,19 @@ def backup_database(
 
 
 def schema_version(db_path: Path | str) -> int:
-    """Return the applied schema version, initializing an empty database first."""
+    """Return applied schema version without migrating an existing database."""
 
-    init_db(db_path)
-    with connect(db_path) as conn:
+    path = Path(db_path)
+    if path.is_file():
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+            has_table = reader.execute(
+                "select 1 from sqlite_master where type='table' and name='schema_migrations'"
+            ).fetchone()
+            if has_table:
+                row = reader.execute("select coalesce(max(version), 0) from schema_migrations").fetchone()
+                return int(row[0] if row else 0)
+    init_db(path)
+    with connect(path) as conn:
         row = conn.execute("select coalesce(max(version), 0) from schema_migrations").fetchone()
     return int(row[0] if row else 0)
 
@@ -477,12 +486,19 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
 def init_db(db_path: Path | str, *, upgrade=False) -> None:
     path = Path(db_path)
     if not upgrade and path.is_file():
-        # Check before changing permissions, journal mode or tables in a live v1.5 store.
+        # Never implicitly migrate an older store on default init or first write.
+        # Callers must explicitly pass upgrade=True after a verified backup, or
+        # use upgrade-copy --into 新目录 to migrate a separate copy.
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
             if reader.execute(
                 "select 1 from sqlite_master where type='table' and name='schema_migrations'"
-            ).fetchone() and reader.execute("select max(version) from schema_migrations").fetchone()[0] in (5, 6, 7):
-                raise DatabaseMigrationError("保留原资料库，请用 upgrade-copy --into 新目录 创建 v1.8 副本。")
+            ).fetchone():
+                ver_row = reader.execute("select max(version) from schema_migrations").fetchone()
+                ver = int(ver_row[0]) if ver_row and ver_row[0] is not None else 0
+                if 5 <= ver < SCHEMA_VERSION:
+                    raise DatabaseMigrationError(
+                        f"资料库结构版本 {ver} 需要显式升级至 {SCHEMA_VERSION}。保留原资料库：请先备份后用 upgrade=True 显式升级，"
+                        "或用 upgrade-copy --into 新目录 创建升级副本。")
     secure_directory(path.parent)
     with connect(path) as conn:
         conn.executescript(SCHEMA + PROFILE_SCHEMA)

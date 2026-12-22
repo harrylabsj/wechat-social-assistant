@@ -158,8 +158,12 @@ def list_suggestions(db, args):
     items = [{k: v for k, v in s.items() if k != "all_evidence_ids"} for s in items]
     total = len(items)
     start = (page - 1) * PAGE_SIZE
+    prov = (os.environ.get("WSA_EXTRACT_PROVIDER") or "rules").strip()
+    model_info = dict(provider=prov if prov in ("rules", "ollama") else "rules",
+                      fallback=any(s.get("model_code") == "MODEL_FALLBACK" for s in items),
+                      model_code="MODEL_FALLBACK" if any(s.get("model_code") == "MODEL_FALLBACK" for s in items) else None)
     return dict(items=items[start:start + PAGE_SIZE], total=total, page=page,
-                more=start + PAGE_SIZE < total, page_size=PAGE_SIZE)
+                more=start + PAGE_SIZE < total, page_size=PAGE_SIZE, model=model_info)
 
 
 def _latest_undo(conn, name, undo_event_id=None):

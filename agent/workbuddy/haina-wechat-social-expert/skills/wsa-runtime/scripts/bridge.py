@@ -3,6 +3,8 @@ from pathlib import Path
 from contextlib import closing
 import hashlib
 import json
+import os
+import re
 import sqlite3
 import sys
 
@@ -88,6 +90,23 @@ def locate():
         if not {"captures","people","library_documents","commitments","contact_memories"} <= tables:
             raise BindingError("主库尚未就绪，未创建或补写表。")
     return "ready", db, None
+
+
+
+
+def trusted_session_scope(db):
+    """Derive session scope only from host-injected session environment, never args.
+
+    WorkBuddy injects WORKBUDDY_CONVERSATION_ID into its conversation worker env.
+    Without a trusted host session context we return None so bridge falls back to
+    per-process random scope and refuses cross-process/session preview reuse.
+    """
+    for key in ("WORKBUDDY_CONVERSATION_ID", "CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID"):
+        val = os.environ.get(key, "").strip()
+        if val and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", val):
+            raw = f"{key}\0{val}\0{db.resolve()}"
+            return hashlib.sha256(raw.encode()).hexdigest()
+    return None
 
 
 SETUP = {"initialize": ("needs_init", "initialize local storage"),
@@ -179,12 +198,13 @@ def handle(argv):
         visible = handle(["list_handoffs"])["items"]
         if not any(job["id"] == data.get("job_id") for job in visible):
             raise ValueError("请先核对当前对话可见的撰稿任务。")
-    scope = hashlib.sha256(("haina-bridge\0" + str(db.resolve())).encode()).hexdigest()
-    scope_token = workbuddy.SESSION_SCOPE.set(scope)
+    scope = trusted_session_scope(db)
+    scope_token = workbuddy.SESSION_SCOPE.set(scope) if scope is not None else None
     try:
         result = workbuddy.call(db,name,data)
     finally:
-        workbuddy.SESSION_SCOPE.reset(scope_token)
+        if scope_token is not None:
+            workbuddy.SESSION_SCOPE.reset(scope_token)
     if name=="list_handoffs":
         result["items"]=[j for j in result["items"] if j["requester"]=="workbuddy" and j["assignee"]==workbuddy.WRITER]
     return result

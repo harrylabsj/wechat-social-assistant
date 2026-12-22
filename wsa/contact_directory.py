@@ -67,6 +67,10 @@ def _message_text(body, title):
     return redact_text("\n".join(lines))
 
 
+def conversation_events(conn, groups):
+    return _conversation(conn, groups)
+
+
 def _conversation(conn, groups):
     """Keep capture order and, within each frame, top-to-bottom bubble order."""
     from .timeline import frames, Stream
@@ -75,7 +79,9 @@ def _conversation(conn, groups):
     seen_frames = set()
     messages = defaultdict(list)
 
-    def append(row, text, direction, *, anchor=None, inferred=False, anchor_raw=None):
+    id_counters = defaultdict(int)
+
+    def append(row, text, direction, *, anchor=None, inferred=False, anchor_raw=None, salt=""):
         body = _message_text(text, row["title"])
         if not body:
             return
@@ -86,6 +92,9 @@ def _conversation(conn, groups):
         basis = anchor[1] if anchor else "unknown"
         quality = "clock_only" if basis == "inferred_day" else basis
         summary = redact_text(info["summary"])
+        ikey = (row["cid"], info["kind"], direction, summary, anchor_raw or "")
+        occ = id_counters[ikey]
+        id_counters[ikey] += 1
         messages[row["cid"]].append(dict(
             captured_at=row["captured_at"], source_chat=row["title"], speaker=speaker,
             direction=direction, inferred=inferred, summary=summary,
@@ -94,7 +103,7 @@ def _conversation(conn, groups):
             quote_text=redact_text(info["quote_text"]) if info["quote_text"] else None,
             extractable=info["extractable"], anchor_raw=anchor_raw,
             time_quality=quality, message_at=None,
-            evidence_id=structuring.message_id(row["person_id"], info["kind"], summary, direction, anchor_raw),
+            evidence_id=structuring.message_id(row["person_id"], info["kind"], summary, direction, anchor_raw, occ, salt),
         ))
 
     for cid, owner, _, at, batch in frames(conn):
@@ -119,7 +128,7 @@ def _conversation(conn, groups):
                 if match:
                     direction = "outgoing" if match[1] == "我" else "incoming"
                     line = match[2]
-            append(row, line, direction)
+            append(row, line, direction, salt=row["captured_at"])
     return messages
 
 

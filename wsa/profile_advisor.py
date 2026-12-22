@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 import json
+import os
 import re
 
 from .crm22 import has_tables
@@ -36,8 +37,6 @@ SUBTAG_RULES = (
     ("保险", re.compile(r"保险(?:顾问|经纪|理赔)")),
     ("供应商", re.compile(r"供应商|供货|厂家直供")),
 )
-
-EVENT_CACHE: dict = {}
 
 
 def _digest(value) -> str:
@@ -192,7 +191,7 @@ def _open_readonly(db, direct):
     return direct.connect(__import__("pathlib").Path(db).resolve().as_uri() + "?mode=ro", uri=True)
 
 
-def directory_suggestions(db, *, name=None, conn=None, cards=None) -> list[dict]:
+def directory_suggestions(db, *, name=None, conn=None, cards=None, provider=None) -> list[dict]:
     """Read-only current suggestions for visible cards. Never writes the DB."""
     from contextlib import closing
     import sqlite3
@@ -249,6 +248,46 @@ def directory_suggestions(db, *, name=None, conn=None, cards=None) -> list[dict]
             clr = cleared_fields(conn, cname)
             items = suggest_contact(card, fields, card.get("tag_list", []), cleared=clr,
                                     rejected=c_rej, accepted=c_acc)
+            prov = (provider or os.environ.get("WSA_EXTRACT_PROVIDER") or "rules").strip()
+            if prov in ("ollama",):
+                from . import local_extract
+                text_evs = [e for e in card.get("timeline", [])
+                            if e.get("kind", "text") in ("text", "quote") and e.get("extractable", True)][:10]
+                contexts = [{"evidence_id": e.get("evidence_id"), "text": e.get("summary", "")} for e in text_evs]
+                mres = local_extract.classify_profile(contexts, provider=prov)
+                by_eid = {e.get("evidence_id"): e for e in text_evs}
+                current_tags = {t.casefold() for t in card.get("tag_list", [])}
+                if mres.get("fallback"):
+                    for s in items:
+                        s["model_code"] = "MODEL_FALLBACK"
+                for mi in (mres.get("items") or []):
+                    fld, val, refs = mi["field"], mi["proposed_value"], mi["evidence_refs"]
+                    matched = [by_eid[r] for r in refs if r in by_eid]
+                    if not matched or len(matched) != len(refs):
+                        continue
+                    if fld == "category" and (fields.get("category") or "category" in clr):
+                        continue
+                    if fld == "tag" and val.casefold() in current_tags:
+                        continue
+                    ev_version = evidence_version(refs)
+                    if (fld, val, ev_version) in c_rej or (fld, val) in c_acc:
+                        continue
+                    if any(s["field"] == fld and s["proposed_value"] == val for s in items):
+                        continue
+                    last_at = max((e.get("captured_at") or "" for e in matched), default="")
+                    items.append({
+                        "suggestion_id": _digest(["crm22", fld, val, ev_version]),
+                        "field": fld, "current_value": fields.get("category", "") if fld == "category" else "",
+                        "proposed_value": val, "value": val, "reason": "本地模型结构化建议（需本人确认）",
+                        "excerpt": redact_text(matched[-1]["summary"])[:100],
+                        "captured_at": last_at, "confidence": 0.65, "confidence_level": "中",
+                        "evidence_refs": refs, "evidence_version": ev_version,
+                        "evidence_excerpt": [redact_text(e["summary"])[:100] for e in matched[:2]],
+                        "all_evidence_ids": refs, "last_evidence_at": last_at,
+                        "last_evidence_date": last_at[:10] if last_at else "",
+                        "conflicts": [], "state": "pending", "source": "ollama", "model_code": None,
+                        "is_long_term": fld in ("category", "tag"),
+                    })
             ambiguous = card.get("identity_warning")
             for s in items:
                 if ambiguous:
@@ -256,6 +295,8 @@ def directory_suggestions(db, *, name=None, conn=None, cards=None) -> list[dict]
                 s["name"] = cname
                 s["person_ref"] = person_ref(cname)
             result.extend(items)
+        order = {"category": 0, "tag": 1, "topic": 2}
+        result.sort(key=lambda s: (s["name"], order.get(s["field"], 3), -s.get("confidence", 0)))
         return result
     finally:
         if own_conn:

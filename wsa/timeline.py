@@ -69,47 +69,205 @@ class Bubble:
     anchor: tuple[str, str] | None
     slots: tuple[int, ...]
     anchor_raw: str | None = None
+    kind: str = "text"
+
+
+FILE_EXT = re.compile(r"\.[A-Za-z0-9]{2,4}$")
+FILE_SIZE = re.compile(r"^\d+(?:\.\d+)?\s*[KMGT]B?$", re.I)
+FILE_BADGE = re.compile(r"^(?:PDF|DOCX?|XLSX?|PPTX?|ZIP|RAR|7Z)$", re.I)
+SYMBOL_ONLY = re.compile(r"^[■□●○▪▫◆◇]{1,4}$")
+VOICE_OCR = re.compile(r"^[^\u4e00-\u9fff]{0,6}?(\d{1,3})\s*[\"″'’]+[^\u4e00-\u9fff]{0,6}$")
+CHROME_OCR = re.compile(r"^(?:[•*·\s]*转文字|[“\"‘']?微信电脑版|.*长按触控板.*|.*语音输入.*)$")
+
+
+def _voice_seconds(text: str, width: float) -> int | None:
+    t = text.strip()
+    if width > .13 or re.search(r"[\u4e00-\u9fff]", t):
+        return None
+    m = VOICE_OCR.fullmatch(t)
+    if not m:
+        return None
+    dur = int(m.group(1))
+    return dur if 1 <= dur <= 600 else None
 
 
 def bubbles(layout, at):
-    """Group aligned direct-chat text. Direction is inferred, never a verified identity."""
+    """Group aligned direct-chat text and classify non-text blocks from layout evidence."""
     if not layout or layout.history:
         return []
-    rows = [(i, r) for i, r in enumerate(layout.body)
-            if r.bbox and .115 < r.bbox_y < (1 if r.source=="vision-right-body" else .94) and r.bbox_height >= .010
-            and r.bbox_x < .96 and r.text.strip() and r.text.strip() not in ('发送', '表情', '按住说话')]
-    rows.sort(key=lambda v: -v[1].bbox_y)
+    all_rows = [(i, r) for i, r in enumerate(layout.body)
+                if r.bbox and .115 < r.bbox_y < (1 if r.source == "vision-right-body" else .94)
+                and r.text.strip()]
+    all_rows.sort(key=lambda v: -v[1].bbox_y)
+
+    def side_of(x, width):
+        right = x + width
+        left = .18 <= x <= .41
+        margin = .90 <= right <= .965 and width >= .015
+        return "outgoing" if margin and not left else "incoming" if left and not margin else "unknown"
+
+    # 1. Pre-group file cards: filename lines plus size / type badge / WeChat PC caption.
+    file_first = {}
+    file_consumed = set()
+    for idx, er in all_rows:
+        if idx in file_consumed or not FILE_EXT.search(er.text.strip()):
+            continue
+        right_side = er.bbox_x >= .55
+        left_side = .18 <= er.bbox_x <= .41
+        if not (right_side or left_side):
+            continue
+        win = [(j, r) for j, r in all_rows
+               if j not in file_consumed and (r.bbox_x >= .55 if right_side else r.bbox_x < .5)
+               and er.bbox_y - .078 <= r.bbox_y <= er.bbox_y + .042
+               and not CHROME_OCR.fullmatch(r.text.strip()) or
+               (j not in file_consumed and (r.bbox_x >= .55 if right_side else r.bbox_x < .5)
+                and er.bbox_y - .078 <= r.bbox_y <= er.bbox_y + .042 and "微信电脑版" in r.text)]
+        # Include chrome caption rows explicitly and drop pure time separators from card slots.
+        win = [(j, r) for j, r in win if not (CLOCK.fullmatch(normalized(r.text)) and .43 < r.bbox_x + r.bbox_width / 2 < .70)]
+        texts = [r.text.strip() for _, r in win]
+        has_size = any(FILE_SIZE.fullmatch(t) for t in texts)
+        has_badge = any(FILE_BADGE.fullmatch(t) for t in texts)
+        has_caption = any("微信电脑版" in t for t in texts)
+        if not (has_size or has_badge or has_caption):
+            continue
+        name_parts = []
+        for j, r in sorted(win, key=lambda v: -v[1].bbox_y):
+            t = r.text.strip().lstrip('“"‘')
+            if FILE_SIZE.fullmatch(t) or FILE_BADGE.fullmatch(t) or "微信电脑版" in t:
+                continue
+            if SYMBOL_ONLY.fullmatch(t) or not re.search(r"[\u4e00-\u9fffA-Za-z]", t):
+                continue
+            name_parts.append(t)
+        fname = "".join(name_parts).strip()[:120]
+        body = f"[文件 {fname}]" if fname else "[文件]"
+        slots = tuple(sorted(j for j, _ in win))
+        mean_x = sum(r.bbox_x for _, r in win) / len(win)
+        direction = "outgoing" if right_side else "incoming"
+        for j, _ in win:
+            file_consumed.add(j)
+        first = max((j for j, _ in win), key=lambda j: layout.body[j].bbox_y)
+        file_first[first] = Bubble(body, direction, "", None, slots, None, "file")
+
+    # 2. Pre-group image blocks: dense tiny-height OCR runs, or geometric glyph + screenshot text.
+    img_first = {}
+    img_consumed = set()
+    tiny_runs = []
+    cur = []
+    for item in all_rows:
+        i, r = item
+        if i in file_consumed or CHROME_OCR.fullmatch(r.text.strip()) or CLOCK.fullmatch(normalized(r.text)):
+            if cur:
+                tiny_runs.append(cur)
+                cur = []
+            continue
+        if r.bbox_height < .0135 and not SYMBOL_ONLY.fullmatch(r.text.strip()):
+            if cur and (r.bbox_y - cur[-1][1].bbox_y < -.026 or cur[-1][1].bbox_y - r.bbox_y > .024
+                        or abs(r.bbox_x - cur[-1][1].bbox_x) > .04):
+                tiny_runs.append(cur)
+                cur = []
+            cur.append(item)
+        else:
+            if cur:
+                tiny_runs.append(cur)
+                cur = []
+    if cur:
+        tiny_runs.append(cur)
+    for run in tiny_runs:
+        if len(run) >= 3 and not (set(j for j, _ in run) & img_consumed):
+            first = max((j for j, _ in run), key=lambda j: layout.body[j].bbox_y)
+            side = side_of(layout.body[first].bbox_x, layout.body[first].bbox_width)
+            slots = tuple(j for j, _ in run)
+            for j in slots:
+                img_consumed.add(j)
+            img_first[first] = Bubble("[图片]", side, "", None, slots, None, "image")
+
+    # Symbol glyphs in screenshot/payment blocks merge with nearest adjacent text row into one image block.
+    for i, r in all_rows:
+        if i in file_consumed or i in img_consumed or not SYMBOL_ONLY.fullmatch(r.text.strip()):
+            continue
+        rside = side_of(r.bbox_x, r.bbox_width)
+        near = None
+        for j, other in all_rows:
+            if j == i or j in file_consumed or j in img_consumed or j in [k for grp in img_first.values() for k in grp.slots]:
+                continue
+            if CLOCK.fullmatch(normalized(other.text)) or CHROME_OCR.fullmatch(other.text):
+                continue
+            if abs(other.bbox_y - r.bbox_y) <= .12 and side_of(other.bbox_x, other.bbox_width) in (rside, "unknown", rside):
+                near = (j, other)
+                break
+        group_slots = tuple(sorted({i} | ({near[0]} if near else set())))
+        first = max(group_slots, key=lambda k: layout.body[k].bbox_y)
+        side = rside if rside != "unknown" else (side_of(near[1].bbox_x, near[1].bbox_width) if near else "unknown")
+        for k in group_slots:
+            img_consumed.add(k)
+        img_first[first] = Bubble("[图片]", side, "", None, group_slots, None, "image")
+
+    # 3. Emit ordered bubbles, classifying voice rows before text grouping.
+    rows = [(i, r) for i, r in all_rows
+            if i not in file_consumed or i in file_first
+            if r.bbox_height >= .010]
     out = []
     mark = None
     mark_raw = None
     prev = None
     for i, row in rows:
+        if i in file_first:
+            b = file_first[i]
+            out.append(Bubble(b.body, b.direction, "", mark, b.slots, mark_raw, b.kind))
+            prev = None
+            continue
+        if i in img_first:
+            b = img_first[i]
+            out.append(Bubble(b.body, b.direction, "", mark, b.slots, mark_raw, b.kind))
+            prev = None
+            continue
+        if i in file_consumed or i in img_consumed:
+            continue
         x, y, width, height = row.bbox
         right = x + width
-        if .43 < x+width/2 < .70 and width < .23 and CLOCK.fullmatch(normalized(row.text)):
-            mark = separator(row.text, at)
+        text = row.text.strip()
+        if .43 < x+width/2 < .70 and width < .23 and CLOCK.fullmatch(normalized(text)):
+            mark = separator(text, at)
             mark_raw = row.text
             prev = None
             continue
+        if CHROME_OCR.fullmatch(text) or text in ('发送', '表情', '按住说话'):
+            prev = None
+            continue
+        dur = _voice_seconds(text, width)
+        if dur is not None:
+            side = "outgoing" if (.92 <= right <= .965 and not (.18 <= x <= .41)) else "incoming" if (.18 <= x <= .41) else "unknown"
+            if side == "unknown":
+                side = side_of(x, width)
+            out.append(Bubble(f"[语音 {dur}秒]", side, "", mark, (i,), mark_raw, "voice"))
+            prev = None
+            continue
+        if height < .0135:
+            prev = None
+            continue
+        # Standard text bubble direction rule.
         left = .18 <= x <= .41
         margin = .92 <= right <= .965 and height >= .013
         side = "outgoing" if margin and not left else "incoming" if left and not margin else "unknown"
         gap = prev.bbox_y - y if prev else 1
-        if (prev and .009 <= gap <= .030 and abs(prev.bbox_x-x) < .014
+        if (prev and out and out[-1].kind == "text" and .009 <= gap <= .030 and abs(prev.bbox_x-x) < .014
                 and not (out[-1].direction == "incoming" and side == "outgoing")):
             out[-1].body += "\n" + row.text
             out[-1].slots += (i,)
             prev = row
             continue
-        if side == "unknown" or (left and height < .012) or (x > .5 and right > .965):
+        if side == "unknown" or (x > .5 and right > .965):
             prev = None
             continue
-        out.append(Bubble(row.text, side, "", mark, (i,), mark_raw))
+        out.append(Bubble(text, side, "", mark, (i,), mark_raw, "text"))
         prev = row
+    out.sort(key=lambda b: -max(layout.body[s].bbox_y for s in b.slots if s < len(layout.body)))
     return out
 
 
 def equivalent(a, b, *, context=False):
+    if getattr(a, "kind", "text") != getattr(b, "kind", "text"):
+        return False
     if a.direction != b.direction or (a.anchor and b.anchor and a.anchor[0] != b.anchor[0]):
         return False
     if a.speaker and b.speaker and normalized(a.speaker) != normalized(b.speaker):
