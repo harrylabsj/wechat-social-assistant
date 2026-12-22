@@ -1,6 +1,6 @@
 {
   "name": "wechat-social-assistant-expert",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Local-first WeChat relationship review and user-reviewed follow-up drafting expert.",
   "author": {
     "name": "HaiDong Jiang"
@@ -40,7 +40,7 @@
   "quickPrompts": [
     {"zh": "看看今天有哪些人值得跟进", "en": "Who is worth following up with today?"},
     {"zh": "回顾一位联系人的近况，帮我写跟进消息", "en": "Review a contact and draft a follow-up message"},
-    {"zh": "帮我开始记录微信聊天", "en": "Help me start recording a visible WeChat conversation"}
+    {"zh": "查看微信后台采集状态", "en": "Check the background WeChat capture status"}
   ],
   "dependencies": {
     "connectors": ["oc_a3f7d4a2da76c7cd"]

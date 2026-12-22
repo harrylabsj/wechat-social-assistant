@@ -1,0 +1,368 @@
+"""Database-scoped controls for foreground WeChat capture, independent of MCP lifetime."""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from threading import Thread
+
+from .watch_menu import WatchMenu
+from .autostart import LABEL, _job, _read_job
+from .ocr import CaptureError, capture_screenshot, frontmost_app_status, frontmost_window_id, next_capture_path, ocr_image
+from .settings import load_settings, secure_directory
+from .status import _registered, _watch_file
+from .store import EmptyCaptureError, ingest_capture, now_iso
+
+TOOLS = {
+    "watch_status": "查看前台微信采集服务状态、策略与本次统计，不读屏。",
+    "watch_start": "启动独立的本地前台微信窗口采集服务，不修改登录项。",
+    "watch_pause": "暂停采集，可指定暂停分钟数，省略则等待显式恢复。",
+    "watch_resume": "恢复已暂停的前台微信采集，继续遵守每日时段。",
+    "watch_stop": "停止本次后台服务，不影响下次登录和独立手动任务。",
+    "watch_config": "配置采集间隔、是否保留原图和本地每日时段，不自动启动服务。",
+}
+OPTIONS = {
+    "interval_seconds": {"type": "integer", "minimum": 5, "maximum": 86400},
+    "keep_images": {"type": "boolean"},
+    "hours": {"type": "string", "description": "本地 HH:MM-HH:MM，可跨午夜；all 为全天"},
+}
+MINUTES = {"type": "integer", "minimum": 1, "maximum": 10080}
+
+
+def tool_spec(name):
+    fields = {}
+    required = []
+    if name != "watch_status":
+        fields = {"confirmed": {"type": "boolean", "enum": [True]},
+                  "confirmation_text": {"type": "string", "enum": [name.replace("_", " ")]}}
+        required = list(fields)
+    if name == "watch_config":
+        fields.update(OPTIONS)
+    if name == "watch_pause":
+        fields["minutes"] = MINUTES
+    return {"name": name, "description": TOOLS[name],
+            "inputSchema": {"type": "object", "properties": fields, "required": required,
+                            "additionalProperties": False},
+            "annotations": {"readOnlyHint": not required, "destructiveHint": False}}
+
+
+def _validate(options):
+    for key, value in options.items():
+        spec = OPTIONS.get(key, MINUTES)
+        if spec["type"] == "integer":
+            if type(value) is not int or not spec["minimum"] <= value <= spec["maximum"]:
+                raise ValueError(f"无效的 {key}")
+        elif key == "keep_images" and type(value) is not bool:
+            raise ValueError("keep_images 必须为布尔值")
+        elif key == "hours" and value != "all":
+            clock = r"(?:[01]\d|2[0-3]):[0-5]\d"
+            if not isinstance(value, str) or not re.fullmatch(f"{clock}-{clock}", value) or value[:5] == value[6:]:
+                raise ValueError("请指定 HH:MM-HH:MM 或 all")
+
+
+def _phase(policy, now):
+    until = policy.get("pause_until", 0)
+    if until is None or until > now.timestamp():
+        return "paused"
+    if policy["hours"] != "all":
+        start, end = policy["hours"].split("-")
+        current = now.strftime("%H:%M")
+        active = start <= current < end if start < end else current >= start or current < end
+        if not active:
+            return "scheduled"
+    return "running"
+
+
+def _file(db, key):
+    return _watch_file(db, key).with_suffix(".json")
+
+
+def _read(db, key):
+    path = _file(db, key)
+    if path.is_symlink():
+        raise ValueError("服务状态文件不能为符号链接")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("服务配置异常")
+    return data
+
+
+def _write(db, key, data):
+    path = _file(db, key)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+        json.dump(data, tmp)
+    try:
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+@contextmanager
+def _control_lock(db):
+    import fcntl
+    db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(_watch_file(db, "control"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _policy(db):
+    data = _read(db, "policy")
+    if "interval_seconds" not in data:
+        data["interval_seconds"] = load_settings(db).watch_interval_seconds
+    data.setdefault("keep_images", False)
+    data.setdefault("hours", "all")
+    _validate({k: data[k] for k in OPTIONS})
+    return data
+
+
+def _live(db):
+    info = _read(db, "service")
+    pid = info.get("pid")
+    if type(pid) is int and pid > 1 and _registered(db, pid):
+        return info
+    return {}
+
+
+def login_db():
+    job = _read_job(Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist")
+    return Path(job["ProgramArguments"][5]) if job else None
+
+
+def _today(db):
+    # Count saved service fragments and distinct conversation labels only.
+    # Do not create, migrate or return chat records for a status check.
+    if not db.is_file():
+        return {"fragments": 0, "conversations": 0}
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            conn.execute("pragma trusted_schema=off")
+            row = conn.execute("""
+                select count(*), count(distinct person_id) from captures
+                where source in ('workbuddy-watch','verified:workbuddy-watch')
+                  and captured_at like ?
+            """, (datetime.now().strftime("%Y-%m-%d") + "%",)).fetchone()
+            return {"fragments": row[0], "conversations": row[1]}
+    except sqlite3.Error:
+        return None
+
+
+def status(db):
+    policy = _policy(db)
+    info = _live(db)
+    phase = _phase(policy, datetime.now())
+    state = phase if info else "stopped"
+    if info and policy.get("stop") == info["session"]:
+        state = "stopping"
+    until = policy.get("pause_until")
+    return {"state": state, "login_enabled": login_db() == db, "database": str(db), "today": _today(db),
+            "scope": "foreground_wechat_window", "captures_dir": str(db.parent / "captures"),
+            "paused": phase == "paused",
+            "resume_at": datetime.fromtimestamp(until).astimezone().isoformat() if until else None,
+            **{k: policy[k] for k in OPTIONS},
+            **{k: info[k] for k in ("pid", "started", "inserted", "duplicates", "unchanged",
+                                     "errors", "last_result", "last_capture") if k in info}}
+
+
+def _start(db):
+    if sys.platform != "darwin":
+        raise ValueError("后台采集需要 macOS")
+    job = _job(db)
+    env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "PATH") if k in os.environ}
+    child = subprocess.Popen(job["ProgramArguments"] + ["--service"], cwd=job["WorkingDirectory"], env=env,
+                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, umask=0o077)
+    for _ in range(100):
+        if _live(db).get("pid") == child.pid:
+            Thread(target=child.wait, daemon=True).start()
+            return
+        if child.poll() is not None:
+            break
+        time.sleep(.05)
+    if child.poll() is None:
+        child.terminate()
+        child.wait(timeout=5)
+    raise ValueError("启动失败，请检查是否已有手动 watch、权限或配置错误。")
+
+
+def control(db, name, arguments):
+    db = Path(db).resolve()
+    if name not in TOOLS or set(arguments) - tool_spec(name)["inputSchema"]["properties"].keys():
+        raise ValueError("未知服务操作或参数。仅可控制绑定资料库的前台微信窗口。")
+    if name == "watch_status":
+        return status(db)
+    options = arguments.copy()
+    if options.pop("confirmed", None) is not True or options.pop("confirmation_text", None) != name.replace("_", " "):
+        raise ValueError(f"{name} 需要用户明确同意，confirmed=true 和 confirmation_text='{name.replace('_',' ')}'")
+    _validate(options)
+    if name == "watch_config" and not options:
+        raise ValueError("至少指定一项采集设置")
+    with _control_lock(db):
+        info = _live(db)
+        policy = _read(db, "policy")
+        if name == "watch_start":
+            if not info:
+                _start(db)
+        elif name == "watch_stop":
+            if info:
+                policy["stop"] = info["session"]
+                _write(db, "policy", policy)
+                for _ in range(30):
+                    if not _live(db):
+                        break
+                    time.sleep(.05)
+        else:
+            if name == "watch_config":
+                policy.update(options)
+            elif name == "watch_pause":
+                policy["pause_until"] = time.time() + options["minutes"] * 60 if options else None
+            else:
+                policy.pop("pause_until", None)
+            _write(db, "policy", policy)
+        return status(db)
+
+
+def _allowed(db, session, policy):
+    current = _policy(db)
+    return (current == policy and current.get("stop") != session
+            and _phase(current, datetime.now()) == "running")
+
+
+def _frame(db, session, policy, previous):
+    """OCR only changed frames. Temporary images are never attached to a text-only record."""
+    window = frontmost_window_id()
+    if not _allowed(db, session, policy):
+        return "cancelled", None
+    with tempfile.TemporaryDirectory(prefix="wsa-frame-") as folder:
+        frame = Path(folder) / "frame.png"
+        capture_screenshot(frame, mode="window", backend="auto", window_id=window)
+        with frame.open("rb") as handle:
+            fingerprint = (window, hashlib.file_digest(handle, "sha256").digest())
+        if fingerprint == previous:
+            return "unchanged", previous
+        if not _allowed(db, session, policy):
+            return "cancelled", None
+        text = ocr_image(frame)
+        if frontmost_window_id() != window or not _allowed(db, session, policy):
+            return "cancelled", None
+        image = None
+        if policy["keep_images"]:
+            target = db.parent / "captures"
+            if target.is_symlink():
+                raise ValueError("截图目录不可为符号链接")
+            image = next_capture_path(db.parent, captures_dir=secure_directory(target))
+            fd = os.open(image, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as output:
+                    output.write(frame.read_bytes())
+            except BaseException:
+                image.unlink(missing_ok=True)
+                raise
+        retained = False
+        try:
+            if not _allowed(db, session, policy):
+                return "cancelled", None
+            result = ingest_capture(db, raw_text=str(text), observations=getattr(text, "observations", None),
+                                    source="workbuddy-watch", interaction_at=None, image_path=str(image) if image else None,
+                                    image_managed=bool(image), perception_connector="macos-window-capture",
+                                    capture_backend="auto")
+            retained = result.inserted or result.image_attached
+            return ("inserted" if result.inserted else "duplicates"), fingerprint
+        finally:
+            if image and not retained:
+                image.unlink(missing_ok=True)
+
+
+def run(db, log):
+    """Caller owns the same exclusive watch_registration as the interactive CLI."""
+    db = Path(db).resolve()
+    info = dict(pid=os.getpid(), session=secrets.token_hex(16), started=now_iso(),
+                inserted=0, duplicates=0, unchanged=0, errors=0, last_result="starting")
+    previous = None
+    last_check = last_frame = float("-inf")
+    policy = _policy(db)
+
+    def menu_action(name):
+        control(db, name, {"confirmed": True, "confirmation_text": name.replace("_", " ")})
+
+    menu = WatchMenu(menu_action, log)
+    _write(db, "service", info)
+    try:
+        log("start", "managed foreground WeChat watch")
+        while True:
+            current = _policy(db)
+            if current.get("stop") == info["session"]:
+                return 0
+            phase = _phase(current, datetime.now())
+            failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "cancelled"}
+            menu.update("error" if failure and phase == "running" else phase)
+            now = time.monotonic()
+            if current != policy or phase != "running":
+                previous = None
+                last_check = last_frame = float("-inf")
+            policy = current
+            due = now - last_frame >= policy["interval_seconds"]
+            if phase == "running" and (now - last_check >= 3 or (due and previous is not None)):
+                last_check = now
+                try:
+                    if frontmost_app_status().name not in {"WeChat", "微信"}:
+                        previous = None
+                    elif due:
+                        last_frame = now
+                        result, previous = _frame(db, info["session"], policy, previous)
+                        if result in {"inserted", "duplicates", "unchanged"}:
+                            info[result] += 1
+                        if result in {"inserted", "duplicates"}:
+                            info["last_capture"] = now_iso()
+                        info["last_result"] = result
+                        _write(db, "service", info)
+                        log("capture", result)
+                except (CaptureError, EmptyCaptureError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                    previous = None
+                    info["errors"] += 1
+                    info["last_result"] = type(exc).__name__
+                    _write(db, "service", info)
+                    log("error", type(exc).__name__)
+            time.sleep(.5)
+    finally:
+        menu.close()
+        _file(db, "service").unlink(missing_ok=True)
+        log("stop", "managed watch stopped")
+
+
+def main():
+    """JSON-only local WorkBuddy bridge. The installer pins the database."""
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("tool", choices=TOOLS)
+    parser.add_argument("arguments", nargs="?", default="{}")
+    args = parser.parse_args()
+    try:
+        arguments = json.loads(args.arguments)
+        if not isinstance(arguments, dict):
+            raise ValueError("参数必须是 JSON 对象")
+        result = control(args.db, args.tool, arguments)
+        print(json.dumps({"ok": True, "data": result}, ensure_ascii=False))
+        return 0
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

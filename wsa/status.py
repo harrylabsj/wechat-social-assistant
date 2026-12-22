@@ -213,6 +213,10 @@ def _watch_file(db, pid):
     return Path(db).resolve().parent / f".watch-{key}-{pid}.lock"
 
 
+class WatchAlreadyRunning(RuntimeError):
+    pass
+
+
 @contextmanager
 def watch_registration(db):
     """Hold an owner-only lock for the lifetime of this particular watcher."""
@@ -220,13 +224,21 @@ def watch_registration(db):
 
     path = _watch_file(db, os.getpid())
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+b") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # All entry points share a stable per-database lock. Never unlink its
+    # inode while a competing process may be opening it. PID files still
+    # identify individual processes for status and stop-watch.
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    with os.fdopen(os.open(_watch_file(db, "active"), flags, 0o600), "r+b") as gate:
         try:
-            yield
-        finally:
-            path.unlink(missing_ok=True)
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WatchAlreadyRunning("此资料库已有采集任务，请用 status 查看。") from exc
+        with os.fdopen(os.open(path, flags, 0o600), "r+b") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                path.unlink(missing_ok=True)
 
 
 def _registered(db, pid):

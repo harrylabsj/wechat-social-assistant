@@ -2,6 +2,12 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 1.5.3 - Unreleased
+
+- Add an opt-in macOS login agent, single watcher per database and a menu bar control.
+- Add six database-bound MCP controls and a local WorkBuddy skill for background capture, scheduled hours, timed pause and statistics.
+- Keep only OCR text by default for managed capture, skip identical frames and recheck window and pause state before saving.
+
 ## 1.5.2 - Unreleased
 
 - Use message and interaction times for follow-up signals and feedback while retaining capture times for evidence lookup.

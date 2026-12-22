@@ -1,0 +1,65 @@
+"""Best-effort menu bar status and controls for a single managed watcher."""
+from pathlib import Path
+import subprocess
+import sys
+from threading import Thread, Event
+
+from .ocr import BINARY_ROOT, CaptureError, _compile_swift, _needs_build
+
+
+class WatchMenu:
+    def __init__(self, on_command, log):
+        self.on_command = on_command
+        self.log = log
+        self.closed = Event()
+        self.phase = "starting"
+        self.process = None
+        if sys.platform == "darwin":
+            Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        source = Path(__file__).parent / "native" / "macos_watch_menu.swift"
+        binary = BINARY_ROOT / "macos_watch_menu"
+        try:
+            if _needs_build(source, binary):
+                _compile_swift(source, binary)
+            if self.closed.is_set():
+                return
+            with subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True) as proc:
+                self.process = proc
+                if self.closed.is_set():
+                    return
+                self._send()
+                for line in proc.stdout:
+                    command = line.strip()
+                    if self.closed.is_set():
+                        break
+                    if command in {"watch_pause", "watch_resume", "watch_stop"}:
+                        self.on_command(command)
+        except (OSError, CaptureError, ValueError, subprocess.SubprocessError):
+            self.log("error", "menu unavailable")
+        finally:
+            self.process = None
+
+    def _send(self):
+        proc = self.process
+        if proc and not self.closed.is_set():
+            try:
+                print(self.phase, file=proc.stdin, flush=True)
+            except (OSError, ValueError):
+                pass
+
+    def update(self, phase):
+        if self.phase != phase:
+            self.phase = phase
+            self._send()
+
+    def close(self):
+        self.closed.set()
+        proc = self.process
+        if proc:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass

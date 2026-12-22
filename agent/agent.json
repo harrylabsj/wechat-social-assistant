@@ -5,6 +5,7 @@
   "version": "1.4.0",
   "description": "Local-first relationship memory and follow-up assistant for visible WeChat conversations.",
   "ecosystems": [
+    "workbuddy",
     "hermes",
     "openclaw-plugin",
     "openclaw-non-plugin",
@@ -29,6 +30,12 @@
       "get_perception_diagnostics",
       "capture_preview",
       "capture_commit",
+      "watch_status",
+      "watch_start",
+      "watch_pause",
+      "watch_resume",
+      "watch_stop",
+      "watch_config",
       "list_evidence_candidates",
       "get_privacy_policy",
       "purge_expired_captures",
@@ -75,7 +82,7 @@
       "relationship-candidate-review",
       "safe-capture-review"
     ],
-    "write_policy": "Mutating MCP tools require explicit confirmation: record_feedback needs confirmation_text='record local feedback'; confirm_relationship_candidate needs confirmation_text='confirm relationship candidate'; record_ocr_review needs confirmation_text='review OCR observation'; record_contact_enrichment needs confirmation_text='record contact enrichment'; create_outreach_drafts needs confirmation_text='create outreach drafts'; update_outreach_draft needs confirmation_text='update outreach draft'; capture_commit needs confirmation_text='commit local capture'; purge_expired_captures needs confirmation_text='purge expired captures' when dry_run=false; create_encrypted_backup needs confirmation_text='create encrypted backup'. WSA never sends messages: outreach drafts only become sendable when the user approves them, and send_mode=computer_use merely allows a computer-use-capable host to type an approved draft into WeChat on the user's behalf. The MCP launcher restricts db_path, output_path, and log_file to WSA_ALLOWED_ROOT and also trusts the configured WSA capture root (which may be iCloud)."
+    "write_policy": "Mutating MCP tools require explicit confirmation: watch_start/pause/resume/stop/config require confirmed=true and confirmation_text equal to the tool name with underscores replaced by spaces; record_feedback needs confirmation_text='record local feedback'; confirm_relationship_candidate needs confirmation_text='confirm relationship candidate'; record_ocr_review needs confirmation_text='review OCR observation'; record_contact_enrichment needs confirmation_text='record contact enrichment'; create_outreach_drafts needs confirmation_text='create outreach drafts'; update_outreach_draft needs confirmation_text='update outreach draft'; capture_commit needs confirmation_text='commit local capture'; purge_expired_captures needs confirmation_text='purge expired captures' when dry_run=false; create_encrypted_backup needs confirmation_text='create encrypted backup'. WSA never sends messages: outreach drafts only become sendable when the user approves them, and send_mode=computer_use merely allows a computer-use-capable host to type an approved draft into WeChat on the user's behalf. The MCP launcher restricts db_path, output_path, and log_file to WSA_ALLOWED_ROOT and also trusts the configured WSA capture root (which may be iCloud)."
   },
   "openclaw_plugin": {
     "manifest": "agent/openclaw/wechat-social-assistant-plugin/openclaw.plugin.json",

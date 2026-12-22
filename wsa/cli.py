@@ -514,6 +514,11 @@ def build_parser() -> argparse.ArgumentParser:
     stop_watch.add_argument("--pid", type=int, help="只停止当前资料库的指定任务。")
     stop_watch.set_defaults(func=cmd_stop_watch)
 
+    autostart = sub.add_parser("autostart", help="管理 macOS 登录时自动采集前台微信窗口。")
+    autostart.add_argument("action", nargs="?", default="status", choices=["status", "enable", "disable"],
+                           help="enable 从下次登录开始采集前台微信窗口，默认仅留文字。disable 关闭自启并卸载任务。")
+    autostart.set_defaults(func=cmd_autostart)
+
     watch_interval = sub.add_parser(
         "watch-interval",
         aliases=["interval"],
@@ -607,6 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
     weekly.set_defaults(func=cmd_weekly_report)
 
     watch = sub.add_parser("watch", help="Explicitly watch the frontmost WeChat window and ingest changed OCR text.")
+    watch.add_argument("--service", action="store_true", help="运行受本地服务策略控制的前台微信采集。")
     watch.add_argument("--contact", help="Contact name hint; omit to guess from OCR.")
     watch.add_argument("--interval", type=int, help="Polling interval in seconds. Defaults to saved watch-interval setting.")
     watch.add_argument("--mode", choices=["screen", "window", "accessibility"], default="window")
@@ -1476,6 +1482,18 @@ def cmd_stop_watch(args: argparse.Namespace) -> int:
     for pid, command_db in details:
         if pid in pids:
             print(f"  pid={pid} db={command_db}")
+    return 0
+
+
+def cmd_autostart(args: argparse.Namespace) -> int:
+    from subprocess import TimeoutExpired
+    from .autostart import manage
+
+    try:
+        print(manage(args.db, args.action))
+    except (ValueError, OSError, TimeoutExpired) as exc:
+        print(f"autostart: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -2828,8 +2846,26 @@ def _markdown_cell(value: str) -> str:
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    with watch_registration(args.db):
-        return _run_watch(args)
+    from .status import WatchAlreadyRunning
+
+    try:
+        with watch_registration(args.db):
+            from . import watch_service
+            from .autostart import _job
+
+            # Existing 1.5.2 LaunchAgents already pin the exact window command.
+            login = (sys.argv[1:] == _job(args.db)["ProgramArguments"][4:]
+                     and watch_service.login_db() == args.db.resolve())
+            if args.service or login:
+                if args.mode != "window" or args.app != list(DEFAULT_WATCH_APPS):
+                    raise ValueError("后台服务仅支持前台微信窗口。")
+                return watch_service.run(
+                    args.db, lambda action, detail: _safe_log_watch(args, action, detail, app_name="WeChat")
+                )
+            return _run_watch(args)
+    except WatchAlreadyRunning as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
 
 def _run_watch(args: argparse.Namespace) -> int:

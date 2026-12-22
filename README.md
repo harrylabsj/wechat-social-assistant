@@ -603,6 +603,43 @@ python3 -m wsa.cli import-image ./phone-screenshots --contact 张三
 
 `import-image` 和 `ingest-image` 是同一个命令，适合处理手机微信截图或手动保存的电脑截图；它会逐张 OCR、逐张入库，并复用 `capture/watch` 的信号识别和去重逻辑，但不会删除你传入的原始图片。传入目录时，它只导入这一层目录里的常见图片文件（png/jpg/jpeg/heic/tif/tiff），并按文件名的自然数字顺序处理，所以 `IMG_2` 会排在 `IMG_10` 前面；如果路径不存在、直接传了非图片文件，或目录里没有可导入图片，命令会明确提示，而不是安静退出或抛出难懂的 OCR 错误。命令行会每张图回显一行 `contact=... person=... signals=... image=...`，方便确认截图是否被正确归到联系人档案里；一次导入多张图时，末尾还会显示 `summary images=... inserted=... duplicate=... image_attached=...` 汇总。
 
+## WorkBuddy 后台采集服务（macOS）
+
+在已安装项目虚拟环境的源码目录中，运行 `bash agent/workbuddy/install-watch.sh` 可添加用户级 `wechat-watch` 技能。安装只查询状态，不启动采集、不修改登录项、不覆盖已有技能。技能使用安装时绑定的项目及资料库，优先选用登录项的主库，未配置登录项时用当前默认库。直接检查可用 `bash "$HOME/.workbuddy/skills/wechat-watch/scripts/run.sh" watch_status`。
+
+在 WorkBuddy 中指定“用 wechat-watch 查看微信后台采集状态”“暂停微信采集两小时”或“每天 9 点至 21 点，每隔 10 秒采集，识别后不留原图”。本地技能与市场版海纳专家的独立运行时可能使用不同资料库，请勿同时启动两个采集程序。安装此技能不会升级市场包。要移除本地技能，先停止服务并按需关闭登录自启，再从 WorkBuddy 移除 `wechat-watch` 技能。移除技能不删除资料库。
+
+连接器版专家可通过新版 `./start.sh mcp` 使用以下工具。仅可控制启动 MCP 时选定的资料库。写入工具需用户明确授权，传入 `confirmed=true` 和工具名用空格替代下划线后的 `confirmation_text`。
+
+| 工具 | 行为 |
+| --- | --- |
+| `watch_status` | 查询运行状态、自动登录设置、本次统计和当天已归属片段与不同会话标签数，不返回聊天内容 |
+| `watch_config` | 设置间隔 `interval_seconds`（5–86400）、原图保留 `keep_images`、每日本地时段 `hours`（如 `21:00-09:00`，全天为 `all`）。保存后跨登录生效，不启动服务 |
+| `watch_start` | 独立运行，重复请求不会创建第二个进程，保留已有暂停和时段 |
+| `watch_pause` | 可选 `minutes`（1–10080），省略则暂停至显式恢复，暂停跨登录有效 |
+| `watch_resume` | 解除暂停，仍遵守时段，已停止的服务需要另行启动 |
+| `watch_stop` | 仅停止本次服务。若返回 stopping，请再查状态。手动 watch 和登录配置不变 |
+
+运行期间可通过菜单栏暂停、恢复或停止。菜单助手依赖 Swift 和图形桌面，若不可用请用上述工具。服务每约 3 秒检查前台应用，只有微信位于前台且在允许时段内才会截取窗口。连续相同窗口的相同图片字节跳过 OCR。切换窗口或在 OCR 期间暂停会丢弃该帧，已进入写入事务的记录仍可能保存。定时检查可能漏掉短暂画面，计数不等于消息数或好友数。采集记录只供查阅，不更新真实互动时间。
+
+## macOS 登录自启
+
+默认关闭。运行以下命令可为当前 macOS 用户管理一个登录项，独立安装版可将 `./start.sh` 换成 `wsa`。
+
+```bash
+./start.sh autostart enable    # 下次登录图形桌面后开始，本次不启动
+./start.sh autostart status    # 查看登录项、资料库、截图目录及加载状态
+./start.sh status              # 查看当前库的 watch 进程和最近日志
+./start.sh stop-watch          # 只停止当前采集，下次登录仍可启动
+./start.sh autostart disable   # 取消自启并卸载登录任务，保留手动启动的任务
+```
+
+登录项使用启用时的 Python 环境、源码或安装目录和资料库绝对路径。每个用户只能配置一个自启库。更换路径或资料库前，先用原配置关闭自启，再重新启用。同一个库只能运行一个新版 `watch`。退出 WorkBuddy 不会停止登录任务。
+
+登录任务与 WorkBuddy 共用后台服务，未单独设置时沿用 `watch-interval`（默认 60 秒）。当前微信窗口可能包括左栏预览和输入框。默认只保存识别文字，临时截图处理后清理。明确启用原图后，保存在数据库旁的 `captures/`，此任务不使用全局截图目录配置。识别文字写入本地资料库，日志写入同目录的 `watch.log`。请确保所选目录适合存放私人内容。
+
+登录项保存在 `~/Library/LaunchAgents/com.harrylabsj.wechat-social-assistant.watch.plist`。如 macOS 提示，请检查“系统设置”中的登录项与屏幕录制权限。任务加载不代表已成功截图，登录后请用 `status` 核对最近采集结果。
+
 ## 显式 watch 模式
 
 如果你希望它在一段时间内自动记录当前前台微信窗口：

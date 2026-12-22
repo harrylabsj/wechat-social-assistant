@@ -10,6 +10,7 @@ import sys
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from . import watch_service
 from .audit import audit_report_to_dict, build_audit_report, render_audit_report_markdown
 from .benchmark import benchmark_report_to_dict, run_perception_benchmark
 from .cli import (
@@ -108,7 +109,7 @@ from .web import build_crm_view, save_contact_meta
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.3"
 SERVER_SCHEMA_VERSION = "1.4.0"
 MCP_CAPABILITIES = (
     "read_relationship_memory",
@@ -125,6 +126,7 @@ MCP_CAPABILITIES = (
     "encrypted_backup",
     "confirmed_local_writes",
     "path_policy",
+    "managed_wechat_watch",
 )
 
 MCP_TOOLS = [
@@ -214,6 +216,7 @@ MCP_TOOLS = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     },
+    *(watch_service.tool_spec(name) for name in watch_service.TOOLS),
     {
         "name": "list_evidence_candidates",
         "description": "Read the separate message, participant, and relation-event candidate tables without changing raw OCR evidence.",
@@ -864,6 +867,10 @@ def _handle_tool_call(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("tools/call requires a tool name")
     if not isinstance(arguments, dict):
         raise ValueError("tools/call arguments must be an object")
+    if name in watch_service.TOOLS:
+        # Bind to the host-selected database. No model-supplied paths or process IDs.
+        payload = watch_service.control(_db_path({}), name, arguments)
+        return _tool_result(json.dumps(payload, ensure_ascii=False), payload)
     handlers = {
         "get_status": _tool_get_status,
         "get_audit_report": _tool_get_audit_report,

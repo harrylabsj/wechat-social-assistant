@@ -18,6 +18,7 @@ Usage: ./start.sh [watch|mcp|wsa-command] [options]
 Commands:
   (no command)  Start explicit foreground WeChat capture (watch).
   watch         Start explicit foreground WeChat capture.
+  autostart     Manage macOS login capture (enable, status, disable).
   mcp           Start the stdio MCP server for a host process.
   status        Show local database and capture status.
   ui            Open the local contact-centric CRM dashboard.
@@ -28,6 +29,7 @@ Examples:
   ./start.sh
   ./start.sh watch --interval 60
   ./start.sh status
+  ./start.sh autostart status
   ./start.sh ui
   ./start.sh captures-dir
   ./start.sh mcp
@@ -56,7 +58,7 @@ export PYTHONPATH="$WSA_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 WSA_COMMAND="${1:-watch}"
 if [[ "$WSA_COMMAND" == "mcp" ]]; then
   shift || true
-  export WSA_ALLOWED_ROOT="${WSA_ALLOWED_ROOT:-$WSA_ROOT}"
+  # The MCP server defaults to the selected database directory, including --db.
   exec "$WSA_PYTHON" -m wsa.mcp_server "$@"
 fi
 
