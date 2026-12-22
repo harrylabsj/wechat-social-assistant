@@ -71,6 +71,11 @@ create table if not exists contact_links (
     primary_id integer not null references people(id) on delete cascade,
     check (member_id != primary_id)
 );
+-- A NULL clock explicitly records a passive capture. Missing rows predate 1.5.2.
+create table if not exists capture_interactions (
+    capture_id integer primary key references captures(id) on delete cascade,
+    interaction_at text
+);
 create table if not exists message_times (
     capture_id integer primary key references captures(id) on delete cascade,
     message_at text not null
@@ -560,6 +565,13 @@ def ingest_capture(
                     (capture_frames, capture_stability, int(existing["id"])),
                 )
             if image_attached or source == "manual":
+                if interaction_at is not None:
+                    conn.execute(
+                        """insert into capture_interactions values(?,?)
+                           on conflict(capture_id) do update set interaction_at=excluded.interaction_at
+                           where interaction_at is null or julianday(interaction_at)<julianday(excluded.interaction_at)""",
+                        (existing["id"], interaction_at),
+                    )
                 _touch_person_interaction(conn, person_id, interaction_at, current_time)
             # A duplicate is not a new analysis. Replaying raw signals here
             # resurrects events a reviewer has already excluded.
@@ -628,6 +640,7 @@ def ingest_capture(
             ),
         )
         capture_id = int(cursor.lastrowid)
+        conn.execute("insert into capture_interactions values(?,?)", (capture_id, interaction_at))
         if message_at and not pending:
             conn.execute("insert into message_times values(?,?)", (capture_id, message_at))
         _insert_capture_signals(conn, capture_id, parsed.signals)
@@ -845,7 +858,7 @@ def _touch_person_interaction(
         update people
         set updated_at = ?,
             last_interaction_at = case
-                when last_interaction_at is null or last_interaction_at < ? then ?
+                when last_interaction_at is null or julianday(last_interaction_at) < julianday(?) then ?
                 else last_interaction_at
             end
         where id = ?

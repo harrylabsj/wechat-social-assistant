@@ -1123,7 +1123,7 @@ def capture_detail(
         "raw_text": capture["raw_text"],
         "clean_text": capture["clean_text"],
         "corrected_text": capture["corrected_text"],
-        "effective_text": capture["corrected_text"] or capture["clean_text"],
+        "effective_text": capture["corrected_text"] if capture["corrected_text"] is not None else capture["clean_text"],
         "perception": {
             "connector": capture["perception_connector"],
             "backend": capture["perception_backend"],

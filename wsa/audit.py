@@ -21,6 +21,7 @@ AUDIT_TABLES = (
     "people",
     "contact_links",
     "message_times",
+    "capture_interactions",
     "captures",
     "perception_runs",
     "capture_signals",

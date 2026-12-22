@@ -30,18 +30,22 @@ def clean_title(value: str | None) -> str | None:
     return title
 
 
+def _is_control(row: OCRObservation) -> bool:
+    return row.role in {"AXButton", "AXTextField", "AXTextArea", "AXComboBox"}
+
+
 def split_window(rows: Sequence[OCRObservation]) -> Layout | None:
     """Vision uses lower-left coordinates. Only separate a supported layout."""
     boxes = [(row, row.bbox) for row in rows if row.bbox]
     if not boxes:
         return None
     history = next((r for r, (x, y, _, _) in boxes
-                    if x < .2 and y > .87 and r.text.endswith("聊天记录")), None)
+                    if not _is_control(r) and x < .2 and y > .87 and r.text.endswith("聊天记录")), None)
     if history:
         return Layout(history.text, tuple(r for r, (_, y, _, _) in boxes
-                                          if y < history.bbox_y - .018), history=True)
+                                          if y < history.bbox_y - .018 and not _is_control(r)), history=True)
     headers = [(y, x, r) for r, (x, y, _, _) in boxes
-               if .16 <= x <= .75 and y >= .94 and clean_title(r.text)]
+               if not _is_control(r) and .16 <= x <= .75 and y >= .94 and clean_title(r.text)]
     has_search = any(x < .20 and y > .91 and ("搜索" in r.text or r.text.casefold().endswith("search")) for r, (x, y, _, _) in boxes)
     if not headers:
         return None
@@ -49,11 +53,11 @@ def split_window(rows: Sequence[OCRObservation]) -> Layout | None:
     top, left, header = min(headers, key=lambda h: (h[1] < .20 and len(h[2].text) == 1, h[1], -h[0]))
     # Require the search control as a second anchor before assigning a window.
     boundary = left - .012
-    sidebar = tuple(r for r, (x, y, _, _) in boxes if x < boundary and y < .94)
+    sidebar = tuple(r for r, (x, y, _, _) in boxes if x < boundary and y < .94 and not _is_control(r))
     if not has_search:
         return None
     body = tuple(r for r, (x, y, _, _) in boxes
-                 if x >= boundary and y < top - .022 and r.role not in {"AXButton", "AXTextField"})
+                 if x >= boundary and y < top - .022 and not _is_control(r))
     return Layout(clean_title(header.text) or "", body, sidebar)
 
 
@@ -89,21 +93,26 @@ def uncertain_window(rows: Sequence[OCRObservation]) -> bool:
     )))
 
 
-def history_messages(layout: Layout):
+def history_messages(layout: Layout, edits: dict[int, str] | None = None):
     """Only return complete timestamp/sender pairs. Preserve the source screen."""
     if not layout.history:
         return
-    # An incomplete date still ends the previous speaker's block.
-    stamps = [r for r in layout.body if r.bbox_x > .58 and re.search(r"\d{1,2}[:：]\d{2}", r.text)]
+
+    def effective(row):
+        return edits.get(row.sequence, row.text) if edits else row.text
+
+    # Even a rejected timestamp still separates speakers in the original image.
+    stamps = [r for r in layout.body if r.bbox_x > .58 and (re.search(r"\d{1,2}[:：]\d{2}", r.text)
+              or re.search(r"\d{1,2}[:：]\d{2}", effective(r)))]
     stamps.sort(key=lambda r: -r.bbox_y)
     for i, stamp in enumerate(stamps):
-        if not re.fullmatch(r"\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?", stamp.text.strip()):
+        if not re.fullmatch(r"\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?", effective(stamp).strip()):
             continue
-        names = [r.text for r in layout.body if .08 < r.bbox_x < .40 and
+        names = [effective(r) for r in layout.body if .08 < r.bbox_x < .40 and
                  abs(r.bbox_y - stamp.bbox_y) < .010]
-        if len(names) != 1:
+        if len(names) != 1 or not names[0]:
             continue
         floor = stamps[i+1].bbox_y + .011 if i+1 < len(stamps) else -1
-        lines = [r.text for r in layout.body if r.bbox_x > .095 and floor < r.bbox_y < stamp.bbox_y - .011]
+        lines = [effective(r) for r in layout.body if effective(r) and r.bbox_x > .095 and floor < r.bbox_y < stamp.bbox_y - .011]
         if lines:
-            yield stamp.text, names[0], "\n".join(lines)
+            yield effective(stamp), names[0], "\n".join(lines)

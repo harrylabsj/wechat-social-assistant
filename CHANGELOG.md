@@ -2,6 +2,14 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 1.5.2 - Unreleased
+
+- Use message and interaction times for follow-up signals and feedback while retaining capture times for evidence lookup.
+- Recalculate both contacts’ interaction times on reassignment, preserving passive captures and independent sources.
+- Preserve Accessibility roles when reconstructing windows so input controls stay out of transcripts and filtered exports.
+- Honor empty reviewed transcripts and retain timestamped history messages through OCR review, including corrections and rejections.
+- Abort paginated dashboard exports when a selected library changes.
+
 ## 1.5.1 - 2026-09-24
 
 Release-line reconciliation: the v1.4.5 security and data-safety tree is

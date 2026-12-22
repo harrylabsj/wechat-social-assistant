@@ -39,6 +39,32 @@ class Suggestion:
     last_interaction_at: str
     source_chats: tuple[str, ...] = ()
     evidence_captured_at: str | None = None
+    evidence_event_at: str | None = None
+
+
+def _evidence_query(conn):
+    """Order by event time before limiting. Older read-only stores lack clock tables."""
+    tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
+    joins = ""
+    message = "null"
+    interaction = "c.captured_at"
+    if "message_times" in tables:
+        joins += " left join message_times m on m.capture_id=c.id"
+        message = "m.message_at"
+    if "capture_interactions" in tables:
+        joins += " left join capture_interactions i on i.capture_id=c.id"
+        interaction = "case when i.capture_id is null then c.captured_at else i.interaction_at end"
+    # Explicit dates must be current even if every record is a historical import.
+    # Keep ordinary undated conversations available for long-term follow-up.
+    return f"""
+        select p.name as chat_name, c.captured_at, coalesce(c.corrected_text,c.clean_text) as clean_text,
+               coalesce({message},{interaction}) as event_at
+        from captures c join people p on p.id=c.person_id {joins}
+        where {interaction} is not null
+          and c.source not like 'dashboard-%' and c.source not like 'verified:%'
+          and ({message} is null or julianday(?) - julianday({message}) between 0 and ?)
+          and coalesce(c.corrected_text,c.clean_text) != ''
+    """
 
 
 def build_suggestions(
@@ -67,34 +93,31 @@ def build_suggestions(
             where last_interaction_at is not null
             """
         ).fetchall()
+        evidence = _evidence_query(conn)
         for person in people:
             if is_noise_line(person["name"]):
                 continue
             recent_captures = conn.execute(
-                """
-                select coalesce(corrected_text, clean_text) as clean_text, captured_at
-                from captures
-                where person_id = ?
-                order by captured_at desc, id desc
-                limit 5
-                """,
-                (person["id"],),
+                evidence + " and c.person_id=? order by julianday(event_at) desc, c.id desc limit 5",
+                (now.isoformat(), SIGNAL_LOOKBACK_DAYS, person["id"]),
             ).fetchall()
             if not recent_captures:
                 continue
             signal_captures = _captures_within_signal_window(
                 recent_captures,
-                recent_captures[0]["captured_at"],
+                recent_captures[0]["event_at"],
             )
             recent_text = "\n".join(row["clean_text"] for row in signal_captures)
             signals = {signal.kind: signal.phrase for signal in extract_signals(recent_text)}
+            evidence_row = _signal_evidence(signal_captures, signals)
             suggestion = _suggest_for_person(
                 person_name=person["name"],
                 last_interaction_at=person["last_interaction_at"],
                 latest_text=recent_text,
                 signals=signals,
                 as_of=now,
-                evidence_captured_at=_evidence_captured_at(signal_captures, signals),
+                evidence_captured_at=evidence_row["captured_at"],
+                evidence_event_at=evidence_row["event_at"],
             )
             if suggestion is not None:
                 chat_suggestions.append(suggestion)
@@ -134,7 +157,7 @@ def _speaker_suggestions(
             continue
         if profile.kind != "speaker" or not profile.source_chats or not profile.last_interaction_at:
             continue
-        latest_text, signals, evidence_captured_at = _speaker_signal_context(db_path, profile)
+        latest_text, signals, evidence_row = _speaker_signal_context(db_path, profile, as_of)
         if not latest_text:
             continue
         suggestion = _suggest_for_person(
@@ -144,7 +167,8 @@ def _speaker_suggestions(
             signals=signals,
             as_of=as_of,
             source_chats=profile.source_chats,
-            evidence_captured_at=evidence_captured_at,
+            evidence_captured_at=evidence_row["captured_at"],
+            evidence_event_at=evidence_row["event_at"],
         )
         if suggestion is not None and suggestion.score >= min_score:
             suggestions.append(suggestion)
@@ -210,7 +234,7 @@ def _is_suppressed_by_feedback(
 
 
 def _feedback_covers_current_suggestion(record: FeedbackRecord, suggestion: Suggestion) -> bool:
-    evidence_at = suggestion.evidence_captured_at or suggestion.last_interaction_at
+    evidence_at = suggestion.evidence_event_at or suggestion.evidence_captured_at or suggestion.last_interaction_at
     return parse_datetime(record.created_at) >= parse_datetime(evidence_at)
 
 
@@ -278,6 +302,7 @@ def _suggest_for_person(
     as_of: datetime,
     source_chats: tuple[str, ...] = (),
     evidence_captured_at: str | None = None,
+    evidence_event_at: str | None = None,
 ) -> Suggestion | None:
     try:
         seen_at = parse_datetime(last_interaction_at)
@@ -311,10 +336,11 @@ def _suggest_for_person(
         last_interaction_at=last_interaction_at,
         source_chats=source_chats,
         evidence_captured_at=evidence_captured_at,
+        evidence_event_at=evidence_event_at,
     )
 
 
-def _evidence_captured_at(recent_captures, signals: dict[str, str]) -> str | None:
+def _signal_evidence(recent_captures, signals: dict[str, str]):
     if not recent_captures:
         return None
     for kind in SIGNAL_PRIORITY:
@@ -322,27 +348,19 @@ def _evidence_captured_at(recent_captures, signals: dict[str, str]) -> str | Non
             continue
         for capture in recent_captures:
             if any(signal.kind == kind for signal in extract_signals(capture["clean_text"])):
-                return capture["captured_at"]
-    return recent_captures[0]["captured_at"]
+                return capture
+    return recent_captures[0]
 
 
-def _speaker_signal_context(db_path: Path | str, profile) -> tuple[str, dict[str, str], str | None]:
+def _speaker_signal_context(db_path: Path | str, profile, as_of: datetime) -> tuple[str, dict[str, str], dict | None]:
     placeholders = ", ".join("?" for _ in profile.source_chats)
     with connect(db_path) as conn:
         rows = conn.execute(
-            f"""
-            select p.name as chat_name,
-                   coalesce(c.corrected_text, c.clean_text) as clean_text,
-                   c.captured_at
-            from captures c
-            join people p on p.id = c.person_id
-            where p.name in ({placeholders})
-            order by c.captured_at desc, c.id desc
-            """,
-            list(profile.source_chats),
+            _evidence_query(conn) + f" and p.name in ({placeholders}) order by julianday(event_at) desc, c.id desc",
+            (as_of.isoformat(), SIGNAL_LOOKBACK_DAYS, *profile.source_chats),
         ).fetchall()
     signal_rows = []
-    for row in _captures_within_signal_window(rows, profile.last_seen_at):
+    for row in _captures_within_signal_window(rows, profile.last_interaction_at):
         messages = speaker_message_map(
             row["clean_text"].splitlines(),
             chat_name=row["chat_name"],
@@ -351,14 +369,13 @@ def _speaker_signal_context(db_path: Path | str, profile) -> tuple[str, dict[str
             signal_rows.append(
                 {
                     "clean_text": "\n".join(messages),
+                    "event_at": row["event_at"],
                     "captured_at": row["captured_at"],
                 }
             )
     latest_text = "\n".join(row["clean_text"] for row in signal_rows)
-    if not latest_text:
-        latest_text = "\n".join(profile.recent_contents)
     signals = {signal.kind: signal.phrase for signal in extract_signals(latest_text)}
-    return latest_text, signals, _evidence_captured_at(signal_rows, signals)
+    return latest_text, signals, _signal_evidence(signal_rows, signals)
 
 
 def _captures_within_signal_window(captures, reference_captured_at: str | None):
@@ -368,9 +385,9 @@ def _captures_within_signal_window(captures, reference_captured_at: str | None):
     recent = [
         capture
         for capture in captures
-        if 0 <= (reference - parse_datetime(capture["captured_at"])).days <= SIGNAL_LOOKBACK_DAYS
+        if 0 <= (reference - parse_datetime(capture["event_at"])).days <= SIGNAL_LOOKBACK_DAYS
     ]
-    return recent or [captures[0]]
+    return recent
 
 
 def _base_score(days: int) -> int:

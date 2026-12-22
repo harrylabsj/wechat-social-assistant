@@ -31,6 +31,34 @@ def tagged(name: str, label: str) -> str:
     return result
 
 
+def _remember_legacy_clocks(conn: sqlite3.Connection, owner: int, target: int) -> None:
+    # Before 1.5.2 only the person's latest clock was recorded. Preserve
+    # attributable evidence before a move, without dating passive imports.
+    conn.execute("""
+        insert or ignore into capture_interactions(capture_id, interaction_at)
+        select c.id, coalesce(m.message_at,c.captured_at)
+        from captures c join people p on p.id=c.person_id
+        left join message_times m on m.capture_id=c.id
+        where c.person_id in (?,?) and c.source not like 'dashboard-%'
+          and c.source not like 'verified:%' and c.source not like 'pending:%'
+          and (c.source='manual' or coalesce(m.message_at,c.captured_at)=p.last_interaction_at)
+    """, (owner, target))
+
+
+def _refresh_clock(conn: sqlite3.Connection, person_id: int) -> None:
+    conn.execute("""
+        update people set updated_at=?, last_interaction_at=(
+            select at from (
+                select i.interaction_at as at from captures c
+                join capture_interactions i on i.capture_id=c.id where c.person_id=people.id
+                union all select occurred_at from relationship_sources where person_name=people.name
+                union all select evidence_captured_at from relationship_candidates
+                          where name=people.name and status='confirmed'
+            ) where julianday(at) is not null order by julianday(at) desc limit 1
+        ) where id=?
+    """, (now_iso(), person_id))
+
+
 def change(db: Path, data: dict) -> dict:
     if data.get("confirmed") is not True or data.get("source") != 0:
         raise ValueError("只可确认修改主库，历史库保持只读。")
@@ -111,6 +139,9 @@ def change(db: Path, data: dict) -> dict:
                          (new_id, row["captured_at"], now_iso(), now_iso(), row["id"]))
         if conn.execute("select 1 from captures where person_id=? and text_hash=? and id!=?", (new_id,digest,row["id"])).fetchone():
             digest = _hash_text(f"assigned|{row['id']}|{digest}")
+        _remember_legacy_clocks(conn, owner, new_id)
         conn.execute("update captures set person_id=?,text_hash=? where id=?", (new_id,digest,row["id"]))
         conn.execute("update relation_events set person_id=? where capture_id=?", (new_id,row["id"]))
+        for person_id in {owner, new_id}:
+            _refresh_clock(conn, person_id)
         return {"message": "已更新这一屏的会话归属，其他记录不变。"}

@@ -194,10 +194,14 @@ $('libReset').onclick=()=>{for(const id of ['libQuery','libMonth','libSource','l
 $('libReload').onclick=()=>load();$('prevPage').onclick=()=>load(current-1);$('nextPage').onclick=()=>load(current+1);
 $('libExport').onclick=async()=>{
  if(!confirm('导出当前匹配结果到本机 JSON。将过滤常见电话、邮箱、网址、验证码和路径，仍有姓名和私人对话。是否继续？'))return;
- const params=criteria(),rows=[];let page=0,d;
+ const params=criteria(),rows=[];let page=0,d,snapshot;
  $('libExport').disabled=true;
  try{
-  do{d=await post('library',{...params,export:true,page:page++});rows.push(...d.items);}while(d.more);
+  do{
+   d=await post('library',{...params,export:true,page:page++,snapshot});
+   snapshot=d.snapshot;
+   rows.push(...d.items);
+  }while(d.more);
   if(d.sources.some((s,i)=>(!params.source||params.source===String(i))&&s.error&&s.error!=='尚未采集'))throw Error('存在未读出的资料库，请先检查来源。');
   if(rows.length!==d.total)throw Error('数据有变化，请刷新后重试。');
   const a=make('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(rows,null,2)],{type:'application/json'}));

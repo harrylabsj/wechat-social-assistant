@@ -70,11 +70,17 @@ def _read(path):
                     notes[name] = " ".join(map(str, json.loads(fields).values()))
                 except (ValueError, AttributeError):
                     continue
-        reviewed = set()
+        reviews = {}
         if "ocr_reviews" in tables:
-            reviewed = {r[0] for r in conn.execute(
-                "select distinct o.capture_id from ocr_observations o join ocr_reviews r on r.observation_id=o.id"
-            )}
+            for capture, seq, status, text in conn.execute(
+                """select o.capture_id,o.sequence,r.status,r.corrected_text
+                   from ocr_observations o join ocr_reviews r on r.observation_id=o.id"""
+            ):
+                edits = reviews.setdefault(capture, {})
+                if status in {"corrected", "rejected"}:
+                    edits[seq] = (text or "") if status == "corrected" else ""
+        columns = {r[1] for r in conn.execute("pragma table_info(ocr_observations)")}
+        roles = ",".join(col if col in columns else "null" for col in ("role", "subrole"))
         aliases = links(conn)
         people = dict(conn.execute("select name,id from people"))
         times = dict(conn.execute("select capture_id,message_at from message_times")) if "message_times" in tables else {}
@@ -105,14 +111,20 @@ def _read(path):
             messages = ()
             body = corrected if corrected is not None else clean
             sidebar = ""
-            checked = n in reviewed or corrected is not None
-            if not checked and not pending:
-                rows = tuple(OCRObservation(*r) for r in conn.execute(
-                    """select text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,source
+            checked = n in reviews or corrected is not None
+            if not pending and not source.startswith("verified:"):
+                records = conn.execute(
+                    f"""select text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,source,sequence,{roles}
                        from ocr_observations where capture_id=? and bbox_x is not null order by sequence""", (n,)
-                ))
+                )
+                rows = tuple(OCRObservation(*r[:7], sequence=r[7], role=r[8], subrole=r[9]) for r in records)
                 layout = split_window(rows)
-                if layout:
+                if checked:
+                    # Retain the reviewed transcript. Geometry is only needed for
+                    # timestamp/speaker boundaries, never to overwrite corrections.
+                    if layout and layout.history and n in reviews and body:
+                        messages = tuple(history_messages(layout, reviews[n]))
+                elif layout:
                     for label in sidebar_titles(layout):
                         remember(label, "左栏标题候选", n, at)
                     if name in UNASSIGNED:
@@ -149,7 +161,9 @@ def _version(path):
             return s.st_ino, s.st_size, s.st_mtime_ns
         except FileNotFoundError:
             return None
-    return stat(path), stat(Path(str(path) + "-wal"))
+    # SQLite may create an empty WAL on the first read without changing data.
+    wal = stat(Path(str(path) + "-wal"))
+    return stat(path), wal if wal and wal[1] else None
 
 
 def _runtime_version():
@@ -179,8 +193,8 @@ class Library:
         with self.lock:
             version = _version(path)
             if path not in self.cache or self.cache[path][0] != version:
-                self.cache[path] = version, _read(path)
-            return self.cache[path][1]
+                self.cache[path] = version, _read(path), secrets.token_hex(16)
+            return self.cache[path][1:]
 
     def search(self, data):
         query = _key(str(data.get("query", "")))
@@ -191,15 +205,22 @@ class Library:
         matches, sources, months = [], [], set()
         waiting = 0
         seen_messages = set()
+        exporting = data.get("export") is True
+        snapshot = []
         for i, path in enumerate(self.paths):
             try:
-                rows, contacts = self._entries(path)
+                (rows, contacts), generation = self._entries(path)
                 error = "" if path.is_file() else ("尚未采集" if not i else "找不到历史库")
             except (ValueError, sqlite3.Error, OSError):
+                generation = None
                 rows, contacts, error = (), (), "无法读取，请检查微信助手数据库格式与权限"
             sources.append(dict(path=str(path), count=len(rows), error=error))
             if source and source != str(i):
                 continue
+            if exporting:
+                if generation is None or (i and error):
+                    raise ValueError("存在未读出的资料库，请先检查来源。")
+                snapshot.append([i, generation])
             months.update(row.at[:7] for row in rows)
             waiting += sum(row.pending for row in rows)
             if zone == "名称":
@@ -243,12 +264,14 @@ class Library:
                                can_link=row.owner not in UNASSIGNED and not row.pending,
                                message_at=row.message_at,
                                name="左栏会话预览" if channel == "左栏" else row.name, body=content))
-        if data.get("export") is True:
+        if exporting:
+            if page and data.get("snapshot") != snapshot:
+                raise ValueError("资料库已变化，请刷新后重新导出。")
             if zone == "待确认":
                 raise ValueError("请先核对待确认记录。")
             result = redact_payload([{k: item[k] for k in ("at","id","source","zone","name","body","message_at")}
                                      for item in result])
-        return dict(items=result, version=self.version, waiting=waiting, total=len(matches), sources=sources, months=sorted(months, reverse=True),
+        return dict(items=result, version=self.version, snapshot=snapshot, waiting=waiting, total=len(matches), sources=sources, months=sorted(months, reverse=True),
                     more=(page+1)*PAGE_SIZE < len(matches))
 
     def evidence(self, data):
