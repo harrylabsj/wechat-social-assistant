@@ -93,7 +93,7 @@ def uncertain_window(rows: Sequence[OCRObservation]) -> bool:
     )))
 
 
-def history_messages(layout: Layout, edits: dict[int, str] | None = None):
+def history_messages(layout: Layout, edits: dict[int, str] | None = None, speakers: dict[int, str] | None = None):
     """Only return complete timestamp/sender pairs. Preserve the source screen."""
     if not layout.history:
         return
@@ -108,11 +108,13 @@ def history_messages(layout: Layout, edits: dict[int, str] | None = None):
     for i, stamp in enumerate(stamps):
         if not re.fullmatch(r"\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?", effective(stamp).strip()):
             continue
-        names = [effective(r) for r in layout.body if .08 < r.bbox_x < .40 and
-                 abs(r.bbox_y - stamp.bbox_y) < .010]
+        names = [(speakers or {}).get(r.sequence, effective(r)) for r in layout.body
+                 if .08 < r.bbox_x < .40 and abs(r.bbox_y - stamp.bbox_y) < .010]
         if len(names) != 1 or not names[0]:
             continue
         floor = stamps[i+1].bbox_y + .011 if i+1 < len(stamps) else -1
-        lines = [effective(r) for r in layout.body if effective(r) and r.bbox_x > .095 and floor < r.bbox_y < stamp.bbox_y - .011]
-        if lines:
-            yield effective(stamp), names[0], "\n".join(lines)
+        block = [r for r in layout.body if effective(r) and r.bbox_x > .095
+                 and floor < r.bbox_y < stamp.bbox_y - .011]
+        overrides = {speakers[r.sequence] for r in block if speakers and r.sequence in speakers}
+        if block and len(overrides) <= 1:
+            yield effective(stamp), next(iter(overrides), names[0]), "\n".join(map(effective, block))

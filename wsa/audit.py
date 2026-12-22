@@ -21,6 +21,7 @@ AUDIT_TABLES = (
     "people",
     "contact_links",
     "message_times",
+    "message_records",
     "capture_interactions",
     "captures",
     "perception_runs",
@@ -230,7 +231,8 @@ def _table_counts(conn) -> dict[str, int]:
 
 
 def _table_rows(conn, table: str) -> list[dict[str, Any]]:
-    return [dict(row) for row in conn.execute(f"select * from {table} order by rowid").fetchall()]
+    order = "capture_id,slot" if table == "message_records" else "rowid"
+    return [dict(row) for row in conn.execute(f"select * from {table} order by {order}").fetchall()]
 
 
 def _delete_contact_impact(conn, name: str, *, managed_roots: tuple[Path, ...]) -> dict[str, Any]:

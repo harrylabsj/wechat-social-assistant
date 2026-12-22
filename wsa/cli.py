@@ -92,6 +92,7 @@ from .status import (
     watch_registration,
 )
 from .store import (
+    DatabaseMigrationError,
     EmptyCaptureError,
     connect,
     backup_database,
@@ -175,6 +176,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
+    except DatabaseMigrationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except CaptureError as exc:
         print(f"capture/ocr error: {exc}", file=sys.stderr)
         return 2
@@ -182,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ingest error: {exc}", file=sys.stderr)
         return 2
     except (ValueError, OSError, sqlite3.Error) as exc:
-        if args.command not in {"import-wechat-archive", "cockpit", "ingest"}:
+        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy"}:
             raise
         print(f"操作失败。{exc}", file=sys.stderr)
         return 2
@@ -201,6 +205,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     init_cmd = sub.add_parser("init", help="Create the local SQLite database.")
     init_cmd.set_defaults(func=cmd_init)
+
+    messages = sub.add_parser("messages", help="只读查找带时间的消息，按消息时间倒序，每页 40 条。")
+    messages.add_argument("--query", default="")
+    messages.add_argument("--month", default="", help="按采集月份 YYYY-MM 筛选。")
+    messages.add_argument("--page", type=int, default=1)
+    messages.add_argument("--sort", choices=("message", "capture"), default="message")
+    messages.set_defaults(func=cmd_messages)
+    upgrade = sub.add_parser("upgrade-copy", help="复制资料库到新目录并在副本建立消息索引。")
+    upgrade.add_argument("--into", type=Path, required=True)
+    upgrade.set_defaults(func=cmd_upgrade_copy)
 
     backup = sub.add_parser("backup", help="Create a consistent local SQLite backup.")
     backup.add_argument("--out", type=Path, help="Backup path. Defaults to data/backups/social-<timestamp>.db.")
@@ -642,6 +656,19 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_init(args: argparse.Namespace) -> int:
     init_db(args.db)
     print(f"initialized {args.db} schema={schema_version(args.db)}")
+    return 0
+
+
+def cmd_messages(args: argparse.Namespace) -> int:
+    from .library import search_messages
+    result = search_messages(args.db, args.query, month=args.month, page=args.page, sort=args.sort)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_upgrade_copy(args: argparse.Namespace) -> int:
+    from .store import upgrade_copy
+    print(f"已建立独立副本：{upgrade_copy(args.db, args.into)}")
     return 0
 
 

@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from . import messages
 from .parser import extract_signals
 from .store import connect, init_db, now_iso
 
@@ -226,6 +227,7 @@ def record_ocr_review(
              corrected or observation["text"], speaker, observation_id, created_at, observation_id),
         )
         changed = _rebuild_capture_text(conn, int(observation["capture_id"]))
+        messages.refresh(conn, observation["capture_id"])
         row = conn.execute(
             """
             select
@@ -385,9 +387,10 @@ def _rebuild_capture_text(conn: sqlite3.Connection, capture_id: int) -> bool:
         (capture_id, person_id, event_type, confidence, status,
          evidence_excerpt, occurred_at, created_at, updated_at)
         select s.capture_id, c.person_id, s.kind, 0.5, 'candidate',
-               s.phrase, c.captured_at, ?, ?
+               s.phrase, coalesce(m.message_at, c.captured_at), ?, ?
         from capture_signals s
         join captures c on c.id = s.capture_id
+        left join message_times m on m.capture_id=c.id
         where s.capture_id = ?
         """,
         (now_iso(), now_iso(), capture_id),

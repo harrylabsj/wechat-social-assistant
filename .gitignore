@@ -11,6 +11,7 @@ dist/
 
 # Private local memory and generated reports
 data/
+data-v16/
 reports/
 
 # Local-only list of private terms used by the release hygiene test

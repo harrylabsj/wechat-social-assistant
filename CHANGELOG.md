@@ -2,6 +2,13 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 1.6.0 - Unreleased
+
+- Store timestamped messages separately from raw evidence with source, speaker, review state and current conversation ownership.
+- Add incremental SQLite search, optional FTS5 trigram acceleration, and literal substring fallback for short queries.
+- Add message-time sorting, the read-only messages CLI, the search_messages MCP tool and an isolated upgrade-copy path for schema 5.
+- Keep historical imports out of current follow-up scoring. Use explicit message time for derived event candidates.
+
 ## 1.5.3 - Unreleased
 
 - Add an opt-in macOS login agent, single watcher per database and a menu bar control.

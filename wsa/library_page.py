@@ -36,7 +36,7 @@ LIBRARY_HTML = """
 <button id="crmTab" aria-pressed="false">关系面板</button></nav>
 <section id="library">
 <header><div><div class="eyebrow">微信助手 · 仅本机 <span id="libVersion"></span></div><h1>查聊天记录</h1>
-<p class="muted intro">搜索已保存的片段。日期为采集时间，未显示或未导入的内容无法查到。</p></div>
+<p class="muted intro">搜索已保存的片段。可按实际消息时间查找带时间的消息。月份筛选始终按采集时间。</p></div>
 <div class="lib-tools"><button id="waiting" hidden></button><button id="once" class="primary">采集一屏</button><button id="historyBtn">连续补采</button>
 <button id="stopIntake" hidden>停止</button><button id="openImport">导入截图或文字</button></div></header>
 <p class="muted small">点击采集后，4 秒内切到微信聊天窗口。连续补采时请自己向上翻页，每屏停留几秒，最多 5 分钟。只保存识别文字及坐标，含左栏预览。</p>
@@ -58,6 +58,7 @@ LIBRARY_HTML = """
 <details><summary id="sourceTitle">正在检查本机数据…</summary><div id="sourceInfo" class="muted small"></div></details>
 <div class="lib-search"><input id="libQuery" type="search" autocomplete="off" spellcheck="false" aria-label="全库搜索" placeholder="输入人名、群名、备注或一句话">
 <select id="libZone" aria-label="记录范围"><option value="">正文和预览</option><option>正文</option><option>左栏</option><option value="待确认">待确认归属</option><option value="消息">带时间的消息</option><option value="名称">联系人与会话线索</option></select>
+<select id="libSort" aria-label="消息排序" hidden><option value="message">按消息时间</option><option value="capture">按采集时间</option></select>
 <select id="libMonth" aria-label="采集月份"><option value="">全部月份</option></select>
 <select id="libSource" aria-label="选择资料库"><option value="">全部资料库</option></select>
 <button id="libReset">清空筛选</button></div>
@@ -77,10 +78,10 @@ const post=async(route,data)=>{
  const obj=await res.json();if(!res.ok)throw Error(obj.error||'请重新打开面板');return obj;
 };
 let current=0,serial=0,delay,selected='',busy=false,failed=[],cancelled=false;
-const criteria=()=>({query:$('libQuery').value.trim(),zone:$('libZone').value,month:$('libMonth').value,source:$('libSource').value});
+const criteria=()=>({query:$('libQuery').value.trim(),zone:$('libZone').value,sort:$('libSort').value,month:$('libMonth').value,source:$('libSource').value});
 const origin=i=>i?'历史库 '+i:'主库';
 const stamp=r=>(r.at?r.at.slice(0,16).replace('T',' ')+' · ':'')+origin(r.source)+(r.id?' #'+r.id:'');
-const identity=r=>[r.source,r.id,r.zone,r.name,r.zone==="消息"?r.body:""].join('-');
+const identity=r=>[r.source,r.id,r.zone,r.name,r.slot].join('-');
 function options(el, opt){
  const previous=el.value;
  el.replaceChildren(el.firstElementChild,...opt.map(([name,value])=>new Option(name,value)));
@@ -135,6 +136,7 @@ function show(r,button,q){
   panel.append(make('pre',r.body+'，可能包含群聊、公众号、重名或截断名称。'),btn);
   return;
  }
+ if(r.zone==='消息'&&r.target_id)panel.append(make('p','原归属 · '+r.owner,'muted'));
  if(r.message_at)panel.append(make('p','消息时间 · '+r.message_at.replace('T',' '),'muted'));
  if(r.zone==='正文'||r.zone==='待确认')editIdentity(panel,r);
  if(r.zone==='左栏')panel.append(make('p','同一画面的多条会话预览，不能归给当前聊天对象。','muted'));
@@ -165,6 +167,7 @@ async function load(page=0){
   options($('libMonth'),d.months.map(m=>[m,m]));
   options($('libSource'),d.sources.map((_,i)=>[origin(i),String(i)]));
   $('libMonth').disabled=params.zone==='名称';
+  $('libSort').hidden=params.zone!=='消息';
   const captions={'名称':' 条名称线索 · 按库与来源区分，不代表好友数','待确认':' 屏待确认 · 不会生成跟进建议','消息':' 条带时间的消息 · 仅含明确录入时间或识别出时间及发言人的记录'};
   $('libCount').textContent=d.total+(captions[params.zone]||' 个匹配片段 · 正文和左栏分开计数');
   $('pageNum').textContent='第 '+(page+1)+' 页';
@@ -180,7 +183,9 @@ async function load(page=0){
   d.items.forEach((r,i)=>{
    const b=make('button','','contact-item');
    const idx=r.body.toLowerCase().indexOf(params.query.toLowerCase());
-   b.append(make('small',stamp(r),'muted'),make('strong',r.name),make('span',(idx>20?'…':'')+r.body.slice(Math.max(0,idx-20),Math.max(0,idx)+100),'contact-snippet'));
+   const shownTime=r.zone==='消息'&&r.message_at&&params.sort==='message'
+       ? '消息 '+r.message_at.slice(0,16).replace('T',' ')+' · '+origin(r.source) : stamp(r);
+   b.append(make('small',shownTime,'muted'),make('strong',r.name),make('span',(idx>20?'…':'')+r.body.slice(Math.max(0,idx-20),Math.max(0,idx)+100),'contact-snippet'));
    b.onclick=()=>show(r,b,params.query);list.append(b);if(selected===identity(r))chosen=i;
   });
   show(d.items[chosen],list.children[chosen],params.query);
@@ -188,9 +193,9 @@ async function load(page=0){
  }catch(e){if(id===serial){$('libCount').textContent='未能读取 · '+e.message;$('libList').replaceChildren();$('libDetail').replaceChildren();}}
 }
 $('libQuery').oninput=()=>{clearTimeout(delay);serial++;delay=setTimeout(()=>load(),180);};
-for(const id of ['libMonth','libSource','libZone'])$(id).onchange=()=>{if($('libZone').value==='名称')$('libMonth').value='';load();};
+for(const id of ['libMonth','libSource','libZone','libSort'])$(id).onchange=()=>{if($('libZone').value==='名称')$('libMonth').value='';load();};
 $('waiting').onclick=()=>{$('libZone').value='待确认';$('libQuery').value='';$('libMonth').value='';load();};
-$('libReset').onclick=()=>{for(const id of ['libQuery','libMonth','libSource','libZone'])$(id).value='';load();};
+$('libReset').onclick=()=>{$('libSort').value='message';for(const id of ['libQuery','libMonth','libSource','libZone'])$(id).value='';load();};
 $('libReload').onclick=()=>load();$('prevPage').onclick=()=>load(current-1);$('nextPage').onclick=()=>load(current+1);
 $('libExport').onclick=async()=>{
  if(!confirm('导出当前匹配结果到本机 JSON。将过滤常见电话、邮箱、网址、验证码和路径，仍有姓名和私人对话。是否继续？'))return;

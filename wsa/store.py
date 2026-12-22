@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
@@ -9,6 +10,7 @@ from pathlib import Path
 import sqlite3
 from typing import Sequence
 
+from . import messages
 from .layout import PENDING, split_window, uncertain_window
 from .parser import ParsedCapture, Signal, extract_signals, parse_capture
 from .observations import OCRObservation, normalize_observations
@@ -29,7 +31,7 @@ class DatabaseMigrationError(RuntimeError):
     """Raised when a database is newer than the running WSA schema."""
 
 _AUTO_INTERACTION = object()
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 SCHEMA = """
@@ -423,11 +425,19 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
     return conn
 
 
-def init_db(db_path: Path | str) -> None:
+def init_db(db_path: Path | str, *, upgrade=False) -> None:
     path = Path(db_path)
+    if not upgrade and path.is_file():
+        # Check before changing permissions, journal mode or tables in a live v1.5 store.
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+            if reader.execute(
+                "select 1 from sqlite_master where type='table' and name='schema_migrations'"
+            ).fetchone() and reader.execute("select max(version) from schema_migrations").fetchone()[0] == 5:
+                raise DatabaseMigrationError("保留原 v1.5 资料库，请用 upgrade-copy --into 新目录 创建 v1.6 副本。")
     secure_directory(path.parent)
     with connect(path) as conn:
         conn.executescript(SCHEMA)
+        conn.execute("begin immediate")
         _apply_schema_migrations(conn)
         conn.commit()
     # SQLite derives -wal/-shm permissions from the database file, so tighten
@@ -579,6 +589,8 @@ def ingest_capture(
                 "select 1 from ocr_reviews r join ocr_observations o on o.id=r.observation_id where o.capture_id = ? limit 1", (existing["id"],)
             ).fetchone()
             if reviewed or pending:
+                if image_attached:
+                    messages.refresh(conn, existing["id"])
                 return IngestResult(
                     pending=pending,
                     capture_id=int(existing["id"]), person_id=person_id,
@@ -607,6 +619,7 @@ def ingest_capture(
                 error=None,
             )
             _ensure_group_speakers(conn, parsed.contact_name, parsed.lines, interaction_at, current_time)
+            messages.refresh(conn, existing["id"])
             conn.commit()
             return IngestResult(
                 capture_id=int(existing["id"]),
@@ -660,6 +673,7 @@ def ingest_capture(
         )
         _touch_person_interaction(conn, person_id, interaction_at, current_time)
         _ensure_group_speakers(conn, parsed.contact_name, parsed.lines, interaction_at, current_time)
+        messages.refresh(conn, capture_id, new=True)
         conn.commit()
 
     return IngestResult(
@@ -896,6 +910,7 @@ def _apply_schema_migrations(conn: sqlite3.Connection) -> None:
         3: _migration_v3_perception_metadata,
         4: _migration_v4_evidence_and_derived_facts,
         5: _migration_v5_outreach_drafts,
+        6: messages.install,
     }
     for version in range(current + 1, SCHEMA_VERSION + 1):
         migrations[version](conn)
@@ -1333,9 +1348,9 @@ def _insert_perception_artifacts(
         insert or ignore into relation_events
         (capture_id, person_id, event_type, confidence, status,
          evidence_excerpt, occurred_at, created_at, updated_at)
-        select capture_id, ?, kind, 0.5, 'candidate', phrase, ?, ?, ?
-        from capture_signals
-        where capture_id = ?
+        select s.capture_id, ?, s.kind, 0.5, 'candidate', s.phrase, coalesce(m.message_at, ?), ?, ?
+        from capture_signals s left join message_times m on m.capture_id=s.capture_id
+        where s.capture_id = ?
         """,
         (person_id, captured_at, current_time, current_time, capture_id),
     )
@@ -1480,3 +1495,28 @@ def orphan_capture_images(
             if resolved not in referenced:
                 orphans.add(resolved)
     return sorted(orphans)
+
+
+def upgrade_copy(source: Path, directory: Path) -> Path:
+    """Upgrade a private SQLite snapshot. Never let the copy own the original images."""
+    source = source.expanduser().resolve()
+    directory = directory.expanduser().absolute()
+    if not source.is_file():
+        raise ValueError("找不到来源资料库。")
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old:
+        old.execute("pragma trusted_schema=off")
+        tables = {row[0] for row in old.execute("select name from sqlite_master where type='table'")}
+        if not {"people", "captures", "ocr_observations", "schema_migrations"} <= tables:
+            raise ValueError("需要微信助手资料库。")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        dest = directory / "social.db"
+        with closing(sqlite3.connect(dest)) as new:
+            secure_file(dest)
+            old.backup(new)
+            with new:
+                new.execute("update captures set image_managed=0 where image_managed!=0")
+    init_db(dest, upgrade=True)
+    with connect(dest) as conn:
+        if conn.execute("pragma quick_check").fetchone()[0] != "ok" or conn.execute("pragma foreign_key_check").fetchone():
+            raise ValueError("副本完整性检查失败，请勿使用。")
+    return dest

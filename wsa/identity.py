@@ -6,6 +6,7 @@ import sqlite3
 
 from .layout import UNASSIGNED, uncertain_window, split_window
 from .observations import OCRObservation
+from . import messages
 from .parser import extract_signals, is_noise_line
 from .store import connect, init_db, now_iso, _ensure_person, _hash_text, _insert_capture_signals
 
@@ -142,6 +143,7 @@ def change(db: Path, data: dict) -> dict:
         _remember_legacy_clocks(conn, owner, new_id)
         conn.execute("update captures set person_id=?,text_hash=? where id=?", (new_id,digest,row["id"]))
         conn.execute("update relation_events set person_id=? where capture_id=?", (new_id,row["id"]))
+        messages.refresh(conn, row["id"])
         for person_id in {owner, new_id}:
             _refresh_clock(conn, person_id)
         return {"message": "已更新这一屏的会话归属，其他记录不变。"}
