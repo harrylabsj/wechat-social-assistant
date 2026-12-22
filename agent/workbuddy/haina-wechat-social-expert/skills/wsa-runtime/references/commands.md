@@ -1,0 +1,39 @@
+# 统一服务操作表
+
+仅供专家内部调用。固定脚本为本技能目录的 scripts/run.sh。返回 ok=true 才能引用 data；出错说明未完成。所有编号均由工具返回并在对话内维护，用户不需要输入。仅提醒时用 get_reminder，不探测或读取资料。不要尝试改绑数据库、path、agent 或模型地址。
+
+## 只读
+
+| 操作 | 输入与解释 |
+|---|---|
+| probe | 无参。检查随包服务与本机资料，按 install_state 处理，不创建文件 |
+| watch_status | 无参。state 为 running、paused、scheduled、stopping、stopped；last_capture 指本次进程最后一次成功处理时间。today.fragments 为当天已归属的新增片段数，非完整消息数 |
+| get_reminder | 无参。只返回通用提示句 |
+| get_daily_brief | 无参。最多三人，按 items 顺序展示。保留 key 以接受追问 |
+| search_contacts、search_messages、search_transcripts | query 必填，page 从 1 开始，每页 5 条。分别为会话线索、带时间消息和正文。不要把左栏标题当好友身份 |
+| get_memory_card | name 为完整私聊名称。confirmed、recent、inactive、open_tasks 分开展示 |
+| list_commitments | 可选 query、status、page。状态 all、candidate、open、done、ignored |
+| local_model_status | provider 必填，取值为 rules、ollama 或 apple |
+| prepare_followup | name 必填，provider 默认 rules，可选 tone 为 concise、warm、formal。核对实际 provider 和 fallback_reason |
+| list_handoffs | 无参。仅当前 WorkBuddy 内置撰稿协作。stale 表示需要重新核对 |
+| list_drafts | 可选 name、status、page；默认 draft，其他状态 approved、dismissed、sent |
+| retention_preview | 无参。只读预览到期的已登记原图，绝不清除采集正文 |
+
+## 写入
+
+每次仅在已授权范围内传 confirmed=true 和下表的 confirmation_text。参数由助手生成，用户只需作自然语言决定。
+
+| 操作 | 确认词 | 业务参数 |
+|---|---|---|
+| initialize | initialize local storage | 仅全新用户，创建本地空库 |
+| upgrade-copy | upgrade private copy | 仅旧版独立库，用户明确同意后创建升级副本 |
+| watch_start、watch_pause、watch_resume、watch_stop | watch start、watch pause、watch resume、watch stop | 暂停可传 minutes（1 至 10080），省略则持续暂停。不要附加作用范围或路径 |
+| watch_config | watch config | 仅传要改的 interval_seconds（5 至 86400）、hours（HH:MM-HH:MM 或 all）、keep_images、retention_days（0 至 3650）。时间指本地采集时段，不能修改晨报 |
+| add_transcript | save provided transcript | name、content，可选 message_at、label、distinct |
+| feedback | record local feedback | person_name、action，如 do_not_contact 或 snooze，后者需 until_at |
+| record_brief_feedback | record brief feedback | key、action 为 tomorrow、week、dismiss、gentler 或 useful。不会完成待办 |
+| update_memory_card | update contact memory | name、action。add 与 edit 填 category 和 content，可选 expires_on；category 为 background、preference、progress、next、other。新增可引用本人的 capture_id。edit、archive、restore、remove 都需要原归属、memory_id 和 revision |
+| update_commitment | update local commitment | task_id、revision、action 为 confirm、postpone、complete、ignore 或 reopen。确认时 actor 必填 me 或 other，可修改 title、due；延期需晚于原期限的 due |
+| review_draft | prepare workbuddy review | name、context_key、request_id，另可选 provider、tone。context_key 来自 prepare_followup。request_id 为助手生成的 8 至 80 位字母数字、短横线或下划线。重试及退回重写复用原值，replayed 时查询原稿 |
+| update_handoff | change relationship handoff | job_id、revision、action 仅 return、accept 或 cancel。accept 只存入人工草稿箱 |
+| update_draft | update outreach draft | draft_id、action 为 edit、approve 或 dismiss，仅 edit 附加 draft_text。没有代发功能 |

@@ -1,0 +1,171 @@
+"""WorkBuddy expert adapter. All domain operations use the installed WSA service."""
+from pathlib import Path
+from contextlib import closing
+import json
+import sqlite3
+import sys
+
+VERSION = "2.0.1"
+READ = {
+    "watch_status", "get_daily_brief", "get_memory_card", "list_commitments",
+    "prepare_followup", "local_model_status", "list_handoffs", "list_drafts",
+    "retention_preview", "search_messages", "search_contacts", "search_transcripts",
+}
+WRITE = {
+    "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",
+    "record_brief_feedback", "update_memory_card", "update_commitment", "review_draft",
+    "update_handoff", "update_draft", "add_transcript", "feedback",
+}
+
+
+def locate():
+    from wsa import watch_service
+    home = Path.home()
+    if sys.platform == "darwin":
+        app = home / "Library/Application Support/wechat-social-assistant"
+    elif sys.platform == "win32":
+        app = home / "AppData/Local/wechat-social-assistant"
+    else:
+        app = home / ".local/share/wechat-social-assistant"
+    scripts = home / ".workbuddy/skills/wechat-watch/scripts"
+    pointer = scripts / "database"
+    db = watch_service.login_db() if sys.platform == "darwin" else None
+    if pointer.exists() or pointer.is_symlink() or (scripts / "checkout").exists():
+        if pointer.is_symlink() or not pointer.is_file():
+            raise ValueError("已有技能绑定不完整。")
+        pinned = Path(pointer.read_text().strip())
+        if db is not None and db != pinned:
+            raise ValueError("登录项和原技能绑定冲突。")
+        db = pinned
+    own = app / "workbuddy/social.db"
+    legacy = app / "profiles/workbuddy-default/data/social.db"
+    candidates = set(app.glob("data*/social.db"))
+    if own.exists():
+        candidates.add(own)
+    if db is not None:
+        if own.exists() and own != db:
+            raise ValueError("独立资料库与已有绑定冲突，请核对。")
+        if not db.is_file():
+            raise ValueError("已绑定的主库不存在。")
+    elif len(candidates) > 1:
+        raise ValueError("存在多份资料库，请先核对主库。")
+    elif candidates:
+        db = candidates.pop()
+    else:
+        if own.resolve() != own or own.is_symlink() or own.parent.exists():
+            raise ValueError("本地目录异常或初始化未完成。")
+        if legacy.exists():
+            if legacy.resolve() != legacy or not legacy.is_file():
+                raise ValueError("旧版库位置异常。")
+            with closing(sqlite3.connect(legacy.as_uri()+"?mode=ro", uri=True)) as conn:
+                conn.execute("pragma trusted_schema=off")
+                if conn.execute("select max(version) from schema_migrations").fetchone()[0] not in (5, 6, 7, 8):
+                    raise ValueError("旧库版本不支持。")
+            return "legacy", own, legacy
+        return "needs_init", own, None
+    if (not db.is_absolute() or db.resolve() != db or not db.is_file()
+            or db.name != "social.db" or db.parent.parent != app
+            or not (db == own or db.parent.name.startswith("data"))):
+        raise ValueError("主库位置异常，已停止操作。")
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=3)) as c:
+        c.execute("pragma query_only=on")
+        c.execute("pragma trusted_schema=off")
+        if c.execute("select max(version) from schema_migrations").fetchone()[0] != 8:
+            raise ValueError("主库结构不匹配，未执行升级或写入。")
+        tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+        if not {"captures","people","library_documents","commitments","contact_memories"} <= tables:
+            raise ValueError("主库尚未就绪，未创建或补写表。")
+    return "ready", db, None
+
+
+SETUP = {"initialize": ("needs_init", "initialize local storage"),
+         "upgrade-copy": ("legacy", "upgrade private copy")}
+
+
+def setup(name, data, state, db, legacy):
+    from wsa.store import init_db, upgrade_copy
+    import tempfile
+    required, phrase = SETUP[name]
+    if data.get("confirmed") is not True or data != {"confirmed": True, "confirmation_text": phrase}:
+        raise ValueError("请先确认本次初始化或副本升级。")
+    if state == "ready":
+        return {"install_state": state, "created": False}
+    if state != required:
+        raise ValueError("资料状态发生变化，请重新检查。")
+    app = db.parent.parent
+    app.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=app) as tmp:
+        staging = Path(tmp) / "pending"
+        if legacy:
+            upgrade_copy(legacy, staging)
+        else:
+            init_db(staging / "social.db")
+        if locate()[0] != state:
+            raise ValueError("资料绑定已变化，未覆盖现有资料。")
+        staging.rename(db.parent)
+    return {"install_state": "ready", "created": True}
+
+
+def handle(argv):
+    from wsa import workbuddy
+    if not 1 <= len(argv) <= 2:
+        raise ValueError("操作参数错误。")
+    name = {"status":"watch_status","doctor":"probe"}.get(argv[0],argv[0])
+    if name not in READ | WRITE | set(SETUP) | {"probe","get_reminder"}:
+        raise ValueError("当前专家不支持该操作。")
+    if len(argv)==2 and argv[1]=="-":
+        raw = sys.stdin.read(65537)
+        if len(raw)>65536:
+            raise ValueError("输入太长。")
+        data = json.loads(raw)
+    elif len(argv)==1 or (argv[1]=="--json" and argv[0] in {"status","doctor"}):
+        data = {}
+    else:
+        raise ValueError("请通过标准输入提供参数。")
+    if not isinstance(data,dict):
+        raise ValueError("需要 JSON 对象。")
+    if name=="get_reminder":
+        # This operation returns a fixed sentence and does not read any database.
+        return workbuddy.call(Path.home(),name,data)
+    if name in WRITE and data.get("confirmed") is not True:
+        raise ValueError("本次写入尚未确认。")
+    if name=="update_handoff" and data.get("action") not in {"return","accept","cancel"}:
+        raise ValueError("协作仅限当前对话的内置撰稿与验收。")
+    if name=="watch_config" and "brief_at" in data:
+        raise ValueError("定时提醒由 WorkBuddy 管理。")
+    state, db, legacy = locate()
+    if name in SETUP:
+        return setup(name, data, state, db, legacy)
+    if name=="probe":
+        if data:
+            raise ValueError("探测不接受自定义参数。")
+        return {"install_state":state,"version":VERSION,"schema":8 if state=="ready" else None,
+                "channel":"workbuddy","shared_database":state=="ready" and db.parent.name!="workbuddy",
+                "capture_supported":sys.platform=="darwin"}
+    if state != "ready":
+        raise ValueError("尚未初始化，请先检查资料状态。")
+    if sys.platform != "darwin" and (name.startswith("watch_") or name=="retention_preview"):
+        raise ValueError("本平台仅支持文字资料整理。")
+    if name == "update_handoff":
+        visible = handle(["list_handoffs"])["items"]
+        if not any(job["id"] == data.get("job_id") for job in visible):
+            raise ValueError("请先核对当前对话可见的撰稿任务。")
+    result=workbuddy.call(db,name,data)
+    if name=="list_handoffs":
+        result["items"]=[j for j in result["items"] if j["requester"]=="workbuddy" and j["assignee"]==workbuddy.WRITER]
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        runtime = Path(__file__).resolve().parent / "runtime"
+        if sys.version_info < (3, 11) or not (runtime/"wsa/__init__.py").is_file():
+            raise ValueError("请检查 Python 3.11+ 和专家包完整性。")
+        sys.path.insert(0, str(runtime))
+        response = {"ok":True,"data":handle(sys.argv[1:])}
+    except ValueError as exc:
+        response = {"ok":False,"code":"INVALID_REQUEST_OR_BINDING","error":str(exc)}
+    except (OSError, sqlite3.Error, ImportError, RuntimeError, TypeError, RecursionError):
+        response = {"ok":False,"code":"SERVICE_UNAVAILABLE","error":"本机服务或统一主库暂不可用，未切换到其他资料库。"}
+    print(json.dumps(response,ensure_ascii=False))
+    sys.exit(0 if response["ok"] else 2)

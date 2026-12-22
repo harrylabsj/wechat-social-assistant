@@ -1,0 +1,68 @@
+{
+  "name": "haina-wechat-social-expert",
+  "version": "2.0.1",
+  "description": "WorkBuddy relationship assistant with bundled wechat-watch, local search, commitments and reviewed drafts. Python 3.11+ required. Foreground capture on macOS only.",
+  "author": {
+    "name": "HaiDong Jiang"
+  },
+  "agents": [
+    "./agents/wechat-social-assistant.md"
+  ],
+  "skills": [
+    "./skills/wsa-runtime",
+    "./skills/relationship-review",
+    "./skills/contact-brief-and-draft",
+    "./skills/consented-capture",
+    "./skills/wechat-watch"
+  ],
+  "expertType": "agent",
+  "agentName": "wechat-social-assistant",
+  "displayName": {
+    "zh": "海纳·社交专家",
+    "en": "Haina · Social Expert"
+  },
+  "profession": {
+    "zh": "社交助手",
+    "en": "Social Assistant"
+  },
+  "displayDescription": {
+    "zh": "在对话中整理微信跟进、承诺和联系人记忆，审核草稿。内置采集服务，需 Python 3.11+，仅 Mac 支持授权后采集前台微信窗口。",
+    "en": "Search locally captured chats, review priorities, manage commitments and approve drafts in WorkBuddy. No automatic sending."
+  },
+  "avatar": "avatars/wechat-social-assistant.png",
+  "categoryId": "09-OperationsHR",
+  "defaultInitPrompt": {
+    "zh": "看看今天有哪些人值得跟进",
+    "en": "Who is worth following up with today?"
+  },
+  "plugin": "haina-wechat-social-expert",
+  "tags": [
+    {
+      "zh": "关系管理",
+      "en": "Relationship Management"
+    },
+    {
+      "zh": "微信整理",
+      "en": "WeChat Organization"
+    },
+    {
+      "zh": "跟进草稿",
+      "en": "Follow-up Drafts"
+    }
+  ],
+  "quickPrompts": [
+    {
+      "zh": "看看今天有哪些人值得跟进",
+      "en": "Who is worth following up with today?"
+    },
+    {
+      "zh": "看看我答应过哪些事，哪些已经到期",
+      "en": "Review my open promises and deadlines"
+    },
+    {
+      "zh": "检查微信后台采集和最近一次入库",
+      "en": "Check the background watcher and last capture"
+    }
+  ],
+  "dependencies": {}
+}
