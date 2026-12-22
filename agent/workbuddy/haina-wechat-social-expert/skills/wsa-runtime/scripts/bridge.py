@@ -5,7 +5,7 @@ import json
 import sqlite3
 import sys
 
-VERSION = "2.1.0"
+VERSION = "2.1.3"
 READ = {
     "watch_status", "get_daily_brief", "get_memory_card", "list_commitments",
     "prepare_followup", "local_model_status", "list_handoffs", "list_drafts",

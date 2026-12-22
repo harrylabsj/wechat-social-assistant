@@ -10,3 +10,9 @@ description: 查询前台微信采集、暂停与恢复、调整原图保留策�
 需要开始或恢复时说明间隔、当前可见窗口可能包含左栏和输入框、保留原图与否及后台持续运行。明确授权后使用 watch_start 或 watch_resume，已有运行任务不重复启动。用户要求暂停或停止时直接按范围操作并回读，不能误把停止本次任务当作取消登录自启。授权导入本人提供的正文使用 add_transcript。
 
 调整策略用 watch_config，只传用户要求的项。原图保留期默认 7 天，0 关闭定期清理。先用 retention_preview 说明影响范围。仅清理归属和文件身份可核实的过期原图，保留文字、承诺及记忆。不得清除聊天记录或代替用户变更权限。定时简报只在 WorkBuddy 管理。
+
+### 完整窗口定时存档
+
+默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字进入资料库。
+
+问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。

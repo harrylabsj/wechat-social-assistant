@@ -2,6 +2,22 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 2.1.3 - Unreleased
+
+- Detect the divider and chat header boundary from pixels before OCR. Read only the right pane, requiring consistent title evidence and rejecting group counts.
+- Suppress repeated private text from unchanged or partially hidden conversation views, while preserving scheduled screenshots.
+
+## 2.1.2 - Unreleased
+
+- Add opt-in timed foreground WeChat window archiving before OCR. Store every authorized sample including identical views.
+- Keep archive receipts independent of successful text ingestion. Only private chat text passes to the relationship database.
+- Report saved frames and OCR backlog separately. Use one ordered worker for recognition, independent of sampling.
+
+## 2.1.1 - Unreleased
+
+- Cross-check multiple header regions and reject group counts before recognizing private chat text.
+- Retry ambiguous frames at the configured interval and expose a timestamped, content-free filter reason.
+
 ## 2.1.0 - Unreleased
 
 - Gate foreground OCR on a private chat header. Exclude group counts, ambiguous windows and system pages.

@@ -129,3 +129,35 @@ class DirectTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 call(op,**args)
         self.assertEqual(before,self.db.read_bytes())
+
+    def test_multi_region_title_and_overlay(self):
+        from dataclasses import replace
+        def detect(text, x, src, confidence=1, y=.96):
+            return replace(box(text,x,y,.02,confidence),source="vision-"+src+"-layout")
+        search = detect("搜索",.12,"search",.3)
+        title = detect("张三",.25,"wide",.5)
+        focus = detect("张三",.252,"focus",.5)
+        tooltip = [detect("（123",.46,"strip",.3),detect("Preview",.46,"focus",1,.978),
+                   detect("Preview",.461,"wide",1,.978)]
+        for rows in ([title,focus], [search,title,focus,*tooltip]):
+            chosen, reason = direct.resolve_header(rows)
+            self.assertEqual(reason,"consensus")
+            self.assertEqual(chosen.text,"张三")
+            self.assertEqual(direct.header([search,chosen]), chosen)
+        self.assertIsNone(direct.header([title]))
+        self.assertIsNone(direct.header([search,focus]))
+        self.assertIsNone(direct.header([search,title,focus,tooltip[0]]))
+        self.assertIsNone(direct.header([search,title,focus,detect("李四",.251,"strip")]))
+        self.assertIsNone(direct.header([search,title,focus,detect("(16)",.65,"strip",.3)]))
+        self.assertIsNone(direct.header([search,title,focus,detect("（",.29,"strip",.3),
+                                          detect("１６",.31,"strip",.3),detect("）",.36,"strip",.3)]))
+
+    def test_no_search_requires_layout_and_persists(self):
+        from dataclasses import replace
+        hdr = [replace(screen()[1],source="vision-"+k) for k in ("wide","focus")]
+        self.assertEqual(direct.resolve_header(hdr)[1],"missing_search")
+        title = direct.header([replace(r,source=r.source+"-layout") for r in hdr])
+        self.assertIsNotNone(title)
+        self.add([title,*screen()[3:-1]])
+        self.assertEqual(workbuddy.call(self.db,"recent_messages",{})["total"],2)
+        self.assertEqual(workbuddy.call(self.db,"search_messages",{"query":"第一行"})["total"],1)

@@ -39,6 +39,9 @@ def split_window(rows: Sequence[OCRObservation]) -> Layout | None:
     boxes = [(row, row.bbox) for row in rows if row.bbox]
     if not boxes:
         return None
+    right = [r for r, _ in boxes if r.source == "vision-right-validated"]
+    if len(right) == 1 and clean_title(right[0].text):
+        return Layout(clean_title(right[0].text), tuple(r for r, _ in boxes if r.source=="vision-right-body"))
     history = next((r for r, (x, y, _, _) in boxes
                     if not _is_control(r) and x < .2 and y > .87 and r.text.endswith("聊天记录")), None)
     if history:
@@ -54,7 +57,7 @@ def split_window(rows: Sequence[OCRObservation]) -> Layout | None:
     # Require the search control as a second anchor before assigning a window.
     boundary = left - .012
     sidebar = tuple(r for r, (x, y, _, _) in boxes if x < boundary and y < .94 and not _is_control(r))
-    if not has_search:
+    if not has_search and header.source != "vision-direct-validated":
         return None
     body = tuple(r for r, (x, y, _, _) in boxes
                  if x >= boundary and y < top - .022 and not _is_control(r))

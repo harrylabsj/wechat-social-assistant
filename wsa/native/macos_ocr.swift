@@ -26,29 +26,67 @@ let width = CGFloat(cgImage.width)
 let height = CGFloat(cgImage.height)
 var area = CGRect(x: 0, y: 0, width: width, height: height)
 let args = CommandLine.arguments
+// Only inspect geometry across the whole window. Vision receives no pixels
+// from the navigation rail, conversation list, search field or add button.
+func chatPane(_ image: CGImage) -> CGRect? {
+    let w = image.width, h = image.height
+    guard w >= 600, h >= 350, let ctx = CGContext(data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    guard let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+    let step = ctx.bytesPerRow
+    let ys = stride(from: h/50, to: h-h/50, by: max(1,h/240))
+    let required = Array(ys).count * 3 / 4
+    var edges = [Int]()
+    for x in (w/7)..<(w*6/10) {
+        var hits = 0
+        for y in ys {
+            let p = y*step+x
+            if abs(Int(data[p]) - Int(data[p-1])) >= 3 { hits += 1 }
+        }
+        if hits >= required { edges.append(x) }
+    }
+    // A second distant divider could be a different window layout.
+    guard let first = edges.first, let last = edges.last, last-first <= 8 else { return nil }
+    let left = last+1
+    let xs = stride(from: left+8, to: w-w/50, by: max(1,w/300))
+    let minimum = Array(xs).count * 3/4
+    var header = 0
+    for y in max(24,h/50)..<min(h/5,200) {
+        var hits = 0
+        for x in xs {
+            let p = y*step+x
+            if abs(Int(data[p])-Int(data[p-step])) >= 4 { hits += 1 }
+        }
+        if hits >= minimum {
+            if header != 0 && y-header > 5 { break }
+            header = y
+        }
+    }
+    guard header > 0 else { return nil }
+    return CGRect(x: left,y: 0,width: w-left,height: header)
+}
+
+let pane = args.count == 2 ? nil : chatPane(cgImage)
 if args.count == 3 && args[2] == "header" {
-    area.size.height = ceil(height * 0.065)
+    guard let panel = pane else { exit(0) }
+    area = panel
 } else if args.count == 5 && args[2] == "body",
-          let x = Double(args[3]), x >= 0.16 && x <= 0.46 {
-    area = CGRect(x: width * CGFloat(x), y: height * 0.06,
-                  width: width * (1 - CGFloat(x)), height: height * 0.825).integral
+          let x = Double(args[3]), x >= 0.14 && x <= 0.61, let panel = pane {
+    let left = max(panel.minX, floor(width * CGFloat(x)))
+    area = CGRect(x: left, y: panel.height, width: width-left,
+                  height: floor(height*0.885)-panel.height)
 } else if args.count != 2 {
     exit(64)
 }
 guard let cropped = cgImage.cropping(to: area) else { exit(65) }
-if args.count == 5 && args[4] == "retain" {
+if args.count == 5 && (args[4] == "retain" || args[4] == "crop") {
     guard let png = NSBitmapImageRep(cgImage: cropped).representation(using: .png, properties: [:])
     else { exit(65) }
     do { try png.write(to: imageURL, options: .atomic) } catch { exit(65) }
+    if args[4] == "crop" { exit(0) }
 }
-let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
-do {
-    try handler.perform([request])
-} catch {
-    fputs("vision ocr failed: \(error)\n", stderr)
-    exit(66)
-}
-
 struct BoundingBox: Encodable {
     let x: Double
     let y: Double
@@ -61,6 +99,60 @@ struct OCRObservation: Encodable {
     let confidence: Float
     let bbox: BoundingBox
     let source: String
+}
+
+if args.count == 3 && args[2] == "header" {
+    let encoder = JSONEncoder()
+    var titlePasses = Set<String>()
+    func inspect(_ fraction: CGFloat, _ padding: CGFloat, _ label: String, zoom: Int = 1) throws {
+        let roi = CGRect(x: 0, y: 0, width: floor(area.width*fraction), height: area.height)
+        guard let part = cropped.cropping(to: roi) else { exit(65) }
+        let canvasHeight = max(part.height, Int(ceil(roi.width * padding)))
+        guard let ctx = CGContext(data: nil, width: part.width * zoom, height: canvasHeight * zoom,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(65) }
+        ctx.scaleBy(x: CGFloat(zoom),y: CGFloat(zoom))
+        ctx.interpolationQuality = .high
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0,y: 0,width: part.width,height: canvasHeight))
+        ctx.draw(part, in: CGRect(x: 0,y: canvasHeight-part.height,width: part.width,height: part.height))
+        guard let image = ctx.makeImage() else { exit(65) }
+        let scan = VNRecognizeTextRequest()
+        scan.recognitionLevel = .accurate
+        scan.usesLanguageCorrection = false
+        scan.recognitionLanguages = ["zh-Hans","zh-Hant","en-US"]
+        try VNImageRequestHandler(cgImage: image,options: [:]).perform([scan])
+        for r in scan.results ?? [] {
+            guard let text = r.topCandidates(1).first?.string else { continue }
+            let b = r.boundingBox
+            let box = BoundingBox(x: Double((area.minX+b.minX*roi.width)/width),
+                y: Double(1-(1-b.minY)*CGFloat(canvasHeight)/height),
+                width: Double(b.width*roi.width/width),height: Double(b.height*CGFloat(canvasHeight)/height))
+            if b.minX*roi.width < width*0.07 { titlePasses.insert(label) }
+            let source = "right-" + label + "@" + String(Double(area.minX/width))
+            let row = OCRObservation(text:text,confidence:r.confidence,bbox:box,source:source)
+            print(String(decoding: try encoder.encode(row),as:UTF8.self))
+        }
+    }
+    do {
+        try inspect(1,0.25,"wide")
+        try inspect(0.89,0.12,"title")
+        try inspect(0.51,0.30,"focus")
+        try inspect(0.27,0.4,"zoom",zoom:2)
+        if titlePasses.count < 2 || titlePasses.isDisjoint(with: ["wide","title"]) {
+            try inspect(1,0,"strip")
+            try inspect(1,0.32,"widezoom",zoom:2)
+            try inspect(0.42,0.38,"close")
+        }
+        exit(0)
+    } catch { exit(66) }
+}
+let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
+do {
+    try handler.perform([request])
+} catch {
+    fputs("vision ocr failed: \(error)\n", stderr)
+    exit(66)
 }
 
 let observations = (request.results ?? [])

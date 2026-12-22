@@ -58,6 +58,8 @@ def sweep(db, days=DEFAULT_DAYS, *, apply=False, scheduled=False, now=None, capt
     db = Path(db).resolve()
     current = now or datetime.now(timezone.utc)
     result = dict(days=days, eligible=0, bytes=0, removed=0, freed=0, failed=0, skipped=0, last=None)
+    from . import frame_archive
+    frame_archive.sweep(db, days, current, apply, result)
     if not db.is_file():
         return result
     writable = apply and bool(days)

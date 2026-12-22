@@ -55,8 +55,20 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(service._file(self.db, "policy").stat().st_mode & 0o777, 0o600)
         self.assertFalse(self.db.exists())
 
+    def test_three_second_capture_with_retention(self):
+        save_watch_interval(self.db, 3)
+        self.assertEqual(service.status(self.db)["interval_seconds"], 3)
+        self.call("watch_config", interval_seconds=3, keep_images=True, retention_days=7)
+        self.simulate_frame()
+        policy = service._policy(self.db)
+        self.assertEqual((policy["interval_seconds"],policy["retention_days"]), (3,7))
+        saved = service._save_window(self.db, "test", policy)
+        with patch.object(service, "recognize_crop", return_value="张三\n见面"):
+            self.assertEqual(service._recognize_saved(self.db, "test", policy, saved), "inserted")
+        self.assertEqual(len(list((self.db.parent/"captures").glob("*.png"))),1)
+
     def test_invalid_settings_never_start(self):
-        for opts in [{}, {"interval_seconds": True}, {"interval_seconds": 4}, {"keep_images": 1},
+        for opts in [{}, {"interval_seconds": True}, {"interval_seconds": 2}, {"keep_images": 1},
                      {"hours": "24:00-23:00"}, {"hours": "09:00-09:00"}, {"hours": 42}]:
             with self.assertRaises(ValueError):
                 self.call("watch_config", **opts)
@@ -111,6 +123,19 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse((self.db.parent / "captures").exists())
         self.assertEqual(service.status(self.db)["today"], {"fragments": 1, "conversations": 1})
 
+    def test_transient_filter_retries_but_group_caches(self):
+        ocr = self.simulate_frame()
+        policy = service._policy(self.db)
+        for why in ("empty_header","weak_title","empty_body","group"):
+            def skip(frame, *, on_skip, retain):
+                on_skip(why)
+            ocr.side_effect = skip
+            result, key = service._frame(self.db,"test",policy,None)
+            self.assertEqual(result, "filtered:"+why)
+            self.assertEqual(key is not None, why=="group")
+        self.assertEqual(service._frame(self.db,"test",policy,key), ("unchanged",key))
+        self.assertFalse(self.db.exists())
+
     def test_pause_during_ocr_discards_frame(self):
         ocr = self.simulate_frame()
         self.call("watch_config", keep_images=True)
@@ -118,21 +143,24 @@ class ServiceTests(unittest.TestCase):
             self.call("watch_pause")
             return "合成数据"
         ocr.side_effect = pause
-        self.assertEqual(service._frame(self.db, "test", service._policy(self.db), None), ("cancelled", None))
+        self.assertIsNone(service._save_window(self.db, "test", service._policy(self.db)))
         self.assertFalse(self.db.exists())
         self.assertFalse(ocr.call_args.args[0].exists())
         self.assertFalse((self.db.parent / "captures").exists())
 
-    def test_local_retention_and_duplicate_cleanup(self):
+    def test_local_retention_repeated_frames(self):
         self.simulate_frame()
         self.call("watch_config", keep_images=True)
         policy = service._policy(self.db)
         for expected in ["inserted", "duplicates"]:
-            self.assertEqual(service._frame(self.db, "test", policy, None)[0], expected)
-        photo, = (self.db.parent / "captures").glob("*.png")
+            saved = service._save_window(self.db, "test", policy)
+            with patch.object(service, "recognize_crop", return_value="张三\n见面"):
+                self.assertEqual(service._recognize_saved(self.db, "test", policy, saved), expected)
+        photo, second = (self.db.parent / "captures").glob("*.png")
+        self.assertNotEqual(photo, second)
         self.assertEqual(photo.stat().st_mode & 0o777, 0o600)
         with connect(self.db) as conn:
-            self.assertEqual(conn.execute("select image_path from captures").fetchone()[0], str(photo))
+            self.assertIsNone(conn.execute("select image_path from captures").fetchone()[0])
 
     def test_inactive_window_and_schedule_never_capture(self):
         for hours, foreground in (("all", "Finder"), ("03:00-04:00", "微信")):

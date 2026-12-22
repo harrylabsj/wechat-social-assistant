@@ -12,7 +12,7 @@ CURRENT="$(
 )"
 : "${CURRENT:=10}"
 ANSWER="$(
-  osascript -e "text returned of (display dialog \"WSA 扫描间隔（秒，最小 5）\" default answer \"$CURRENT\" buttons {\"取消\", \"保存\"} default button \"保存\")"
+  osascript -e "text returned of (display dialog \"WSA 扫描间隔（秒，最小 3）\" default answer \"$CURRENT\" buttons {\"取消\", \"保存\"} default button \"保存\")"
 )"
 OUTPUT="$(python3 -m wsa.cli --db data/social.db watch-interval "$ANSWER")"
 printf '%s\n' "$OUTPUT"

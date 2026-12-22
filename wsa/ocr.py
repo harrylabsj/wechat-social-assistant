@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = Path(__file__).resolve().parent
 SOURCE_ROOT = PROJECT_ROOT / "tools"
 PACKAGED_SOURCE_ROOT = PACKAGE_ROOT / "native"
-OCR_SOURCE = SOURCE_ROOT / "macos_ocr.swift" if (SOURCE_ROOT / "macos_ocr.swift").exists() else PACKAGED_SOURCE_ROOT / "macos_ocr.swift"
+OCR_SOURCE = PACKAGED_SOURCE_ROOT / "macos_ocr.swift"
 FRONTMOST_SOURCE = (
     SOURCE_ROOT / "macos_frontmost_app.swift"
     if (SOURCE_ROOT / "macos_frontmost_app.swift").exists()
@@ -38,7 +38,7 @@ if (SOURCE_ROOT / "macos_ocr.swift").exists() and os.access(PROJECT_ROOT, os.W_O
     BINARY_ROOT = PROJECT_BINARY_ROOT
 else:
     BINARY_ROOT = Path.home() / "Library" / "Caches" / "wechat-social-assistant" / "bin"
-OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v21"
+OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v213"
 FRONTMOST_BINARY = BINARY_ROOT / "macos_frontmost_app"
 FRONTMOST_WINDOW_BINARY = BINARY_ROOT / "macos_frontmost_window"
 
@@ -481,9 +481,9 @@ def _needs_build(source: Path, binary: Path) -> bool:
     return source_mtime > binary_mtime
 
 
-def direct_ocr(image_path, *, retain=False):
+def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
     """Inspect the same immutable snapshot twice. Only OCR the chat if the header passes."""
-    from .direct import header
+    from .direct import resolve_header, search_anchor
     binary = ensure_ocr_helper()
 
     def scan(*args):
@@ -492,15 +492,46 @@ def direct_ocr(image_path, *, retain=False):
             raise CaptureError("私聊区域识别失败")
         return _parse_ocr_output(result.stdout)
 
+    from dataclasses import replace
     top = scan("header")
-    title = header(top)
+    title, reason = resolve_header(top)
     if not title:
+        if on_skip:
+            on_skip(reason)
         return None
-    x = max(.16, title.bbox_x - .004)
+    panel = title.source == "vision-right-validated"
+    x = float(top[0].source.split("@")[1]) if panel else max(.16, title.bbox_x - .004)
+    search = next((r for r in top if search_anchor(r)), None)
+    if crop_only:
+        # Fail closed if an older helper ignores the crop-only argument.
+        import struct
+        with Path(image_path).open("rb") as handle:
+            old_width, old_height = struct.unpack(">II", handle.read(24)[16:])
+        scan("body", str(x), "crop")
+        with Path(image_path).open("rb") as handle:
+            width, height = struct.unpack(">II", handle.read(24)[16:])
+        if abs(width-old_width*(1-x))>2 or not .68 <= height/old_height <= .87:
+            raise CaptureError("私聊截图裁剪尺寸异常")
+        return title, search, x, height/old_height
     body = scan("body", str(x), "retain" if retain else "discard")
-    search = next(r for r in top if r.bbox_x < .2 and r.bbox_y >= .94
-                  and ("搜索" in r.text or r.text.lower().endswith("search")))
-    rows = (search, title, *(r for r in body if r.bbox and r.bbox_x >= x and .115 <= r.bbox_y < .94))
-    if len(rows) == 2:
+    visible = tuple(replace(r, source="vision-right-body") if panel else r for r in body
+                    if r.bbox and r.bbox_x >= x-.001 and .115 <= r.bbox_y < (1 if panel else .94))
+    if not visible:
+        if on_skip:
+            on_skip("empty_body")
         return None
+    rows = ((search,) if search else ()) + (title,) + visible
+    return OCRText("\n".join(r.text for r in rows), rows)
+
+def recognize_crop(path, header):
+    """Return stored private-region OCR in the original window coordinate system."""
+    from dataclasses import replace
+    title, search, left, scale = header
+    body = tuple(replace(r, bbox_x=left+r.bbox_x*(1-left), bbox_width=r.bbox_width*(1-left),
+                         bbox_y=.115+r.bbox_y*scale, bbox_height=r.bbox_height*scale,
+                         source="vision-right-body" if title.source=="vision-right-validated" else r.source)
+                 for r in ocr_image_observations(path) if r.bbox and r.text.strip())
+    if not body:
+        return None
+    rows = ((search,) if search else ()) + (title,) + body
     return OCRText("\n".join(r.text for r in rows), rows)

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import shutil
 from datetime import datetime
 import hashlib
 import json
@@ -16,11 +19,11 @@ import tempfile
 import time
 from threading import Thread
 
-from . import proactive, retention
+from . import proactive, retention, frame_archive
 from .watch_menu import WatchMenu
 from .autostart import LABEL, _job, _read_job
-from .ocr import CaptureError, capture_screenshot, frontmost_app_status, frontmost_window_id, next_capture_path, direct_ocr as ocr_image
-from .settings import load_settings, secure_directory
+from .ocr import CaptureError, capture_screenshot, frontmost_app_status, frontmost_window_id, recognize_crop, direct_ocr as ocr_image
+from .settings import MIN_WATCH_INTERVAL_SECONDS, load_settings
 from .status import _registered, _watch_file
 from .store import EmptyCaptureError, ingest_capture, now_iso
 
@@ -33,8 +36,9 @@ TOOLS = {
     "watch_config": "配置间隔、原图保存、原图保留天数、每日时段和简报提示时间，不自动启动服务。",
 }
 OPTIONS = {
-    "interval_seconds": {"type": "integer", "minimum": 5, "maximum": 86400},
+    "interval_seconds": {"type": "integer", "minimum": MIN_WATCH_INTERVAL_SECONDS, "maximum": 86400},
     "keep_images": {"type": "boolean"},
+    "save_full_window": {"type": "boolean", "description": "仅在明确同意保存群聊、登录页和侧栏后启用完整前台微信窗口留图。"},
     "retention_days": {"type":"integer", "minimum":0, "maximum":retention.MAX_DAYS,
                        "description":"原图保留天数，默认 7，0 关闭定期清理。保留文字及待办。"},
     "brief_at": {"type":"string","description":"每日菜单栏简报提示，本地 HH:MM，默认 09:00，off 关闭。"},
@@ -66,8 +70,8 @@ def _validate(options):
         if spec["type"] == "integer":
             if type(value) is not int or not spec["minimum"] <= value <= spec["maximum"]:
                 raise ValueError(f"无效的 {key}")
-        elif key == "keep_images" and type(value) is not bool:
-            raise ValueError("keep_images 必须为布尔值")
+        elif key in ("keep_images", "save_full_window") and type(value) is not bool:
+            raise ValueError(f"{key} 必须为布尔值")
         elif key == "brief_at" and value != "off":
             if not isinstance(value,str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
                 raise ValueError("简报时间须为 HH:MM 或 off。")
@@ -132,6 +136,7 @@ def _policy(db):
     if "interval_seconds" not in data:
         data["interval_seconds"] = load_settings(db).watch_interval_seconds
     data.setdefault("keep_images", False)
+    data.setdefault("save_full_window", False)
     data.setdefault("retention_days", retention.DEFAULT_DAYS)
     data.setdefault("hours", "all")
     data.setdefault("brief_at", proactive.DEFAULT_TIME)
@@ -185,7 +190,8 @@ def status(db):
             "resume_at": datetime.fromtimestamp(until).astimezone().isoformat() if until else None,
             **{k: policy[k] for k in OPTIONS},
             **{k: info[k] for k in ("pid", "started", "inserted", "duplicates", "unchanged", "filtered",
-                                     "errors", "last_result", "last_capture") if k in info}}
+                                     "saved_frames", "last_saved_at", "ocr_pending",
+                                     "errors", "last_result", "last_capture", "last_filter_reason", "last_filter_at") if k in info}}
 
 
 def _start(db):
@@ -238,6 +244,10 @@ def control(db, name, arguments):
                     time.sleep(.05)
         else:
             if name == "watch_config":
+                if options.get("save_full_window") and options.get("keep_images") is not True:
+                    raise ValueError("保存完整窗口需同时明确开启 keep_images。")
+                if options.get("keep_images") is False:
+                    options["save_full_window"] = False
                 policy.update(options)
             elif name == "watch_pause":
                 policy["pause_until"] = time.time() + options["minutes"] * 60 if options else None
@@ -259,7 +269,9 @@ def _allowed(db, session, policy):
 
 
 def _frame(db, session, policy, previous):
-    """OCR only changed frames. Temporary images are never attached to a text-only record."""
+    """Text-only processing does not persist even a transient PNG."""
+    if policy["keep_images"]:
+        raise ValueError("留图模式应先保存再识别")
     window = frontmost_window_id()
     if not _allowed(db, session, policy):
         return "cancelled", None
@@ -272,44 +284,96 @@ def _frame(db, session, policy, previous):
             return "unchanged", previous
         if not _allowed(db, session, policy):
             return "cancelled", None
-        text = ocr_image(frame, retain=policy["keep_images"])
+        reasons = []
+        text = ocr_image(frame, retain=policy["keep_images"], on_skip=reasons.append)
         if text is None:
-            return "filtered", fingerprint
+            reason = reasons[0] if reasons else "unknown"
+            # Retry unreadable screens on the next tick, even if the PNG is unchanged.
+            return "filtered:" + reason, fingerprint if reason in ("group","system") else None
         if frontmost_window_id() != window or not _allowed(db, session, policy):
             return "cancelled", None
-        image = None
-        if policy["keep_images"]:
-            target = db.parent / "captures"
-            if target.is_symlink():
-                raise ValueError("截图目录不可为符号链接")
-            image = next_capture_path(db.parent, captures_dir=secure_directory(target))
-            fd = os.open(image, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "wb") as output:
-                    output.write(frame.read_bytes())
-            except BaseException:
-                image.unlink(missing_ok=True)
-                raise
-        retained = False
-        try:
+        result = ingest_capture(db, raw_text=str(text), observations=getattr(text, "observations", None),
+                                source="workbuddy-watch", interaction_at=None,
+                                perception_connector="macos-window-capture", capture_backend="auto")
+        return ("inserted" if result.inserted else "duplicates"), fingerprint
+
+
+def _save_window(db, session, policy):
+    """Archive every authorized foreground sample, independently of the OCR queue."""
+    if not policy["keep_images"] or not _allowed(db, session, policy):
+        return None
+    window = frontmost_window_id()
+    with tempfile.TemporaryDirectory(prefix="wsa-frame-") as folder:
+        frame = Path(folder) / "frame.png"
+        at = datetime.now().astimezone()
+        capture_screenshot(frame, mode="window", backend="auto", window_id=window)
+        if frontmost_window_id() != window or not _allowed(db, session, policy):
+            return None
+        header = None
+        if not policy["save_full_window"]:
+            reasons = []
+            header = ocr_image(frame, crop_only=True, on_skip=reasons.append)
+            if not header:
+                return "filtered:" + (reasons[0] if reasons else "missing_title")
             if not _allowed(db, session, policy):
-                return "cancelled", None
+                return None
+        path = frame_archive.save(db, frame, at)
+        return path, frame_archive.identity(path), at.isoformat(timespec="seconds"), header
+
+
+def _recognize_saved(db, session, policy, saved):
+    """Process only a verified private conversation from an immutable copy."""
+    path, receipt, stamp, header = saved
+    if not receipt or not _allowed(db, session, policy):
+        return "cancelled"
+    with tempfile.TemporaryDirectory(prefix="wsa-ocr-") as folder:
+        frame = Path(folder) / "frame.png"
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+            meta = os.fstat(src.fileno())
+            if (meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_size) != receipt:
+                return "cancelled"
+            with frame.open("xb") as dest:
+                shutil.copyfileobj(src, dest)
+        if frame_archive.identity(path) != receipt:
+            return "cancelled"
+        reasons = []
+        text = (recognize_crop(frame, header) if header else
+                ocr_image(frame, retain=False, on_skip=reasons.append))
+        if text is None or not str(text).strip():
+            return "filtered:" + (reasons[0] if reasons else "empty_body")
+        if not _allowed(db, session, policy):
+            return "cancelled"
+        from .timeline import repeated_capture
+        if repeated_capture(db, text, stamp):
+            return "duplicates"
+        try:
             result = ingest_capture(db, raw_text=str(text), observations=getattr(text, "observations", None),
-                                    source="workbuddy-watch", interaction_at=None, image_path=str(image) if image else None,
-                                    image_managed=bool(image), perception_connector="macos-window-capture",
-                                    capture_backend="auto")
-            retained = result.inserted or result.image_attached
-            return ("inserted" if result.inserted else "duplicates"), fingerprint
-        finally:
-            if image and not retained:
-                image.unlink(missing_ok=True)
+                                    source="workbuddy-watch", captured_at=stamp, interaction_at=None,
+                                    perception_connector="macos-window-capture", capture_backend="auto")
+        except EmptyCaptureError:
+            return "filtered:empty_body"
+        return "inserted" if result.inserted else "duplicates"
+
+
+def _report(db, info, log, event):
+    result, _, reason = event.partition(":")
+    if reason:
+        info["last_filter_reason"] = reason
+        info["last_filter_at"] = now_iso()
+    if result in {"inserted", "duplicates", "unchanged", "filtered"}:
+        info[result] += 1
+    if result in {"inserted", "duplicates"}:
+        info["last_capture"] = now_iso()
+    info["last_result"] = result
+    _write(db, "service", info)
+    log("capture", result + (" reason=" + reason if reason else ""))
 
 
 def run(db, log):
     """Caller owns the same exclusive watch_registration as the interactive CLI."""
     db = Path(db).resolve()
     info = dict(pid=os.getpid(), session=secrets.token_hex(16), started=now_iso(),
-                inserted=0, duplicates=0, unchanged=0, filtered=0, errors=0, last_result="starting")
+                saved_frames=0, ocr_pending=0, inserted=0, duplicates=0, unchanged=0, filtered=0, errors=0, last_result="starting")
     previous = None
     last_check = last_frame = float("-inf")
     policy = _policy(db)
@@ -331,12 +395,24 @@ def run(db, log):
     cleanup = retention.DailyCleanup(db, log)
     menu = WatchMenu(menu_action, log, status_only=in_workbuddy)
     _write(db, "service", info)
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wsa-ocr")
+    jobs = deque()
     try:
         log("start", "managed foreground WeChat watch")
         while True:
             current = _policy(db)
             if current.get("stop") == info["session"]:
                 return 0
+            while jobs and jobs[0].done():
+                job = jobs.popleft()
+                info["ocr_pending"] = len(jobs)
+                try:
+                    _report(db, info, log, job.result())
+                except Exception as exc:
+                    info["errors"] += 1
+                    info["last_result"] = type(exc).__name__
+                    _write(db, "service", info)
+                    log("ocr_error", type(exc).__name__)
             cleanup.tick()
             phase = _phase(current, datetime.now())
             if reminder is not None:
@@ -349,29 +425,38 @@ def run(db, log):
                 last_check = last_frame = float("-inf")
             policy = current
             due = now - last_frame >= policy["interval_seconds"]
-            if phase == "running" and (now - last_check >= 3 or (due and previous is not None)):
+            deadline_reached = due and last_frame + policy["interval_seconds"] > last_check
+            if phase == "running" and (now - last_check >= 3 or deadline_reached):
                 last_check = now
                 try:
                     if frontmost_app_status().name not in {"WeChat", "微信"}:
                         previous = None
                     elif due:
                         last_frame = now
-                        result, previous = _frame(db, info["session"], policy, previous)
-                        if result in {"inserted", "duplicates", "unchanged", "filtered"}:
-                            info[result] += 1
-                        if result in {"inserted", "duplicates"}:
-                            info["last_capture"] = now_iso()
-                        info["last_result"] = result
-                        _write(db, "service", info)
-                        log("capture", result)
+                        if policy["keep_images"]:
+                            saved = _save_window(db, info["session"], policy)
+                            if isinstance(saved, str):
+                                _report(db, info, log, saved)
+                            elif saved:
+                                info["saved_frames"] += 1
+                                info["last_saved_at"] = saved[2]
+                                jobs.append(pool.submit(_recognize_saved, db, info["session"], policy, saved))
+                                info["ocr_pending"] = len(jobs)
+                                _write(db, "service", info)
+                                log("snapshot", "saved")
+                        else:
+                            result, previous = _frame(db, info["session"], policy, previous)
+                            _report(db, info, log, result)
                 except (CaptureError, EmptyCaptureError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                     previous = None
                     info["errors"] += 1
                     info["last_result"] = type(exc).__name__
                     _write(db, "service", info)
                     log("error", type(exc).__name__)
-            time.sleep(.5)
+            delay = last_frame + policy["interval_seconds"] - time.monotonic()
+            time.sleep(min(.5, delay) if delay > 0 else .5)
     finally:
+        pool.shutdown(wait=True, cancel_futures=True)
         if reminder is not None:
             reminder.close()
         menu.close()

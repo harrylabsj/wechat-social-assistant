@@ -9,7 +9,7 @@ from typing import Any
 
 
 DEFAULT_WATCH_INTERVAL_SECONDS = 10
-MIN_WATCH_INTERVAL_SECONDS = 5
+MIN_WATCH_INTERVAL_SECONDS = 3
 CAPTURES_DIR_ENV = "WSA_CAPTURES_DIR"
 
 # WSA stores OCR'd WeChat conversations, chat screenshots and exports.  On a

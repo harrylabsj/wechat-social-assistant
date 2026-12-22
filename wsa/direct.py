@@ -31,39 +31,167 @@ def group_header(rows):
     return bool(re.search(r"\(\d+\)|群聊|群公告|群成员", text))
 
 
-def header(rows):
-    """A regular Mac chat must have search and one unambiguous, high-confidence title."""
+def search_anchor(row):
+    return (row.bbox and row.bbox_x < .2 and row.bbox_y >= .94
+            and ("搜索" in row.text or row.text.lower().endswith("search")))
+
+
+def _right_header(rows):
+    """Only native right-panel passes vote. Never infer a name from sidebar text."""
+    from dataclasses import replace
+    scans = {}
+    for row in rows:
+        label, _, left = row.source.partition("@")
+        try:
+            boundary = float(left)
+        except ValueError:
+            return None, "missing_divider"
+        if not row.bbox or not .14 <= boundary <= .61 or row.bbox_x < boundary-.001:
+            return None, "missing_divider"
+        scans.setdefault(label, []).append(row)
+    votes = {}
+    for label, lines in scans.items():
+        lines.sort(key=lambda r:r.bbox_x)
+        text = "".join(unicodedata.normalize("NFKC", r.text) for r in lines)
+        if re.search(r"\(\d+\)|群聊|群公告|群成员", "".join(text.split())):
+            return None, "group"
+        left = float(lines[0].source.partition("@")[2])
+        # Keep toolbar glyphs out of the name, while a count anywhere still vetoes it.
+        near = [r for r in lines if r.bbox_x < left + .07]
+        if not near:
+            continue
+        first = near[0]
+        if re.search(r"[()（）群]|\d+[人位]|聊天记录", first.text):
+            return None, "ambiguous_marker"
+        name = clean_title(first.text)
+        if not name:
+            continue
+        if not acceptable(name):
+            return None, "system"
+        if any(re.search(r"[()（）群]|\d+[人位]", r.text)
+               and r.bbox_x < first.bbox_x + first.bbox_width + .06 for r in lines[1:]):
+            return None, "ambiguous_marker"
+        if len(near) > 1 and any(clean_title(r.text) for r in near[1:]):
+            continue
+        key = "".join(unicodedata.normalize("NFKC", name).casefold().split())
+        votes.setdefault(key, {})[label] = first
+    if not votes:
+        return None, "missing_title"
+    ranked = sorted(votes.values(), key=len, reverse=True)
+    winner = ranked[0]
+    if len(winner) < 2 or not ({"right-wide","right-title","right-strip","right-widezoom"} & winner.keys()):
+        return None, "no_wide_match"
+    if any(len(v) == len(winner) or any((r.confidence or 0) >= .7 for r in v.values()) for v in ranked[1:]):
+        return None, "conflicting_title"
+    best = max(winner.values(), key=lambda r: (r.confidence or 0, len(r.text)))
+    if (best.confidence or 0) < .3:
+        return None, "weak_title"
+    name = " ".join(unicodedata.normalize("NFKC", clean_title(best.text)).split())
+    return replace(best, source="vision-right-validated", text=name), "consensus"
+
+
+def resolve_header(rows):
+    """Group evidence always vetoes the frame, even from a weaker pass."""
+    from dataclasses import replace
+    panel = [r for r in rows if r.source.startswith("right-")]
+    if panel:
+        return _right_header(panel)
+    verified = [r for r in rows if r.source=="vision-right-validated" and r.bbox]
+    if verified:
+        if len(verified) != 1 or not acceptable(verified[0].text):
+            return None, "ambiguous_title"
+        return verified[0], "validated"
     top = [r for r in rows if r.bbox and r.bbox_y >= .94]
-    if group_header(top):
-        return None
-    if not any(r.bbox_x < .2 and ("搜索" in r.text or r.text.lower().endswith("search")) for r in top):
-        return None
+    if not top:
+        return None, "empty_header"
+    scans = {}
+    for row in top:
+        scans.setdefault(row.source, []).append(row)
+    if any(group_header(part) for part in scans.values()) or group_header(top):
+        return None, "group"
+    # The original full-width pass must see the title area. A narrow crop
+    # alone cannot rule out a count suffix on a long group name.
+    native = any(k.startswith(("vision-wide", "vision-title", "vision-focus", "vision-strip")) for k in scans if any(not search_anchor(r) for r in scans[k]))
     candidates = []
-    for r in top:
-        if not .16 <= r.bbox_x < .88 or "搜索" in r.text:
+    uncertain = []
+    for row in top:
+        if not .16 <= row.bbox_x < .94 or search_anchor(row):
             continue
-        if re.search(r"[()（）群]|\d+[人位]|聊天记录", r.text):
-            return None
-        if not clean_title(r.text):
+        if re.search(r"[()（）群]|\d+[人位]|聊天记录", row.text):
+            if not native or (row.confidence or 0) >= .5 or re.search(r"群|聊天记录|\d+[人位]", row.text):
+                return None, "ambiguous_marker"
+            uncertain.append(row)
             continue
-        if not acceptable(r.text) or not .19 <= r.bbox_x <= .46 or (r.confidence or 0) < .7:
-            return None
-        candidates.append(r)
-    return candidates[0] if len(candidates) == 1 else None
+        if not .19 <= row.bbox_x <= .46 or not clean_title(row.text):
+            continue
+        if not acceptable(row.text):
+            return None, "system"
+        candidates.append(row)
+    if not candidates:
+        return None, "ambiguous_marker" if uncertain else "missing_title"
+    # Detached overlays are not conversation titles. Never ignore a nearby
+    # second candidate or use a later candidate to rescue a weak first one.
+    left = min(r.bbox_x for r in candidates)
+    cluster = [r for r in candidates if r.bbox_x-left <= .018]
+    edge = max(r.bbox_x+r.bbox_width for r in cluster)
+    if any(r not in cluster and (not native or r.bbox_x-edge < .06) for r in candidates):
+        return None, "ambiguous_title"
+    for weak in uncertain:
+        # An isolated tooltip can look like a lone bracket in the narrow strip.
+        # Require two independently matching non-numeric readings at its position.
+        corroborating = {}
+        for other in top:
+            if (abs(other.bbox_x-weak.bbox_x)<.012 and (other.confidence or 0) >= .7
+                    and other.bbox_y > max(r.bbox_y for r in cluster) + .007
+                    and other.text.isalpha() and len(other.text)>1):
+                corroborating.setdefault(other.text, set()).add(other.source)
+        if weak.bbox_x-edge < .06 or not any(len(v)>=2 for v in corroborating.values()):
+            return None, "ambiguous_marker"
+    search = any(search_anchor(r) for r in top)
+    if not native:
+        if len(cluster) != 1:
+            return None, "ambiguous_title"
+        best = cluster[0]
+        if best.source == "vision-direct-validated":
+            return best, "validated"
+        if not search:
+            return None, "missing_search"
+        return (best, "single") if (best.confidence or 0) >= .7 else (None, "weak_title")
+    matches = {}
+    for row in cluster:
+        key = unicodedata.normalize("NFKC", clean_title(row.text)).casefold()
+        matches.setdefault(key, {})[row.source] = row
+    votes = max(matches.values(), key=len)
+    best = max(votes.values(), key=lambda r:r.confidence or 0)
+    if any(r not in votes.values() and (r.confidence or 0) >= .7 for r in cluster):
+        return None, "conflicting_title"
+    wide = any(k.startswith(("vision-wide", "vision-strip")) for k in votes)
+    if not wide:
+        return None, "no_wide_match"
+    if not search and not (len(votes) >= 2 and any(k.endswith("-layout") for k in votes)):
+        return None, "missing_search"
+    confidence = best.confidence or 0
+    if confidence < .7 and not (len(votes) >= 2 and confidence >= .5):
+        return None, "weak_title"
+    return replace(best, source="vision-direct-validated"), "consensus" if len(votes)>1 else "single"
+
+
+def header(rows):
+    return resolve_header(rows)[0]
 
 
 def visible(conn):
     """Read only names and top-bar observations to classify legacy rows."""
     titles = {}
-    for cid, text, conf, x, y, w, h in conn.execute("""
-            select capture_id,text,confidence,bbox_x,bbox_y,bbox_width,bbox_height
-            from main.ocr_observations where bbox_y>=.94 and bbox_x is not null"""):
-        titles.setdefault(cid, []).append(OCRObservation(text,conf,x,y,w,h))
+    for cid, text, conf, x, y, w, h, origin in conn.execute("""
+            select capture_id,text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,source
+            from main.ocr_observations where (bbox_y>=.94 or source='vision-right-validated') and bbox_x is not null"""):
+        titles.setdefault(cid, []).append(OCRObservation(text,conf,x,y,w,h,origin))
     for cid, owner, name, source in conn.execute("""
             select c.id,p.id,p.name,c.source from main.captures c join main.people p on p.id=c.person_id"""):
         if source.startswith("pending:"):
             continue
-        if group_header(titles.get(cid, [])) or (name not in UNASSIGNED and not acceptable(name)):
+        if group_header([r for r in titles.get(cid, []) if r.source != "vision-right-body"]) or (name not in UNASSIGNED and not acceptable(name)):
             continue
         if source in ("manual", "dashboard-text") or (source == "ocr" and cid not in titles and
                 not conn.execute("select 1 from main.ocr_observations where capture_id=? and bbox_x is not null limit 1", (cid,)).fetchone()):

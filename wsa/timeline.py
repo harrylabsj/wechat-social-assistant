@@ -75,7 +75,7 @@ def bubbles(layout, at):
     if not layout or layout.history:
         return []
     rows = [(i, r) for i, r in enumerate(layout.body)
-            if r.bbox and .115 < r.bbox_y < .94 and r.bbox_height >= .010
+            if r.bbox and .115 < r.bbox_y < (1 if r.source=="vision-right-body" else .94) and r.bbox_height >= .010
             and r.bbox_x < .96 and r.text.strip() and r.text.strip() not in ('发送', '表情', '按住说话')]
     rows.sort(key=lambda v: -v[1].bbox_y)
     out = []
@@ -244,3 +244,44 @@ def recent(db, data):
             r["excerpt"] = redact_text(r.pop("body"))[:300]
         result.update(items=items, page=page, more=page*10<len(rows))
     return result
+
+
+def repeated_view(old, new):
+    """A scroll or closing overlay may hide old bubbles. Never collapse a new one."""
+    if len(new) < 2 or len({normalized(b.body) for b in new}) < 2:
+        return False
+    matches = overlap(old, new)
+    return len(matches) == len(new) and all(
+        normalized(new[j].body) == normalized(old[k].body)
+        and (not new[j].anchor or old[k].anchor == new[j].anchor)
+        for j,k in matches.items()
+    )
+
+
+def repeated_capture(db, text, stamp):
+    """Check only the preceding eligible viewport for this exact conversation."""
+    win = split_window(getattr(text, "observations", ()))
+    if not win or win.history or not Path(db).is_file():
+        return False
+    at = datetime.fromisoformat(stamp)
+    current = bubbles(win, at)
+    if len(current) < 2:
+        return False
+    with closing(sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro", uri=True)) as conn:
+        conn.execute("pragma trusted_schema=off")
+        conn.execute("pragma query_only=on")
+        conn.execute("begin")
+        row = conn.execute("""select c.id,c.captured_at from captures c join people p on p.id=c.person_id
+             where p.name=? and c.source='workbuddy-watch' and c.corrected_text is null
+             and julianday(?) - julianday(c.captured_at) between 0 and 120.0/86400
+             and not exists(select 1 from library_dirty where capture_id=c.id)
+             and not exists(select 1 from library_documents where capture_id=c.id and reviewed=1)
+             order by julianday(c.captured_at) desc,c.id desc limit 1""",(win.title,stamp)).fetchone()
+        if not row:
+            return False
+        rows = [OCRObservation(*r[:7],sequence=r[7],role=r[8],subrole=r[9]) for r in conn.execute(
+            """select text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,source,sequence,role,subrole
+               from ocr_observations where capture_id=? order by sequence""",(row[0],))]
+        prior = split_window(rows)
+        return bool(prior and prior.title==win.title and direct.header(rows)
+                    and repeated_view(bubbles(prior, datetime.fromisoformat(row[1])), current))

@@ -30,7 +30,7 @@
 | initialize | initialize local storage | 仅全新用户，创建本地空库 |
 | upgrade-copy | upgrade private copy | 仅旧版独立库，用户明确同意后创建升级副本 |
 | watch_start、watch_pause、watch_resume、watch_stop | watch start、watch pause、watch resume、watch stop | 暂停可传 minutes（1 至 10080），省略则持续暂停。不要附加作用范围或路径 |
-| watch_config | watch config | 仅传要改的 interval_seconds（5 至 86400）、hours（HH:MM-HH:MM 或 all）、keep_images、retention_days（0 至 3650）。时间指本地采集时段，不能修改晨报 |
+| watch_config | watch config | 仅传要改的 save_full_window（需明确同意，详见下文）、interval_seconds（3 至 86400）、hours（HH:MM-HH:MM 或 all）、keep_images、retention_days（0 至 3650）。时间指本地采集时段，不能修改晨报 |
 | add_transcript | save provided transcript | name、content，可选 message_at、label、distinct |
 | feedback | record local feedback | person_name、action，如 do_not_contact 或 snooze，后者需 until_at |
 | record_brief_feedback | record brief feedback | key、action 为 tomorrow、week、dismiss、gentler 或 useful。不会完成待办 |
@@ -45,3 +45,13 @@
 printf '%s' '{"confirmed":true,"confirmation_text":"watch config","interval_seconds":10}' | bash scripts/run.sh watch_config -
 bash scripts/run.sh watch_status
 ```
+
+### 采集诊断
+
+用 watch_status 查看 last_result、last_filter_reason 与 last_filter_at。group 表示明确群聊，system 表示系统界面。empty_header（未定位右侧会话区或标题为空）、missing_divider、missing_title、weak_title、missing_search、ambiguous_title、ambiguous_marker、no_wide_match、conflicting_title 为标题证据不足，empty_body 为正文识别为空。证据不足会在下一个采集周期重试。原因仅对应最后一次过滤，结合时间报告。unchanged 仅表示画面相同，不能当成已入库。不得推测缺少权限、关闭群聊过滤或直接读取原图。
+
+### 完整窗口定时存档
+
+默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字进入资料库。
+
+问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。

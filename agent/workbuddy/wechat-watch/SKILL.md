@@ -7,7 +7,7 @@ description: 在 WorkBuddy 对话里管理微信关系。适用于微信晨报�
 
 仅处理一对一私聊。顶部标题含括号人数的窗口为群聊，群聊、系统页、未知页均跳过，不查群聊、不读左栏、不绕过过滤查看历史原文。截图时间不等于发言时间，误识别时请提醒用户核对。
 
-“过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查截图入库次数才用 recent_captures。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
+“过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查文字入库次数用 recent_captures，截图次数查 watch_status.saved_frames。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
 
 所有用户交互留在 WorkBuddy 对话里。用户只需说明需求、选择或确认。直接展示结果、必要依据和下一步选择，不要求用户打开网页、菜单栏、第二个 Agent 会话或终端，不要求输入 JSON、编号、技术口令或命令。涉及屏幕录制等系统级权限时，如实说明 macOS 的限制。后台只做用户授权的本机工作。
 
@@ -49,4 +49,16 @@ description: 在 WorkBuddy 对话里管理微信关系。适用于微信晨报�
 ### 采集与存储
 
 - `watch_status` 查询，`watch_start`、`watch_pause`、`watch_resume`、`watch_stop`、`watch_config` 需明确授权，确认词用工具名把下划线换成空格。暂停可传 minutes，停止不取消登录项。仅处理前台微信一对一私聊，跳过群聊和不明确的窗口。离开 WorkBuddy 后服务仍可运行。
-- 可调 interval_seconds（5–86400）、hours（HH:MM-HH:MM 或 all）、keep_images、retention_days（默认 7，0 关闭）。默认只保留文字。先用 `retention_preview` 核实预计清理范围。说明原图自动清理不删除文字、记忆或待办，切勿使用删除采集记录的工具代替。状态 running 不等于截图成功，请核对 last_capture。
+- 可调 interval_seconds（3–86400）、hours（HH:MM-HH:MM 或 all）、keep_images、retention_days（默认 7，0 关闭）。默认只保留文字。先用 `retention_preview` 核实预计清理范围。说明原图自动清理不删除文字、记忆或待办，切勿使用删除采集记录的工具代替。状态 running 不等于截图成功，请核对 last_capture。
+
+### 采集诊断
+
+用 watch_status 查看 last_result、last_filter_reason 与 last_filter_at。group 表示明确群聊，system 表示系统界面。empty_header（未定位右侧会话区或标题为空）、missing_divider、missing_title、weak_title、missing_search、ambiguous_title、ambiguous_marker、no_wide_match、conflicting_title 为标题证据不足，empty_body 为正文识别为空。证据不足会在下一个采集周期重试。原因仅对应最后一次过滤，结合时间报告。unchanged 仅表示画面相同，不能当成已入库。不得推测缺少权限、关闭群聊过滤或直接读取原图。
+
+### 完整窗口定时存档
+
+默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字进入资料库。
+
+问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
+
+文字识别仅使用微信右侧会话面板。左侧搜索框、加号和列表不参与判定。无法定位面板时不退回整屏识别。截图保存次数与新增正文数分开报告。

@@ -3,9 +3,13 @@
 [![PyPI](https://img.shields.io/pypi/v/wechat-social-assistant)](https://pypi.org/project/wechat-social-assistant/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-## v2.1.0 私聊采集
+## v2.1.3 定时截图与私聊识别
 
-WorkBuddy 和后台服务只处理可识别的一对一私聊。临时截图先在本机识别标题区，出现括号人数、群聊标识、系统页或标题不清时跳过。通过后只识别右侧正文区。即使启用留图，也只保存裁剪区域。旧库不迁移，历史记录按标题证据筛选，不把侧栏、群聊和未知窗口提供给专家。手动导入仅提供已核实的私聊内容。标题识别不保证完全准确。
+在 WorkBuddy 明确选择完整窗口存档后，服务按配置间隔将前台微信窗口写入主库旁的 captures 目录。每次保存独立 PNG，包括静止画面、群聊、侧栏、输入框及系统页。切换到其他应用、暂停、超出时段或窗口切换时不保存。仅保存截图不代表聊天正文已入库。OCR 按顺序处理，先检查标题，只对符合条件的私聊区域识别文字。识别失败不删除留图。图片采用独立的本地登记文件进行定期清理，默认 7 天，0 关闭；被替换的图片不会自动删除。
+
+查看 watch_status 的 saved_frames、last_saved_at、ocr_pending、inserted、duplicates、filtered 和 errors，分别了解完整窗口存档和 OCR 进展。原有用户的裁剪模式不自动扩大留图范围。
+
+WorkBuddy 和后台服务只处理可识别的一对一私聊。临时截图先在本机定位左右面板分界线，只识别右侧会话标题，出现括号人数、群聊标识、系统页或标题不清时跳过。通过后只识别右侧正文区。默认留图范围为私聊裁剪区域。旧库不迁移，历史记录按标题证据筛选，不把侧栏、群聊和未知窗口提供给专家。手动导入仅提供已核实的私聊内容。标题识别不保证完全准确。
 
 在 WorkBuddy 询问「过去一小时有哪些私聊消息」调用 `recent_messages`。窗口按采集时间计算，用同会话连续画面的重叠片段去重。左右方向为推断，时间标签仅指附近的分隔时间，无标签时返回未知。可用 `search_messages` 检索还原结果，`recent_captures` 统计采集次数。还原结果按需生成，不作为确认的任务或关系事实。
 
@@ -722,7 +726,7 @@ python3 -m wsa.cli import-image ./phone-screenshots --contact 张三
 | 工具 | 行为 |
 | --- | --- |
 | `watch_status` | 查询运行状态、自动登录设置、本次统计和当天已归属片段与不同会话标签数，不返回聊天内容 |
-| `watch_config` | 设置间隔 `interval_seconds`（5–86400）、保留原图 `keep_images`、原图保留天数 `retention_days`（默认 7，0 关闭定期清理）、每日本地时段 `hours`（如 `21:00-09:00`，全天为 `all`）。保存后跨登录生效，不启动服务 |
+| `watch_config` | 设置间隔 `interval_seconds`（3–86400）、保留原图 `keep_images`、原图保留天数 `retention_days`（默认 7，0 关闭定期清理）、每日本地时段 `hours`（如 `21:00-09:00`，全天为 `all`）。保存后跨登录生效，不启动服务 |
 | `watch_start` | 独立运行，重复请求不会创建第二个进程，保留已有暂停和时段 |
 | `watch_pause` | 可选 `minutes`（1–10080），省略则暂停至显式恢复，暂停跨登录有效 |
 | `watch_resume` | 解除暂停，仍遵守时段，已停止的服务需要另行启动 |
