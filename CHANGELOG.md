@@ -4,6 +4,8 @@ All notable changes to WeChat Social Assistant are documented here.
 
 ## 1.9.0 - Unreleased
 
+- Exclude third-party reply reports and resolved questions. Show a quiet ready dot when a scheduled brief has no recommendations.
+
 - Add a local daily brief for up to three distinct contacts with confirmed commitments, recent reply checks and valid next-contact memories.
 - Add count-only macOS menu reminders, configurable timing and a local dashboard opened on demand.
 - Add evidence-scoped deferral, dismissal and draft tone feedback in the dashboard, CLI, MCP and WorkBuddy runner. Never send messages or close tasks automatically.

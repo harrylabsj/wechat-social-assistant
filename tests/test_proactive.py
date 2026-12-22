@@ -172,6 +172,28 @@ class BriefTests(unittest.TestCase):
             menu.badge.assert_called_with(0)
             generate.assert_called_once()
 
+    def test_third_party_reports_and_resolved_questions_are_not_calls_to_reply(self):
+        for text in ("客户还没回复我，先等一等", "供应商还没回复我，怎么办？",
+                     "你之前还没回复我，现在已经回复了", "项目如何推进？不用再回复"):
+            self.assertFalse(proactive._reply_signals(text))
+        for text in ("你还没回我","你还没回邮件","您上次还没回复我","我还没回复你","你一直未回复我"):
+            self.assertIn("needs_reply",proactive._reply_signals(text))
+
+    def test_empty_brief_has_a_distinct_ready_indicator_at_nine(self):
+        menu=Mock()
+        reminder=proactive.BriefReminder(self.db,Mock())
+        self.addCleanup(reminder.close)
+        now=self.now.replace(hour=9,minute=0,second=0)
+        received=threading.Event()
+        menu.badge.side_effect=lambda n: received.set() if n == proactive.EMPTY_READY else None
+        reminder.tick(menu,"09:00",now=now-timedelta(seconds=1))
+        menu.badge.assert_called_with(0)
+        reminder.tick(menu,"09:00",now=now)
+        self.assertTrue(received.wait(3))
+        menu.badge.assert_called_with(-1)
+        reminder.tick(menu,"off",now=now)
+        menu.badge.assert_called_with(0)
+
     def test_policy_config_does_not_start_capture(self):
         with patch.object(watch_service,"_start") as start,patch.object(watch_service,"login_db",return_value=None):
             for value in ["25:30","8:00",True,"09:70"]:

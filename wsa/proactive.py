@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 import sqlite3
+import re
 import hashlib
 
 from .commitments import _completion_hint, OBJECTS
@@ -19,6 +20,23 @@ from .timefmt import parse_datetime
 CONFIRM = "record brief feedback"
 ACTIONS = ("tomorrow", "week", "dismiss", "gentler", "useful")
 DEFAULT_TIME = "09:00"
+# Zero clears the indicator. A ready but empty brief must not imply a contact.
+EMPTY_READY = -1
+_RESOLVED = re.compile(r"(?:已(?:经)?|刚刚?|后来|现在|终于)(?:给[你您我])?(?:回复|回了|答复|处理|解决|确认|搞定)|(?:无需|不用|不必|别再)(?:再)?(?:回复|回答|答复|跟进)|(?:回复|答复|处理|解决)好了")
+_DIRECT = re.compile(
+    r"(?:^|[，。？！、,;；：:\s])(?:[你您](?:这边)?(?:之前|上次|一直|怎么|好像|是不是|都|又|还|也|至今|仍然|可能|忘了)*"
+    r"(?:没回复|未回复|欠回复|(?:没回|忘了回)(?=我|消息|邮件|信息|微信|信|电话|复))|我(?:还|一直|之前|上次|都|仍然|也)*(?:没回复|未回复|没回|忘了回)[你您])"
+)
+
+
+def _reply_signals(text):
+    """Require direct evidence for a reply reminder, especially in reported speech."""
+    if _RESOLVED.search(text):
+        return set()
+    signals = {s.kind for s in extract_signals(text)}
+    if "needs_reply" in signals and not _DIRECT.search(text):
+        return set()
+    return signals
 
 
 def _clock(now=None):
@@ -142,7 +160,7 @@ def _brief(conn, now):
         if contact in blocked or conn.execute("select 1 from commitment_sources where capture_id=? limit 1",
                                                (row["id"],)).fetchone():
             continue
-        signals = {s.kind for s in extract_signals(row["clean_text"])}
+        signals = _reply_signals(row["clean_text"])
         if "needs_reply" in signals or "question" in signals:
             explicit = "needs_reply" in signals
             counts["replies"] += 1
@@ -253,7 +271,7 @@ class BriefReminder:
     def _refresh(self, menu, current, check):
         try:
             report = daily(self.db,current)
-            count = len(report["items"])
+            count = len(report["items"]) or EMPTY_READY
         except (ValueError,OSError,sqlite3.Error) as exc:
             self.log("brief",type(exc).__name__)
             count = 0

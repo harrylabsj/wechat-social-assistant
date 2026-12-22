@@ -39,13 +39,15 @@ item.button?.title = "微信助手"
 DispatchQueue.global().async {
     while let line = readLine() {
         let parts = line.split(separator: " ")
-        guard parts.count == 2, let count = Int(parts[1]), (0...3).contains(count) else { continue }
+        guard parts.count == 2, let count = Int(parts[1]), (-1...3).contains(count) else { continue }
         let phase = String(parts[0])
         DispatchQueue.main.async {
             let titles = ["running": "微信采集", "paused": "微信已暂停", "scheduled": "微信待采集",
                           "error": "微信采集异常", "stopping": "微信停止中"]
-            item.button?.title = (titles[phase] ?? "微信助手") + (count > 0 ? " · \(count)" : "")
-            brief.title = count > 0 ? "今日简报 · \(count) 项建议" : "查看今日简报"
+            let badge = count == -1 ? " •" : (count > 0 ? " · \(count)" : "")
+            item.button?.title = (titles[phase] ?? "微信助手") + badge
+            brief.title = count == -1 ? "今日简报已就绪 · 暂无建议" :
+                (count > 0 ? "今日简报 · \(count) 项建议" : "查看今日简报")
             summary.title = phase == "error" ? "请检查屏幕录制权限与日志" : "微信助手 · 仅前台窗口"
             pause.isEnabled = phase != "paused" && phase != "stopping"
             resume.isEnabled = phase == "paused"
