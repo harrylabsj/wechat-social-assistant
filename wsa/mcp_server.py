@@ -10,7 +10,7 @@ import sys
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import commitments, memory_cards, watch_service
+from . import commitments, memory_cards, proactive, watch_service
 from .audit import audit_report_to_dict, build_audit_report, render_audit_report_markdown
 from .benchmark import benchmark_report_to_dict, run_perception_benchmark
 from .cli import (
@@ -109,7 +109,7 @@ from .web import build_crm_view, save_contact_meta
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-SERVER_VERSION = "1.8.0"
+SERVER_VERSION = "1.9.0"
 SERVER_SCHEMA_VERSION = "1.4.0"
 MCP_CAPABILITIES = (
     "read_relationship_memory",
@@ -461,6 +461,22 @@ MCP_TOOLS = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name":"get_daily_brief",
+        "description":"今日简报，按优先级返回最多三人的行动建议、证据和待审核草稿。不会发送消息。",
+        "inputSchema":{"type":"object","properties":{},"additionalProperties":False},
+        "annotations":{"readOnlyHint":True,"destructiveHint":False,"idempotentHint":True},
+    },
+    {
+        "name":"record_brief_feedback",
+        "description":"明确同意后推迟单条简报、忽略非待办建议或评价草稿，不会修改待办状态。",
+        "inputSchema":{"type":"object","required":["key","action","confirmed","confirmation_text"],
+           "additionalProperties":False,"properties":{"key":{"type":"string"},
+             "action":{"type":"string","enum":list(proactive.ACTIONS)},
+             "confirmed":{"type":"boolean","enum":[True]},
+             "confirmation_text":{"type":"string","enum":[proactive.CONFIRM]}}},
+        "annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False},
     },
     {
         "name":"get_memory_card",
@@ -918,6 +934,11 @@ def _handle_tool_call(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("tools/call requires a tool name")
     if not isinstance(arguments, dict):
         raise ValueError("tools/call arguments must be an object")
+    if name in {"get_daily_brief","record_brief_feedback"}:
+        if (name == "get_daily_brief") != (not arguments):
+            raise ValueError("简报工具与参数不匹配。")
+        result = proactive.dispatch(_db_path({}), arguments)
+        return _tool_result(json.dumps(result,ensure_ascii=False), result)
     if name in {"get_memory_card","update_memory_card"}:
         if (name=="get_memory_card") != (set(arguments)=={"name"}):
             raise ValueError("记忆卡片操作与参数不匹配。")

@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
-from . import commitments, memory_cards, retention, watch_service
+from . import commitments, memory_cards, proactive, retention, watch_service
 from .connectors import connector_statuses
 from .identity import change, links
 from .library import Library, IMAGE_LIMIT
@@ -1274,7 +1274,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not self._trusted_origin():
             self._send_error_json(403, "cross-origin request rejected")
             return
-        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity", "/api/tasks", "/api/memory", "/api/retention"}:
+        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity", "/api/tasks", "/api/memory", "/api/retention", "/api/today"}:
             self._send_error_json(404, "not found")
             return
         # A JSON content type cannot be produced by a CORS "simple request",
@@ -1305,7 +1305,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "invalid JSON body")
             return
         try:
-            if parsed.path == "/api/memory":
+            if parsed.path == "/api/today":
+                db = self.server.db_path
+                if "brief_at" in payload:
+                    if set(payload) != {"brief_at","confirmed","confirmation_text"}:
+                        raise ValueError("只允许调整简报时间。")
+                    watch_service.control(db,"watch_config",payload)
+                    payload = {}
+                result = proactive.dispatch(db,payload)
+                result["brief_at"] = watch_service._policy(db)["brief_at"]
+            elif parsed.path == "/api/memory":
                 result = memory_cards.dispatch(self.server.db_path, payload)
             elif parsed.path == "/api/retention":
                 db = self.server.db_path

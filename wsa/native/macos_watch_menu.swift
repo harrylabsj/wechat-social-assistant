@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// Only service phases arrive on stdin. No window titles, images or messages.
+// Only service phases and a numeric badge arrive on stdin. No window titles, images or messages.
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
 let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -29,17 +29,23 @@ final class Controls: NSObject {
 }
 
 let controls = Controls()
+let brief = controls.add("查看今日简报", "open_brief")
+menu.addItem(.separator())
 let pause = controls.add("暂停采集", "watch_pause")
 let resume = controls.add("恢复前台微信采集", "watch_resume")
 let stop = controls.add("停止本次服务", "watch_stop")
 item.menu = menu
 item.button?.title = "微信助手"
 DispatchQueue.global().async {
-    while let phase = readLine() {
+    while let line = readLine() {
+        let parts = line.split(separator: " ")
+        guard parts.count == 2, let count = Int(parts[1]), (0...3).contains(count) else { continue }
+        let phase = String(parts[0])
         DispatchQueue.main.async {
             let titles = ["running": "微信采集", "paused": "微信已暂停", "scheduled": "微信待采集",
                           "error": "微信采集异常", "stopping": "微信停止中"]
-            item.button?.title = titles[phase] ?? "微信助手"
+            item.button?.title = (titles[phase] ?? "微信助手") + (count > 0 ? " · \(count)" : "")
+            brief.title = count > 0 ? "今日简报 · \(count) 项建议" : "查看今日简报"
             summary.title = phase == "error" ? "请检查屏幕录制权限与日志" : "微信助手 · 仅前台窗口"
             pause.isEnabled = phase != "paused" && phase != "stopping"
             resume.isEnabled = phase == "paused"

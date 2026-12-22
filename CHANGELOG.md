@@ -2,6 +2,12 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 1.9.0 - Unreleased
+
+- Add a local daily brief for up to three distinct contacts with confirmed commitments, recent reply checks and valid next-contact memories.
+- Add count-only macOS menu reminders, configurable timing and a local dashboard opened on demand.
+- Add evidence-scoped deferral, dismissal and draft tone feedback in the dashboard, CLI, MCP and WorkBuddy runner. Never send messages or close tasks automatically.
+
 ## 1.8.0 - Unreleased
 
 - Add contact memory cards in the relationship panel, CLI and MCP. Keep explicit facts, unverified excerpts, open commitments and expired entries separate.

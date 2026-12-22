@@ -1,6 +1,18 @@
 """Embedded local library view. No CDN, no external image or analytics requests."""
 
 LIBRARY_CSS = """
+#today{max-width:1010px;margin:auto}
+#today input,#today textarea{font:inherit;color-scheme:dark;background:var(--bg);color:var(--text);border:1px solid var(--line);padding:9px;border-radius:8px}
+#today .brief-draft textarea{width:100%;margin:10px 0;line-height:1.6}
+#today button[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
+#today .brief-num{font-size:18px;font-weight:650;color:var(--accent);font-variant-numeric:tabular-nums}
+#today .task-line h2{margin:0}
+#today .brief-reason{font-size:16px;line-height:1.6;margin:12px 0}
+#today .brief-draft summary{color:var(--blue)}
+#briefItems{display:grid;gap:12px;margin-top:14px}
+#briefNotice{color:var(--muted);font-size:13px;margin-bottom:18px}
+#today .task-card p:empty{display:none}
+
 .memory-open{margin-top:12px;color:var(--accent)}
 #memoryDialog{color:var(--text);background:var(--bg);border:1px solid var(--line);width:min(680px,95vw);max-height:88vh;padding:0;border-radius:18px}
 #memoryDialog::backdrop{background:rgba(5,10,17,.76)}
@@ -65,7 +77,15 @@ LIBRARY_CSS = """
 
 LIBRARY_HTML = """
 <nav class="library-nav"><button id="libraryTab" aria-pressed="true">查聊天记录</button>
-<button id="crmTab" aria-pressed="false">关系面板</button><button id="tasksTab" aria-pressed="false">承诺与待办</button></nav>
+<button id="crmTab" aria-pressed="false">关系面板</button><button id="tasksTab" aria-pressed="false">承诺与待办</button><button id="todayTab" aria-pressed="false">今日简报</button></nav>
+<section id="today" hidden>
+<header><div><div id="briefDate" class="eyebrow">本机 · 主库</div><h1>今日简报</h1></div>
+<div class="lib-tools"><label>每日提示 <input id="briefAt" type="time"></label><button id="briefSet">保存时间</button><button id="briefOff">关闭提示</button><button id="briefRefresh">刷新简报</button></div></header>
+<p id="briefNotice" role="status"></p>
+<div class="grid cards" id="briefStats"></div>
+<div class="lib-line"><h2>优先跟进 · 最多三人</h2><div class="lib-tools"><button id="briefReview">核对承诺候选</button><button id="briefOpen">全部进行中</button></div></div>
+<div id="briefItems"></div><p id="briefMore" class="muted small"></p>
+</section>
 <dialog id="memoryDialog" aria-labelledby="memoryName"><header><div><div class="eyebrow">联系人长期记忆</div><h2 id="memoryName"></h2></div><button id="memoryClose">关闭</button></header><div id="memoryBody"></div><div class="task-error" role="status" id="memoryNote"></div></dialog>
 <section id="tasks" hidden>
 <header><div><div class="eyebrow">主库 · 仅本机</div><h1>承诺与待办</h1>
@@ -261,7 +281,7 @@ $('libExport').onclick=async()=>{
 const status=msg=>$('intakeStatus').textContent=msg;
 function working(value){
  busy=value;cancelled=false;
- for(const id of ['once','historyBtn','liveLabel','openImages','importText','retry','importName','importLabel','messageAt','distinct','pasteBody','crmTab','tasksTab'])$(id).disabled=value;
+ for(const id of ['once','historyBtn','liveLabel','openImages','importText','retry','importName','importLabel','messageAt','distinct','pasteBody','crmTab','tasksTab','todayTab'])$(id).disabled=value;
  $('stopIntake').hidden=!value;
 }
 $('stopIntake').onclick=()=>{cancelled=true;status('正在停止，已提交的一屏可能仍会保存。');};
@@ -489,13 +509,93 @@ $('taskPrev').onclick=()=>loadTasks(taskPage-1);$('taskNext').onclick=()=>loadTa
 $('taskReload').onclick=()=>loadTasks(taskPage);
 let taskDelay;
 $('taskQuery').oninput=()=>{clearTimeout(taskDelay);taskSerial++;taskDelay=setTimeout(()=>loadTasks(),180);};
+let dailySeq=0;
+const moves={tomorrow:'明天再看',week:'一周后再看',dismiss:'不再提示此条',gentler:'语气轻一点',useful:'草稿合适'};
+function goTasks(filter,name=''){
+ taskFilter=filter;$('taskQuery').value=name;mode('tasks');
+}
+function dailyCard(r,index){
+ const card=make('article','','task-card brief-item');
+ const head=make('div','','task-line');
+ head.append(make('span',String(index+1).padStart(2,'0'),'brief-num'),make('h2',r.name),make('span',r.action,'pill good'));
+ if(r.actor)head.append(make('span',r.actor==='me'?'我负责':'等对方','pill blue'));
+ if(r.due)head.append(make('span',r.due,'task-date'));
+ card.append(head,make('p',r.reason,'brief-reason'));
+ const proof=make('details'),labels=[r.kind==='task'?'待办 #'+r.ref:r.kind==='memory'?'记忆 #'+r.ref:'最近互动'];
+ if(r.capture_id)labels.push('采集 #'+r.capture_id);
+ if(r.event_at)labels.push(fmtTime(r.event_at));
+ if(r.owner!==r.name)labels.push('原归属 '+r.owner);
+ proof.append(make('summary',labels.join(' · ')),make('p',r.evidence));card.append(proof);
+ const tools=make('div','','lib-tools'),note=make('p','','muted small');
+ function button(label,callback,box=tools){
+  const b=make('button',label);b.onclick=callback;box.append(b);return b;
+ }
+ function feedback(action,box=tools){
+  const b=button(moves[action],async()=>{
+   if(!confirm(r.name+' · '+moves[action]+'？\n只调整简报，不改变原始记录或待办状态。'))return;
+   b.disabled=true;
+   try{
+    await post('today',{key:r.key,action,confirmed:true,confirmation_text:'record brief feedback'});
+    await loadDaily('已记录 · '+moves[action]);
+   }catch(e){note.textContent=e.message;b.disabled=false;}
+  },box);
+  if(r.tone===action)b.setAttribute('aria-pressed','true');
+ }
+ if(r.draft){
+  const draft=make('details');draft.className='brief-draft';
+  const field=make('textarea');field.setAttribute('aria-label','手动发送草稿');field.rows=2;field.value=r.draft;
+  const actions=make('div','','lib-tools');
+  draft.append(make('summary','查看和编辑草稿 · 仅供手动发送'),field,actions);
+  button('复制草稿',async()=>{
+   try{await navigator.clipboard.writeText(field.value);note.textContent='已复制，未发送。';}
+   catch(e){field.focus();field.select();note.textContent='已选中文字，请自行复制。';}
+  },actions);
+  feedback('gentler',actions);feedback('useful',actions);
+  card.append(draft);
+ }
+ if(r.kind==='task')button('查看待办',()=>goTasks('open',r.owner));
+ button('记忆卡片',()=>openMemory(r.name));
+ feedback('tomorrow');feedback('week');
+ if(r.kind!=='task')feedback('dismiss');
+ card.append(tools,note);
+ return card;
+}
+async function loadDaily(message=''){
+ const request=++dailySeq;
+ try{
+  const d=await post('today',{});if(request!==dailySeq)return;
+  $('briefDate').textContent=d.date+' · 本地简报';
+  $('briefAt').value=d.brief_at==='off'?'':d.brief_at;
+  $('briefNotice').textContent=message||(d.brief_at==='off'?'菜单栏提示已关闭':'菜单栏从 '+d.brief_at+' 起提示，打开后当天不再提示');
+  const c=d.counts;
+  $('briefStats').replaceChildren(...[['已逾期',c.overdue],['今天到期',c.due_today],['等对方',c.waiting],['需核对回复',c.replies]].map(([label,n])=>{
+   const box=make('div','','card');box.append(make('div',label,'label'),make('div',String(n),'value'+(n&&label==='已逾期'?' warn':'')));return box;
+  }));
+  $('briefReview').textContent='核对承诺候选 · '+c.review;
+  $('briefItems').replaceChildren(...d.items.map(dailyCard));
+  if(!d.items.length)$('briefItems').append(make('p','当前没有优先建议。可查看已确认的待办，或先核实承诺候选。','panel muted'));
+  $('briefMore').textContent='每位联系人只展示一项。另有 '+d.remaining+' 位可跟进，'+d.deferred+' 条已暂缓或忽略。统计可重叠，未采集的消息不在范围内。';
+ }catch(e){if(request===dailySeq){$('briefNotice').textContent=e.message;$('briefItems').replaceChildren();}}
+}
+async function setBrief(value){
+ if(!value||!confirm(value==='off'?'关闭每日菜单栏提示？':'将本机菜单栏提示时间设为 '+value+'？'))return;
+ try{await post('today',{brief_at:value,confirmed:true,confirmation_text:'watch config'});await loadDaily();}
+ catch(e){$('briefNotice').textContent=e.message;}
+}
+$('briefSet').onclick=()=>setBrief($('briefAt').value);
+$('briefOff').onclick=()=>setBrief('off');
+$('briefRefresh').onclick=()=>loadDaily();
+$('briefReview').onclick=()=>goTasks('candidate');
+$('briefOpen').onclick=()=>goTasks('open');
+$('todayTab').onclick=()=>mode('today');
+
 function mode(name){
- for(const id of ['library','crm','tasks']){
+ for(const id of ['library','crm','tasks','today']){
   $(id).hidden=name!==id;$(id+'Tab').setAttribute('aria-pressed',String(name===id));
  }
- if(name==='crm')refresh();else if(name==='tasks')loadTasks();else load();
+ if(name==='today')loadDaily();else if(name==='crm')refresh();else if(name==='tasks')loadTasks();else load();
 }
 $('libraryTab').onclick=()=>mode('library');$('crmTab').onclick=()=>mode('crm');$('tasksTab').onclick=()=>mode('tasks');
-load();
+if(location.hash==='#today')mode('today');else load();
 })();
 """

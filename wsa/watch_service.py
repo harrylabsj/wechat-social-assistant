@@ -16,7 +16,7 @@ import tempfile
 import time
 from threading import Thread
 
-from . import retention
+from . import proactive, retention
 from .watch_menu import WatchMenu
 from .autostart import LABEL, _job, _read_job
 from .ocr import CaptureError, capture_screenshot, frontmost_app_status, frontmost_window_id, next_capture_path, ocr_image
@@ -30,13 +30,14 @@ TOOLS = {
     "watch_pause": "暂停采集，可指定暂停分钟数，省略则等待显式恢复。",
     "watch_resume": "恢复已暂停的前台微信采集，继续遵守每日时段。",
     "watch_stop": "停止本次后台服务，不影响下次登录和独立手动任务。",
-    "watch_config": "配置间隔、原图保存、原图保留天数和每日时段，不自动启动服务。",
+    "watch_config": "配置间隔、原图保存、原图保留天数、每日时段和简报提示时间，不自动启动服务。",
 }
 OPTIONS = {
     "interval_seconds": {"type": "integer", "minimum": 5, "maximum": 86400},
     "keep_images": {"type": "boolean"},
     "retention_days": {"type":"integer", "minimum":0, "maximum":retention.MAX_DAYS,
                        "description":"原图保留天数，默认 7，0 关闭定期清理。保留文字及待办。"},
+    "brief_at": {"type":"string","description":"每日菜单栏简报提示，本地 HH:MM，默认 09:00，off 关闭。"},
     "hours": {"type": "string", "description": "本地 HH:MM-HH:MM，可跨午夜；all 为全天"},
 }
 MINUTES = {"type": "integer", "minimum": 1, "maximum": 10080}
@@ -67,6 +68,9 @@ def _validate(options):
                 raise ValueError(f"无效的 {key}")
         elif key == "keep_images" and type(value) is not bool:
             raise ValueError("keep_images 必须为布尔值")
+        elif key == "brief_at" and value != "off":
+            if not isinstance(value,str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+                raise ValueError("简报时间须为 HH:MM 或 off。")
         elif key == "hours" and value != "all":
             clock = r"(?:[01]\d|2[0-3]):[0-5]\d"
             if not isinstance(value, str) or not re.fullmatch(f"{clock}-{clock}", value) or value[:5] == value[6:]:
@@ -130,6 +134,7 @@ def _policy(db):
     data.setdefault("keep_images", False)
     data.setdefault("retention_days", retention.DEFAULT_DAYS)
     data.setdefault("hours", "all")
+    data.setdefault("brief_at", proactive.DEFAULT_TIME)
     _validate({k: data[k] for k in OPTIONS})
     return data
 
@@ -240,9 +245,14 @@ def control(db, name, arguments):
         return status(db)
 
 
+def _capture_changed(current, previous):
+    return any(current.get(k) != previous.get(k) for k in current.keys() | previous.keys() if k != "brief_at")
+
+
 def _allowed(db, session, policy):
     current = _policy(db)
-    return (current == policy and current.get("stop") != session
+    return (not _capture_changed(current, policy)
+            and current.get("stop") != session
             and _phase(current, datetime.now()) == "running")
 
 
@@ -300,7 +310,15 @@ def run(db, log):
     last_check = last_frame = float("-inf")
     policy = _policy(db)
 
+    reminder = proactive.BriefReminder(db, log)
+
     def menu_action(name):
+        if name == "open_brief":
+            try:
+                reminder.open(menu)
+            except OSError as exc:
+                log("brief",type(exc).__name__)
+            return
         control(db, name, {"confirmed": True, "confirmation_text": name.replace("_", " ")})
 
     cleanup = retention.DailyCleanup(db, log)
@@ -314,10 +332,11 @@ def run(db, log):
                 return 0
             cleanup.tick()
             phase = _phase(current, datetime.now())
+            reminder.tick(menu,current["brief_at"],paused=phase=="paused")
             failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "cancelled"}
             menu.update("error" if failure and phase == "running" else phase)
             now = time.monotonic()
-            if current != policy or phase != "running":
+            if _capture_changed(current, policy) or phase != "running":
                 previous = None
                 last_check = last_frame = float("-inf")
             policy = current
@@ -345,6 +364,7 @@ def run(db, log):
                     log("error", type(exc).__name__)
             time.sleep(.5)
     finally:
+        reminder.close()
         menu.close()
         _file(db, "service").unlink(missing_ok=True)
         log("stop", "managed watch stopped")
@@ -355,17 +375,22 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, required=True)
-    parser.add_argument("tool", choices=TOOLS)
+    parser.add_argument("tool", choices=[*TOOLS, "get_daily_brief", "record_brief_feedback"])
     parser.add_argument("arguments", nargs="?", default="{}")
     args = parser.parse_args()
     try:
         arguments = json.loads(args.arguments)
         if not isinstance(arguments, dict):
             raise ValueError("参数必须是 JSON 对象")
-        result = control(args.db, args.tool, arguments)
+        if args.tool in TOOLS:
+            result = control(args.db, args.tool, arguments)
+        else:
+            if (args.tool == "get_daily_brief") != (not arguments):
+                raise ValueError("简报参数不匹配。")
+            result = proactive.dispatch(args.db, arguments)
         print(json.dumps({"ok": True, "data": result}, ensure_ascii=False))
         return 0
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2
 

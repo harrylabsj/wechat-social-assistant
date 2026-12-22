@@ -6,7 +6,7 @@ base="$(cd -- "$(dirname -- "$0")" && pwd)"
 IFS= read -r root < "$base/checkout"
 IFS= read -r db < "$base/database"
 case "${1:-}" in
-  watch_status|watch_start|watch_pause|watch_resume|watch_stop|watch_config) ;;
+  watch_status|watch_start|watch_pause|watch_resume|watch_stop|watch_config|get_daily_brief|record_brief_feedback) ;;
   *) echo '{"ok":false,"error":"unknown watch action"}' >&2; exit 2 ;;
 esac
 [[ $# -le 2 ]] || exit 2

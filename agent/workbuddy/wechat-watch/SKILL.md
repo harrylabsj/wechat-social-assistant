@@ -1,6 +1,6 @@
 ---
 name: wechat-watch
-description: 在 macOS 上查询、启动、暂停、恢复、停止微信助手后台采集，设置截图间隔、保存原图或每日运行时段。适用于微信自动记录、暂停两小时、查看本次采集数量。单次截图、聊天检索和发送消息不属于此技能。
+description: 在 macOS 上查看微信今日简报、确认跟进反馈，查询、启动、暂停、恢复、停止微信助手后台采集，设置截图间隔、保存原图或每日运行时段。适用于微信自动记录、暂停两小时、查看本次采集数量。单次截图、聊天检索和发送消息不属于此技能。
 ---
 
 # 微信后台采集
@@ -21,3 +21,9 @@ description: 在 macOS 上查询、启动、暂停、恢复、停止微信助手
 ## 原图保留（需 1.8 或以上）
 
 `watch_status` 返回 `retention_days` 时才支持此功能。默认 7 天。用户请求调整时，说明运行中的采集服务每天检查一次，超过期限的已登记原图会被删除，文字、待办和长期记忆仍保留。用户明确授权后才调用 `watch_config`，传入 `retention_days`（1 至 3650，0 为关闭）和确认字段。切勿调用会清除采集正文的 `purge_expired_captures` 处理只删图的请求。
+
+## 主动助手（1.9 起）
+
+当用户明确询问今日简报或优先跟进时，运行 `bash scripts/run.sh get_daily_brief`。只展示 items 给出的最多三位联系人，区分已确认待办、待核实回复和本人保存的交流计划。输出会把必要摘要及证据交给当前宿主，避免额外展示隐私。绝不自动发送消息，未确认候选仅提示数量。
+
+用户明确选择某条反馈后调用 `bash scripts/run.sh record_brief_feedback '{"key":"当前建议编号","action":"tomorrow","confirmed":true,"confirmation_text":"record brief feedback"}'`。使用简报实际返回的 key，动作可选 tomorrow、week、dismiss、gentler、useful。过期时重新读取，不得盲目重试。反馈不改变原待办状态。配置菜单栏时间用 watch_config 的 brief_at 字段，支持本地 HH:MM 或 off。

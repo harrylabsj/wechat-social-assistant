@@ -57,7 +57,7 @@ def _evidence_query(conn):
     # Explicit dates must be current even if every record is a historical import.
     # Keep ordinary undated conversations available for long-term follow-up.
     return f"""
-        select p.name as chat_name, c.captured_at, coalesce(c.corrected_text,c.clean_text) as clean_text,
+        select c.id,c.person_id,p.name as chat_name, c.captured_at, coalesce(c.corrected_text,c.clean_text) as clean_text,
                coalesce({message},{interaction}) as event_at
         from captures c join people p on p.id=c.person_id {joins}
         where {interaction} is not null

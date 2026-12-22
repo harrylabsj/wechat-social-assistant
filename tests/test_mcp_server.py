@@ -49,6 +49,8 @@ class MCPServerContractTests(unittest.TestCase):
                 "confirm_relationship_candidate",
                 "list_feedback",
                 "record_feedback",
+                "get_daily_brief",
+                "record_brief_feedback",
                 "get_memory_card",
                 "update_memory_card",
                 "list_commitments",

@@ -260,6 +260,17 @@ create table if not exists relationship_sources (
     updated_at text not null
 );
 
+-- Optional daily-brief feedback. No copies of messages, names or drafts.
+create table if not exists brief_feedback(
+    id integer primary key autoincrement,
+    owner_id integer not null references people(id) on delete cascade,
+    item_key text not null, action text not null, resume_on text, created_at text not null,
+    task_id integer references commitments(id) on delete cascade,
+    memory_id integer references contact_memories(id) on delete cascade,
+    capture_id integer references captures(id) on delete cascade,
+    check((task_id is not null)+(memory_id is not null)+(capture_id is not null)=1)
+);
+
 create index if not exists idx_people_last_interaction
 on people(last_interaction_at);
 

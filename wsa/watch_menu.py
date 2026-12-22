@@ -13,13 +13,14 @@ class WatchMenu:
         self.log = log
         self.closed = Event()
         self.phase = "starting"
+        self.count = 0
         self.process = None
         if sys.platform == "darwin":
             Thread(target=self._serve, daemon=True).start()
 
     def _serve(self):
         source = Path(__file__).parent / "native" / "macos_watch_menu.swift"
-        binary = BINARY_ROOT / "macos_watch_menu"
+        binary = BINARY_ROOT / "macos_watch_menu_v19"
         try:
             if _needs_build(source, binary):
                 _compile_swift(source, binary)
@@ -35,7 +36,7 @@ class WatchMenu:
                     command = line.strip()
                     if self.closed.is_set():
                         break
-                    if command in {"watch_pause", "watch_resume", "watch_stop"}:
+                    if command in {"watch_pause", "watch_resume", "watch_stop", "open_brief"}:
                         self.on_command(command)
         except (OSError, CaptureError, ValueError, subprocess.SubprocessError):
             self.log("error", "menu unavailable")
@@ -46,13 +47,18 @@ class WatchMenu:
         proc = self.process
         if proc and not self.closed.is_set():
             try:
-                print(self.phase, file=proc.stdin, flush=True)
+                print(f"{self.phase} {self.count}", file=proc.stdin, flush=True)
             except (OSError, ValueError):
                 pass
 
     def update(self, phase):
         if self.phase != phase:
             self.phase = phase
+            self._send()
+
+    def badge(self, count):
+        if self.count != count:
+            self.count = count
             self._send()
 
     def close(self):

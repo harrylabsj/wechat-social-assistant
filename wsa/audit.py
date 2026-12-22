@@ -37,6 +37,7 @@ AUDIT_TABLES = (
     "ocr_reviews",
     "ocr_review_events",
     "contact_feedback",
+    "brief_feedback",
     "relationship_candidates",
     "contact_enrichments",
     "relationship_sources",

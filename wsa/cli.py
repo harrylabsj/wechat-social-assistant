@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import time
 
-from . import commitments, memory_cards, retention, watch_service
+from . import commitments, memory_cards, proactive, retention, watch_service
 from .audit import (
     build_audit_report,
     delete_contact_data,
@@ -188,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ingest error: {exc}", file=sys.stderr)
         return 2
     except (ValueError, OSError, sqlite3.Error) as exc:
-        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task", "memory-card", "screenshots"}:
+        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task", "memory-card", "screenshots", "today", "today-feedback"}:
             raise
         print(f"操作失败。{exc}", file=sys.stderr)
         return 2
@@ -207,6 +207,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     init_cmd = sub.add_parser("init", help="Create the local SQLite database.")
     init_cmd.set_defaults(func=cmd_init)
+
+    today = sub.add_parser("today", help="只读生成今日简报，每位联系人一项，最多三人。")
+    today.set_defaults(func=cmd_today)
+    feedback_today = sub.add_parser("today-feedback", help="调整单条简报建议，不改变任务状态。")
+    feedback_today.add_argument("key")
+    feedback_today.add_argument("action", choices=proactive.ACTIONS)
+    feedback_today.add_argument("--yes",action="store_true")
+    feedback_today.set_defaults(func=cmd_today)
 
     memory = sub.add_parser("memory-card", help="查看私聊联系人的长期记忆卡片。")
     memory.add_argument("name")
@@ -682,6 +690,16 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_init(args: argparse.Namespace) -> int:
     init_db(args.db)
     print(f"initialized {args.db} schema={schema_version(args.db)}")
+    return 0
+
+
+def cmd_today(args):
+    if args.command == "today":
+        result = proactive.daily(args.db)
+    else:
+        result = proactive.respond(args.db,key=args.key,action=args.action,
+                                   confirmed=args.yes,confirmation_text=proactive.CONFIRM)
+    print(json.dumps(result,ensure_ascii=False,indent=2))
     return 0
 
 
