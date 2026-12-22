@@ -16,6 +16,7 @@ ENRICHMENT_FIELDS: tuple[tuple[str, str], ...] = (
     ("tags", "标签"),
     ("notes", "备注"),
     ("next_followup", "下次跟进"),
+    ("priority", "重要程度"),
 )
 FIELD_BY_LABEL = {label: key for key, label in ENRICHMENT_FIELDS}
 LABEL_BY_FIELD = dict(ENRICHMENT_FIELDS)
@@ -53,7 +54,19 @@ def record_contact_enrichment(
     timestamp = imported_at or now_iso()
     payload = json.dumps(normalized_fields, ensure_ascii=False, sort_keys=True)
     with connect(db_path) as conn:
+        conn.execute("begin immediate")
         _ensure_person(conn, name, timestamp)
+        # Imports may refresh background facts, never overwrite a WorkBuddy edit.
+        current = conn.execute("select fields_json from contact_enrichments where person_name=?",(name,)).fetchone()
+        if current:
+            existing = json.loads(current[0])
+            for event in conn.execute("select after_json from contact_profile_events where person_name=?", (name,)):
+                for field in json.loads(event[0]):
+                    if field in existing:
+                        normalized_fields[field] = existing[field]
+                    else:
+                        normalized_fields.pop(field, None)
+            payload = json.dumps(normalized_fields, ensure_ascii=False, sort_keys=True)
         conn.execute(
             """
             insert into contact_enrichments

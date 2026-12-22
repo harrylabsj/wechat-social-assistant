@@ -14,7 +14,7 @@ def build(output):
     files.update(skill + "/SKILL.md" for skill in meta["skills"])
     base = "skills/wsa-runtime/"
     files.add(base + "references/commands.md")
-    files.update(base + "scripts/" + x for x in ("setup.sh", "run.sh", "run.ps1", "bridge.py"))
+    files.update(base + "scripts/" + x for x in ("setup.sh", "run.sh", "run.ps1", "bridge.py", "desk.py", "desk.html"))
     sources = {Path(name).as_posix(): EXPERT / name for name in files}
     runtime = base + "scripts/runtime/"
     sources[runtime + "LICENSE"] = ROOT / "LICENSE"

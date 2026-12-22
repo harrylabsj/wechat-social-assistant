@@ -1,0 +1,172 @@
+"""Read-only WorkBuddy workspace, scoped to the expert's existing private directory."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+IDLE = 3600
+
+
+class Desk(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, db):
+        self.db = db
+        self.key = secrets.token_urlsafe(24)
+        self.last = time.monotonic()
+        self.names = {}
+        self.identifier = secrets.token_hex(16)
+        self.html = (HERE / "desk.html").read_text(encoding="utf-8")
+        super().__init__(("127.0.0.1", 0), Handler)
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server_port}/contacts"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(8)
+
+    def send(self, status, data, html=False):
+        body = (data if html else json.dumps(data, ensure_ascii=False)).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ("text/html" if html else "application/json")+"; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; script-src 'nonce-{self.server.key}'; style-src 'nonce-{self.server.key}'; "
+                         "connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def reject(self):
+        self.send(405, {"error":"工作台只读，请在对话中修改。"})
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = reject
+
+    def do_GET(self):
+        from wsa.contact_directory import read_directory
+        srv = self.server
+        host = f"127.0.0.1:{srv.server_port}"
+        if self.headers.get_all("Host") != [host] or self.headers.get("Origin", "http://"+host) != "http://"+host:
+            return self.send(403, {})
+        if self.path == "/contacts":
+            srv.last = time.monotonic()
+            return self.send(200, srv.html.replace("__NONCE__", srv.key), True)
+        if self.path == "/ready":
+            return self.send(200, {"id":srv.identifier})
+        if (self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                or not secrets.compare_digest(self.headers.get("X-WSA-Desk","").encode(),srv.key.encode())):
+            return self.send(403, {})
+        try:
+            if self.path == "/directory":
+                data = read_directory(srv.db)
+                crm = data["crm"]
+                # The landing page has no private transcript, note or evidence payload.
+                names = {}
+                existing = {name:ref for ref,name in srv.names.items()}
+                for card in crm["contacts"]:
+                    ref = existing.get(card["name"]) or secrets.token_hex(12)
+                    names[ref] = card["name"]
+                    card["ref"] = ref
+                    for field in ("timeline","notes","tasks","next_action","context","next_followup"):
+                        card.pop(field,None)
+                for task in crm["tasks"]:
+                    task.pop("evidence",None)
+                srv.names = names
+                result = dict(crm=crm, generated_at=data["generated_at"])
+            elif self.path.startswith("/person/") and self.path[8:] in srv.names:
+                result = read_directory(srv.db,name=srv.names[self.path[8:]])
+                if not result.get("contact"):
+                    return self.send(404, {})
+            else:
+                return self.send(404, {})
+            srv.last = time.monotonic()
+            self.send(200,result)
+        except (ValueError, OSError, sqlite3.Error, RuntimeError):
+            return self.send(503, {"error":"读取失败，请在对话中检查微信助手绑定。"})
+
+
+def _running(state):
+    try:
+        obj=json.loads(state.read_text())
+        port=obj["port"]
+        if type(port) is not int or not 1024<=port<=65535:
+            return None
+        client=http.client.HTTPConnection("127.0.0.1",port,timeout=1)
+        try:
+            client.request("GET","/ready")
+            response=client.getresponse()
+            if response.status==200 and json.loads(response.read(512))["id"]==obj["id"]:
+                return f"http://127.0.0.1:{port}/contacts"
+        finally:
+            client.close()
+    except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+        return None
+
+
+def state_path(db):
+    import hashlib
+    key=hashlib.sha256(str(HERE).encode()+(HERE/"desk.html").read_bytes()
+                       +Path(__file__).read_bytes()+str(db).encode()).hexdigest()[:16]
+    state=db.parent/f".desk-{key}.json"
+    return state
+
+
+def launch(db):
+    state = state_path(db)
+    if state.is_symlink():
+        raise ValueError("工作台状态文件异常。")
+    url=_running(state)
+    if not url:
+        opts = ({"creationflags":subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+                if os.name=="nt" else {"start_new_session":True})
+        process=subprocess.Popen([sys.executable,"-I","-B","-S",str(HERE/"bridge.py"),"--desk-service"],
+                                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                 cwd=HERE,**opts)
+        for _ in range(80):
+            time.sleep(.1)
+            url=_running(state)
+            if url or process.poll() is not None:
+                break
+        if not url:
+            raise RuntimeError("工作台未就绪。")
+    return dict(url=url,read_only=True,idle_minutes=IDLE//60)
+
+
+def serve(db):
+    import hashlib
+    os.umask(0o077)
+    key=hashlib.sha256(str(HERE).encode()+(HERE/"desk.html").read_bytes()
+                       +Path(__file__).read_bytes()+str(db).encode()).hexdigest()[:16]
+    state=db.parent/f".desk-{key}.json"
+    with Desk(db) as srv:
+        srv.timeout=2
+        with tempfile.NamedTemporaryFile(dir=db.parent,delete=False,mode="w") as fp:
+            json.dump(dict(port=srv.server_port,id=srv.identifier),fp)
+        os.replace(fp.name,state)
+        try:
+            while time.monotonic()-srv.last < IDLE:
+                srv.handle_request()
+        finally:
+            if state.exists() and json.loads(state.read_text()).get("id")==srv.identifier:
+                state.unlink()

@@ -1,0 +1,107 @@
+import _env_guard  # noqa: F401
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from wsa import crm, commitments, workbuddy
+from wsa.contact_directory import read_directory
+from wsa.enrichment import record_contact_enrichment, list_contact_enrichments
+from wsa.store import ingest_capture, connect
+
+
+class CRMTests(unittest.TestCase):
+    def setUp(self):
+        self.db = Path(self.enterContext(TemporaryDirectory())).resolve()/"social.db"
+        self.add("张三","张三：合作项目的报价有变动。\n我：我明天提交合同")
+        self.add("李四","李四：麻烦你周五之前把发票发给我")
+        self.add("项目群（2）","请你发送群内材料")
+
+    def add(self,name,text):
+        ingest_capture(self.db,raw_text=text,source="manual",contact_hint=name,
+                       message_at="2026-12-21T16:30:00+08:00")
+
+    def call(self,op,**data):
+        return workbuddy.call(self.db,op,data)
+
+    def read(self,name="张三",**args):
+        return self.call("get_contact_profile",name=name,**args)
+
+    def patch(self,name="张三",**attrs):
+        return dict(name=name,version=self.read(name)["version"],**attrs)
+
+    def save(self,*changes):
+        return self.call("update_contact_profiles",changes=list(changes),
+                         confirmed=True,confirmation_text=crm.CONFIRM)
+
+    def test_partial_updates_batch_history_and_import(self):
+        record_contact_enrichment(self.db,person_name="张三",fields={"company":"测试公司"})
+        self.save(self.patch(category="合作伙伴",add_tags=["AI","ai","报价"],notes="初识"),
+                  self.patch("李四",category="客户",tags=["报价"],priority="重要"))
+        self.save(self.patch(remove_tags=["AI"],add_tags=["项目"],append_notes="待复核"))
+        d=self.read(history=True)
+        self.assertEqual(d["tags"],["报价","项目"])
+        self.assertEqual(d["fields"]["notes"],"初识\n待复核")
+        self.assertEqual(d["fields"]["category"],"合作伙伴")
+        self.assertEqual(d["fields"]["company"],"测试公司")
+        self.assertEqual(d["history"][0]["before"]["notes"],"初识")
+        self.assertEqual(self.call("query_crm",view="tags")["items"][0]["count"],2)
+        self.assertEqual(self.call("query_crm",category="客户",tag="报价")["total"],1)
+        self.assertEqual(self.call("query_crm",view="categories")["total"],2)
+        self.save(self.patch(notes=""))
+        record_contact_enrichment(self.db,person_name="张三",fields={"category":"覆盖","notes":"旧备注","role":"运营"})
+        self.assertEqual(self.read()["fields"]["notes"],"")
+        self.assertEqual(self.read()["fields"]["category"],"合作伙伴")
+        self.assertEqual(self.read()["fields"]["role"],"运营")
+        self.assertEqual(self.read()["tags"],["报价","项目"])
+
+    def test_conflict_rolls_back_entire_batch(self):
+        stale=self.patch(category="客户")
+        self.save(self.patch(notes="来自会面"))
+        with self.assertRaises(ValueError):
+            self.save(self.patch("李四",notes="不能部分提交"),stale)
+        self.assertEqual(self.read("李四")["fields"]["notes"],"")
+        for change in (dict(name="项目群（2）",version="fake",category="客户"),
+                       self.patch(tags=["单一,标签"]),self.patch(priority="A"),
+                       self.patch(notes="x",append_notes="y"), self.patch(bad_key="a")):
+            with self.assertRaises(ValueError):
+                self.save(change)
+        with self.assertRaises(ValueError):
+            self.call("update_contact_profiles",changes=[self.patch(tags=["客户"])])
+        with self.assertRaises(ValueError):
+            self.read("项目群（2）")
+
+    def test_suggestion_never_writes_or_overrides(self):
+        self.assertIn("合作伙伴",[x["value"] for x in self.read(suggest=True)["suggestions"]])
+        self.assertEqual(list_contact_enrichments(self.db),[])
+        self.save(self.patch(category="朋友"))
+        self.assertFalse(any(x["field"]=="category" for x in self.read(suggest=True)["suggestions"]))
+        self.assertEqual(self.call("query_crm",incomplete=True)["total"],2)
+
+    def test_candidates_and_lifecycle(self):
+        result=self.call("query_crm",view="tasks")
+        self.assertEqual(result["total"],2)
+        self.assertEqual({x["name"] for x in result["items"]},{"张三","李四"})
+        for item in result["items"]:
+            self.assertEqual((item["status"],item["actor"],item["suggested_actor"]),("candidate","unknown","me"))
+        item=self.read()["tasks"][0]
+        self.assertEqual(item["due"],"2026-12-22")
+        self.call("update_commitment",action="confirm",actor="me",task_id=item["task_id"],
+                  revision=item["revision"],confirmed=True,confirmation_text=commitments.CONFIRMATION)
+        self.assertEqual(self.call("query_crm",view="tasks",status="open",actor="me")["total"],1)
+        self.assertEqual(self.call("scan_crm_tasks",confirmed=True,confirmation_text="extract private tasks")["added"],0)
+        self.assertEqual(read_directory(self.db,name="张三")["contact"]["open_count"],1)
+        self.call("update_commitment",action="complete",task_id=item["task_id"],revision=1,
+                  confirmed=True,confirmation_text=commitments.CONFIRMATION)
+        self.assertEqual(self.call("query_crm",view="tasks",status="done")["total"],1)
+
+    def test_negative_and_appointment(self):
+        for t in ("请查收已发送的发票","不用提交材料","麻烦你取消会议","你明天能否参加会议？","昨天开完会了","请问能帮忙吗？"):
+            self.assertFalse(list(commitments.requests(t)))
+        self.assertEqual(list(commitments.requests("明天上午十点开会")),["明天上午十点开会"])
+
+    def test_history_cascades(self):
+        self.save(self.patch(category="朋友"))
+        with connect(self.db) as conn:
+            conn.execute("delete from contact_enrichments where person_name='张三'")
+            self.assertEqual(conn.execute("select count(*) from contact_profile_events").fetchone()[0],0)

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from . import direct, proactive
+from . import direct, proactive, crm
 from .privacy import redact_text
 from .timefmt import parse_datetime
 from .web import _crm_content_noise, _crm_enrichment_map, _crm_noise_name, load_local_noise_terms
@@ -54,11 +54,75 @@ def _eligible(conn, path):
             yield row
 
 
-def _directory(conn, path, now, limit):
+def _message_text(body, title):
+    """Keep short replies and multi-line bubbles, but exclude interface text."""
+    lines = []
+    for raw in body.splitlines():
+        line = raw.strip()
+        if (not line or line == title or _crm_content_noise(line) or CLOCK.fullmatch(normalized(line))
+                or re.search(r'^(?:我是|我通过|来自|通过|你通过|对方通过|你已添加).{0,15}群|群聊[“「【"]|群公告|群成员', line)
+                or re.search(r'微信电脑版|微信网页版|^发送$|^搜索$|长按触控板|^语音输入$', line)):
+            continue
+        lines.append(line)
+    return redact_text("\n".join(lines))
+
+
+def _conversation(conn, groups):
+    """Keep capture order and, within each frame, top-to-bottom bubble order."""
+    from .timeline import frames, Stream
+    by_id = {r["cid"]: r for rows in groups.values() for r in rows}
+    stream = Stream()
+    seen_frames = set()
+    messages = defaultdict(list)
+
+    def append(row, text, direction, *, anchor=None, inferred=False):
+        body = _message_text(text, row["title"])
+        if not body:
+            return
+        speaker = {"incoming": row["title"], "outgoing": "我", "unknown": "发送者待确认"}[direction]
+        messages[row["cid"]].append(dict(
+            captured_at=row["captured_at"], source_chat=row["title"], speaker=speaker,
+            direction=direction, inferred=inferred, summary=body,
+            time_anchor=anchor[0] if anchor else None, time_basis=anchor[1] if anchor else "unknown",
+        ))
+
+    for cid, owner, _, at, batch in frames(conn):
+        if cid not in by_id or not batch:
+            continue
+        seen_frames.add(cid)
+        overlap = stream.add(owner, at, batch)
+        for index, bubble in enumerate(batch):
+            if index not in overlap:
+                append(by_id[cid], bubble.body, bubble.direction, anchor=bubble.anchor, inferred=True)
+
+    for cid, row in by_id.items():
+        if cid in seen_frames:
+            continue
+        # No usable geometry (manual entries, reviewed text, legacy records).
+        # Never infer authorship from a pronoun or the owner of a capture.
+        for line in row["body"].splitlines():
+            direction = "unknown"
+            if row["source"] in ("manual", "dashboard-text"):
+                match = re.match(r"^\s*(我|" + re.escape(row["title"]) + r")\s*[:：]\s*(.+)$", line)
+                if match:
+                    direction = "outgoing" if match[1] == "我" else "incoming"
+                    line = match[2]
+            append(row, line, direction)
+    return messages
+
+
+def _directory(conn, path, now, requested):
     groups = defaultdict(list)
     for row in _eligible(conn, path):
         groups[row["display_name"]].append(row)
+    if requested is not None:
+        groups = {requested: groups[requested]} if requested in groups else {}
+    messages = _conversation(conn, groups) if groups else {}
     metadata = _crm_enrichment_map(conn)
+    tasks = crm.task_view(conn, groups, messages, now.date().isoformat())
+    by_name = defaultdict(list)
+    for task in tasks:
+        by_name[task["name"]].append(task)
     # Only WSA's private evidence may influence recommendations. Do not use
     # scores or summaries computed over the mixed legacy people directory.
     actions = {r["name"]: r for r in proactive._brief(conn, now)["items"]}
@@ -68,12 +132,11 @@ def _directory(conn, path, now, limit):
         ids = {r["cid"] for r in rows}
         count += len(ids)
         manual = any(r["source"] in ("manual", "dashboard-text") for r in rows)
-        timeline = []
-        for r in rows[:limit]:
-            summary = _summary(r["body"], r["title"])
-            timeline.append(dict(captured_at=r["captured_at"], source_chat=r["title"],
-                                 source="手动录入" if r["source"] in ("manual","dashboard-text") else "私聊采集",
-                                 summary=summary))
+        timeline = [ev for row in reversed(rows) for ev in messages[row["cid"]]]
+        preview = _summary(rows[0]["body"], rows[0]["title"])
+        total = len(timeline)
+        if requested is None:
+            timeline = [dict(ev, summary=ev["summary"][:160]) for ev in timeline[-12:]]
         times = [parse_datetime(r["interaction_at"]) for r in rows if r["interaction_at"]]
         last = max(times, default=None)
         active += int(last is not None and now-timedelta(days=7) <= last <= now)
@@ -83,16 +146,22 @@ def _directory(conn, path, now, limit):
             next_action = dict(action=action["action"],why=action["reason"],draft=action["draft"])
             followups += 1
         fields = metadata.get(name, {})
+        linked_tasks = by_name[name]
+        tag_list = crm.tags(fields.get("tags",""))
         cards.append(dict(name=name, kind="direct", is_valid_contact=True,
+                          tag_list=[redact_text(t) for t in tag_list], tasks=linked_tasks,
+                          missing_fields=[k for k in ("category","tags","notes") if not fields.get(k,"").strip()],
+                          open_count=sum(t["status"]=="open" for t in linked_tasks),
+                          candidate_count=sum(t["status"]=="candidate" for t in linked_tasks),
                           contact_status="manual_entry" if manual else "direct_evidence",
                           kind_label="手动录入" if manual else "私聊识别",
                           last_seen_at=rows[0]["captured_at"], last_interaction_at=last.isoformat() if last else None,
-                          interaction_count=len(ids), summary=timeline[0]["summary"], timeline=timeline,
+                          interaction_count=len(ids), summary=preview, timeline=timeline, message_count=total,
                           next_action=next_action, source_chats=list(dict.fromkeys(r["title"] for r in rows)),
-                          **{field: redact_text(fields.get(field,"")) for field in ("category","tags","notes")}))
+                          **{field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}))
     stats = dict(contacts=len(cards), interactions=count, captures=count, active_7d=active, followups=followups)
     return dict(policy=POLICY, generated_at=now.isoformat(timespec="seconds"),
-                crm=dict(stats=stats, contacts=cards), overview=dict(counts=dict(contacts=len(cards),captures=count)),
+                crm=dict(stats=stats, contacts=cards, tasks=tasks, **crm.dimensions(cards)), overview=dict(counts=dict(contacts=len(cards),captures=count)),
                 outreach=[])
 
 
@@ -105,7 +174,7 @@ def read_directory(db, *, name=None):
             conn.row_factory = sqlite3.Row
             conn.execute("pragma query_only=on")
             conn.execute("begin")
-            result = _directory(conn, path, datetime.now().astimezone(), 30 if name is not None else 12)
+            result = _directory(conn, path, datetime.now().astimezone(), name)
     finally:
         direct.ACTIVE.reset(token)
     if name is None:

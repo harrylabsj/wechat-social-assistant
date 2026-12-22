@@ -11,7 +11,7 @@ from .library import Library
 from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
-OPERATIONS = (*SHARED, "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
+OPERATIONS = (*SHARED, "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
               "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
               "add_transcript", "feedback")
 WRITER = "workbuddy-writer"
@@ -177,7 +177,17 @@ def _dispatch(db, operation, args):
     if {"db_path","db","agent","agent_id","requester","url","command","path"}.intersection(data):
         raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
     direct.guard(db, operation, data)
-    if operation == "recent_messages":
+    if operation in ("query_crm","get_contact_profile","update_contact_profiles","scan_crm_tasks"):
+        from . import crm
+        if operation == "scan_crm_tasks":
+            _confirm(data,"extract private tasks")
+            if data:
+                raise ValueError("扫描不接受额外参数。")
+            result=crm.scan(db)
+        else:
+            result={"query_crm":crm.query, "get_contact_profile":crm.get,
+                    "update_contact_profiles":crm.update}[operation](db,data)
+    elif operation == "recent_messages":
         from .timeline import recent
         result = recent(db,data)
     elif operation in ("search_messages","search_contacts","search_transcripts"):

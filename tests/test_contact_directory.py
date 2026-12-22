@@ -77,3 +77,32 @@ class ContactDirectoryTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             read_directory(missing)
         self.assertFalse(missing.exists())
+
+    def test_message_timeline_is_ordered_labeled_and_deduplicated(self):
+        rows = [OCRObservation(t,1,x,y,width,.018) for t,x,y,width in [
+            ("搜索",.05,.96,.04),("张三",.25,.96,.06),("侧栏测试",.06,.8,.1),
+            ("昨天 10:15",.6,.85,.06),("第一行",.31,.71,.08),("同一气泡换行",.31,.69,.12),
+            ("好的",.88,.59,.06),("收到",.31,.45,.07)]]
+        for i in (0,1):
+            ingest_capture(self.db,raw_text="\n".join(r.text for r in rows),observations=rows,
+                           source="workbuddy-watch",captured_at=f"2026-12-22T11:00:0{i}+08:00",
+                           interaction_at=None,distinct=True)
+        contact = read_directory(self.db,name="张三")["contact"]
+        self.assertEqual(contact["interaction_count"],2)
+        self.assertEqual(contact["message_count"],3)
+        events=contact["timeline"]
+        self.assertEqual([e["speaker"] for e in events],["张三","我","张三"])
+        self.assertEqual([e["direction"] for e in events],["incoming","outgoing","incoming"])
+        self.assertEqual([e["summary"] for e in events],["第一行\n同一气泡换行","好的","收到"])
+        self.assertTrue(all(e["inferred"] for e in events))
+        self.assertTrue(events[0]["time_anchor"].startswith("2026-12-21T10:15"))
+        self.assertNotIn("侧栏测试",str(events))
+
+    def test_manual_speaker_unknown_and_long_text(self):
+        body="我：可以\n张三：好\n未署名记录 13811112222\n" + "长句"*120
+        ingest_capture(self.db,raw_text=body,source="manual",contact_hint="张三")
+        events=read_directory(self.db,name="张三")["contact"]["timeline"]
+        self.assertEqual([e["speaker"] for e in events],["我","张三","发送者待确认","发送者待确认"])
+        self.assertNotIn("13811112222",str(events))
+        self.assertEqual(events[-1]["summary"],"长句"*120)
+        self.assertTrue(all(not e["inferred"] for e in events))

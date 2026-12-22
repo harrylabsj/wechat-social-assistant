@@ -1,6 +1,6 @@
 ---
 name: wsa-runtime
-description: 供海纳在 WorkBuddy 内检查并调用本专家内置的微信助手服务。适用于一切本地资料、状态和写入操作。
+description: 供海纳在 WorkBuddy 内检查并调用本专家内置的微信助手服务。可打开人脉工作台，适用于一切本地资料、状态和写入操作。
 ---
 
 # 本机服务
@@ -27,3 +27,11 @@ printf '%s' '{"query":"方案"}' | bash scripts/run.sh search_transcripts -
 ```
 
 UNKNOWN_OPERATION 或 INVALID_ARGUMENT 先查命令与参数，只读查询可纠正后重试。BINDING_ERROR 才核对主库绑定，PERMISSION_DENIED 表示访问被拒绝，DATABASE_ERROR 先检查库状态。不能根据一次参数错误断言权限不足或没有记录。写入结果不确定时先回读，不自动重放。
+
+## 打开人脉工作台
+
+当用户说“打开人脉工作台”“人脉看板”“打开 CRM”时，优先在当前 WorkBuddy 会话右侧展示本机的只读工作台。通过本专家 wsa-runtime 技能目录的 `bash scripts/run.sh open_workbench` 无参调用。未就绪先按初始化约定处理。
+
+成功后只使用本次 data.url（必须是 http://127.0.0.1:数字端口/contacts），使用 WorkBuddy 内置浏览器在右侧面板打开。不要用系统浏览器、shell open、外部网站或发布功能。不要把页面的联系人、聊天或待办抄进回复。看到加载结果才说已打开。若宿主未提供内置浏览器控制，给出可点击的本机链接“打开人脉工作台”，提醒在 WorkBuddy 右侧浏览器打开。不要在会话里替用户启用浏览器权限。
+
+只能在工作台浏览、筛选、搜索和刷新。修改仍由当前专家对话执行，写入后提示点击刷新。链接只在本机有效，闲置约 60 分钟自动关闭，再次打开重新调用。不得将链接分享、同步或发布到外部平台。

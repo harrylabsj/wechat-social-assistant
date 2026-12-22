@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>人脉工作台 · 微信人脉助手</title>
+<style nonce="__NONCE__">
+:root{color-scheme:light;--ink:#222c29;--sub:#626c68;--teal:#146c5a;--edge:#e0e6e2;--tint:#e4f3ed;--rust:#9b421a;--paper:#f6f8f6;font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper)}
+*{box-sizing:border-box}body,h1,h2,h3,p,ol,dl,dd{margin:0}button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer;border:1px solid var(--edge);border-radius:9px;background:white;padding:6px 11px}
+button:hover,button[aria-pressed=true]{background:var(--tint);color:var(--teal);border-color:#b3d5c8}
+:focus-visible{outline:3px solid #57b89c;outline-offset:2px}button:disabled{opacity:.6;cursor:wait}
+main{max-width:1360px;margin:auto;padding:clamp(13px,3vw,34px)}header,.line,.tools,nav,.chips{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+header,.line{justify-content:space-between}header{margin:0 0 18px}h1{font-size:22px;letter-spacing:.03em;display:flex;align-items:center;gap:9px}
+h1:before{content:"";width:10px;height:23px;border-radius:4px;background:var(--teal)}h2{font-size:19px}h3{font-size:15px;margin:0 0 10px}
+small,.muted,time{color:var(--sub);font-size:12px}.pill{padding:2px 8px;border-radius:6px;background:#eff2f0;color:#4d5a55;font-size:12px;overflow-wrap:anywhere}
+.good{color:var(--teal);background:var(--tint)}.warn{color:var(--rust);background:#fff0e5}
+#metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:15px}
+.metric{padding:12px 16px;border-radius:12px;background:white;border:1px solid var(--edge)}
+.metric b{display:block;font-size:26px;line-height:1.3;font-weight:600;font-variant-numeric:tabular-nums}
+.metric:first-child b{color:var(--teal)}.metric:last-child b{color:var(--rust)}
+#panes{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(310px,1fr);gap:14px;align-items:start}
+.panel{background:white;border:1px solid var(--edge);border-radius:15px;min-width:0;overflow-wrap:anywhere}
+#browse{padding:0 16px 8px}nav{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--edge);gap:0}
+nav button,nav button[aria-pressed=true]{border:0;border-radius:0;border-bottom:3px solid transparent;padding:14px 0 11px;background:none;font-weight:600;color:var(--sub)}
+nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
+#search{width:100%;background:var(--paper);padding:10px 12px;border-radius:9px;border:1px solid var(--edge);margin:14px 0 10px}
+#filters{margin-bottom:8px}#filters button,#filters select{font-size:13px;max-width:100%}
+#results{margin-top:5px}.entry{display:flex;width:100%;gap:12px;align-items:flex-start;text-align:left;padding:15px 6px;border:0;border-top:1px solid var(--edge);border-radius:0}
+.entry:hover,.entry.current{background:#f2f8f5}.entry.current{box-shadow:inset 3px 0 var(--teal)}
+.avatar{display:grid;place-items:center;background:var(--tint);color:var(--teal);height:36px;width:36px;border-radius:50%;font-weight:600;flex-shrink:0}
+.copy{min-width:0;flex:1;display:grid;gap:6px}.copy b{font-size:15px}.preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--sub)}
+.arrow{color:var(--teal);font-size:20px}.empty{padding:36px 10px;text-align:center;color:var(--sub)}
+#detail{padding:18px;position:sticky;top:12px;max-height:calc(100dvh - 24px);overflow:auto}
+#detail section{border-top:1px solid var(--edge);padding-top:16px;margin-top:16px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:8px 14px}dt{color:var(--sub)}dd,.msg p{white-space:pre-wrap;overflow-wrap:anywhere}
+.task{display:grid;gap:6px;padding:12px 0}.task+.task{border-top:1px solid var(--edge)}
+.msg{display:flex;flex-direction:column;align-items:flex-start;margin:13px 0;gap:4px}
+.msg p{border-radius:3px 12px 12px 12px;background:#f1f3f1;max-width:92%;padding:8px 11px}
+.msg strong{font-size:13px;color:var(--sub)}.outgoing{align-items:flex-end}.outgoing p{background:var(--tint);border-radius:12px 3px 12px 12px}.outgoing strong{color:var(--teal)}
+.unknown{align-items:center}.unknown strong{color:var(--rust)}.msg time{align-self:center;margin-bottom:5px}
+footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#error{color:var(--rust)}
+[hidden]{display:none!important}
+@media(max-width:760px){#panes{display:block}#detail{display:none;position:static;max-height:none}main.focus #detail{display:block}main.focus #browse,main.focus #metrics{display:none}#metrics{gap:6px}.metric{padding:9px 8px}.metric b{font-size:21px}.metric small{font-size:11px}h1{font-size:19px}header{margin-bottom:12px}#browse{padding:0 10px}#search{font-size:16px}.entry{gap:9px}.avatar{width:30px;height:30px}#detail{padding:14px}}
+@media(max-width:385px){#metrics{grid-template-columns:repeat(2,1fr)}}
+</style></head>
+<body><main id="app">
+<header><div><h1>人脉工作台</h1><small id="stamp">正在读取微信人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="refresh">刷新</button></div></header>
+<p id="error" role="alert"></p>
+<div id="metrics"></div>
+<div id="panes"><section class="panel" id="browse"><nav aria-label="人脉视图" id="tabs"></nav>
+<input id="search" type="search" autocomplete="off" placeholder="搜索姓名、公司、标签或待办" aria-label="搜索当前视图">
+<div id="filters" class="tools"></div><small id="count" aria-live="polite"></small><div id="results"></div></section>
+<aside class="panel" id="detail" aria-label="联系人详情"></aside></div>
+<footer>仅展示有效私聊。修改档案、确认或完成待办，请回到微信人脉助手对话。</footer>
+</main>
+<script nonce="__NONCE__">
+"use strict";
+const nonce=document.currentScript.nonce, $=id=>document.getElementById(id);
+const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办"};
+const states={all:"全部状态",candidate:"待确认",open:"进行中",overdue:"已逾期",today:"今天到期",done:"已完成",ignored:"已忽略"};
+const actors={all:"全部责任人",me:"我负责",other:"等对方",unknown:"责任人待确认"};
+let crm,view="contacts",bucket=null,statusKey="all",actor="all",missing=false,current="",serial=0;
+const people=new Map();
+function el(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n}
+function pill(s,cls=""){return el("span",s,"pill "+cls)}
+function button(s,fn,pressed){let b=el("button",s);b.type="button";b.onclick=fn;if(pressed!==undefined)b.setAttribute("aria-pressed",String(pressed));return b}
+function time(s){return s?new Date(s).toLocaleString("zh-CN",{hour12:false}):"—"}
+function empty(s){return el("p",s,"empty")}
+async function load(path){const r=await fetch(path,{headers:{"X-WSA-Desk":nonce},cache:"no-store"});if(!r.ok)throw Error("工作台暂不可用，请在对话中重新打开。");return r.json()}
+function select(items,value,title,change){
+ let n=el("select");n.setAttribute("aria-label",title);
+ for(const [k,v] of Object.entries(items)){n.add(new Option(v,k))}n.value=value;n.onchange=()=>{change(n.value);renderList()};return n
+}
+function resetDetail(){serial++;current="";$("app").classList.remove("focus");$("detail").replaceChildren(empty("选择联系人，查看档案、待办和谈话时间线"))}
+function renderNav(){
+ const tabs=$("tabs"),f=$("filters");tabs.replaceChildren();f.replaceChildren();
+ for(const [k,v] of Object.entries(views))tabs.append(button(v,()=>{view=k;bucket=null;missing=false;actor=statusKey="all";$("search").value="";resetDetail();renderNav();renderList()},view===k));
+ if(view==="contacts")f.append(button("资料待补全",()=>{missing=!missing;renderNav();renderList()},missing));
+ else if(view==="tasks")f.append(select(states,statusKey,"待办状态",v=>statusKey=v),select(actors,actor,"责任人",v=>actor=v));
+ else{
+  f.append(button("全部",()=>{bucket=null;renderNav();renderList()},bucket===null));
+  for(const group of crm[view])f.append(button(group.label+" · "+group.count+" 人",()=>{bucket=group;renderNav();renderList()},bucket===group))
+ }
+}
+function taskInfo(t){
+ const n=el("div",null,"task"), tags=el("div",null,"chips");
+ tags.append(pill(states[t.stage],t.stage==="overdue"||t.stage==="candidate"?"warn":"good"),pill(actors[t.actor]));
+ n.append(tags,el("b",t.title),el("small",(t.due?"截止 "+t.due:"未定期限")+" · 采集于 "+time(t.captured_at)));
+ if(t.evidence&&t.evidence!==t.title)n.append(el("p",t.evidence,"muted"));return n
+}
+function renderList(){
+ if(!crm)return;
+ const root=$("results"),q=$("search").value.trim().toLowerCase(),tasks=view==="tasks";root.replaceChildren();
+ const matches=(tasks?crm.tasks:crm.contacts).filter(r=>{
+  if(tasks)return (actor==="all"||r.actor===actor)&&(statusKey==="all"||r.status===statusKey||r.stage===statusKey)&&[r.name,r.title].join(" ").toLowerCase().includes(q);
+  return (!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.company,r.category,r.tags,r.role,r.summary,...crm.tasks.filter(t=>t.name===r.name).map(t=>t.title)].join(" ").toLowerCase().includes(q)
+ });
+ $("count").textContent="共 "+matches.length+(tasks?" 项":" 位");
+ if(!matches.length)root.append(empty(q?"没有匹配结果":"当前条件下暂无记录"));
+ for(const row of matches){
+  const b=button("",()=>detail(row.name)), info=el("span",null,"copy");
+  b.className="entry"+(current===row.name?" current":"");
+  if(!tasks)b.append(el("span",Array.from(row.name)[0],"avatar"));
+  info.append(el("b",row.name));
+  if(tasks)info.append(taskInfo(row));
+  else{
+   const pills=el("span",null,"chips");pills.append(pill(row.category||"未分类","good"));
+   for(const t of row.tag_list)pills.append(pill("#"+t));
+   if(row.priority)pills.append(pill(row.priority));
+   if(row.open_count)pills.append(pill(row.open_count+" 项进行中","good"));
+   if(row.candidate_count)pills.append(pill(row.candidate_count+" 项待确认","warn"));
+   info.append(pills,el("span",row.summary,"preview"),el("small","最近采集 "+time(row.last_seen_at)))
+  }
+  b.append(info,el("span","›","arrow"));root.append(b)
+ }
+}
+function section(s){const n=el("section");n.append(el("h3",s));return n}
+async function detail(name){
+ const person=people.get(name);if(!person)return;
+ const job=++serial;current=name;const root=$("detail");$("app").classList.add("focus");renderList();
+ const back=button("返回列表",()=>{resetDetail();renderList();$("search").focus()});
+ const head=el("div",null,"line");head.append(el("h2",name),back);root.replaceChildren(head,empty("正在读取档案…"));root.scrollTop=0;
+ if(innerWidth<=760)window.scrollTo(0,0);
+ try{
+  const {contact:c}=await load("/person/"+person.ref);
+  if(job!==serial)return;
+  if(!c||c.name!==name||c.is_valid_contact!==true)throw Error("记录已变化，请刷新。");
+  root.replaceChildren(head);
+  const profile=section("联系人档案"),dl=el("dl");
+  for(const [key,label] of Object.entries({category:"分类",tags:"标签",priority:"重要程度",company:"公司",role:"职务",context:"认识渠道",next_followup:"下次跟进",notes:"备注"})){
+   if(!c[key]&&!["category","tags","notes"].includes(key))continue;
+   dl.append(el("dt",label),el("dd",c[key]||"尚未填写"))
+  }
+  profile.append(dl);root.append(profile);
+  const tasks=section("关联待办 · "+c.tasks.length+" 项");
+  if(!c.tasks.length)tasks.append(el("small","暂无关联待办"));
+  c.tasks.forEach(t=>tasks.append(taskInfo(t)));root.append(tasks);
+  const conv=section("谈话时间线 · "+c.timeline.length+" 条");
+  conv.append(el("small","按气泡位置推断发送者，界面时间标记仅供参考。"));
+  const stream=el("ol");let prev;
+  for(const m of c.timeline){
+   const side=["outgoing","incoming"].includes(m.direction)?m.direction:"unknown",li=el("li",null,"msg "+side);
+   if(!prev||m.captured_at!==prev.captured_at)li.append(el("time","采集于 "+time(m.captured_at)));
+   if(m.time_anchor&&m.time_anchor!==prev?.time_anchor)li.append(el("time","时间标记 · "+time(m.time_anchor)));
+   li.append(el("strong",m.speaker),el("p",m.summary));stream.append(li);prev=m
+  }
+  conv.append(stream);root.append(conv)
+ }catch(e){if(job===serial)root.replaceChildren(head,empty("档案读取失败，请刷新或在对话中重新打开。"))}
+}
+async function refresh(){
+ const requested=current, prev=bucket?.value;serial++;$("refresh").disabled=true;
+ try{
+  const data=await load("/directory");crm=data.crm;people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
+  $("error").textContent="";$("stamp").textContent="微信人脉助手 · "+time(data.generated_at)+" 更新";
+  $("metrics").replaceChildren();
+  for(const [key,label] of Object.entries({contacts:"有效联系人",interactions:"私聊记录",active_7d:"近 7 天活跃",followups:"建议跟进"})){
+   const m=el("div",null,"metric");m.append(el("b",crm.stats[key]),el("small",label));$("metrics").append(m)
+  }
+  bucket=prev!==undefined&&(view==="tags"||view==="categories")?crm[view].find(r=>r.value===prev)||null:null;
+  resetDetail();renderNav();renderList();if(people.has(requested))await detail(requested)
+ }catch(e){$("error").textContent="无法刷新数据，请在微信人脉助手对话中重新打开工作台。"}
+ finally{$("refresh").disabled=false}
+}
+$("search").oninput=renderList;$("refresh").onclick=refresh;refresh()
+</script></body></html>

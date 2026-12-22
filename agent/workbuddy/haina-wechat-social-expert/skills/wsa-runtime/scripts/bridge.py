@@ -5,13 +5,16 @@ import json
 import sqlite3
 import sys
 
-VERSION = "2.1.3"
+VERSION = "2.1.5"
 READ = {
+    "open_workbench",
+    "query_crm", "get_contact_profile",
     "watch_status", "get_daily_brief", "get_memory_card", "list_commitments",
     "prepare_followup", "local_model_status", "list_handoffs", "list_drafts",
     "recent_messages", "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
+    "update_contact_profiles", "scan_crm_tasks",
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",
     "record_brief_feedback", "update_memory_card", "update_commitment", "review_draft",
     "update_handoff", "update_draft", "add_transcript", "feedback",
@@ -155,6 +158,11 @@ def handle(argv):
                 "capture_supported":sys.platform=="darwin"}
     if state != "ready":
         raise BindingError("尚未初始化，请先检查资料状态。")
+    if name == "open_workbench":
+        if data:
+            raise ValueError("工作台按本机绑定打开，不接收参数。")
+        import desk
+        return desk.launch(db)
     if sys.platform != "darwin" and (name.startswith("watch_") or name=="retention_preview"):
         raise ValueError("本平台仅支持文字资料整理。")
     if name == "update_handoff":
@@ -197,6 +205,14 @@ if __name__ == "__main__":
         response = {"ok": False, "code": "RUNTIME_MISSING", "error": "请检查 Python 3.11+ 和专家包完整性。"}
     else:
         sys.path.insert(0, str(runtime))
+        sys.path.insert(1, str(runtime.parent))
+        if sys.argv[1:] == ["--desk-service"]:
+            import desk
+            state, db, _ = locate()
+            if state != "ready":
+                sys.exit(2)
+            desk.serve(db)
+            sys.exit(0)
         response = respond(sys.argv[1:])
     print(json.dumps(response, ensure_ascii=False))
     sys.exit(0 if response["ok"] else 2)

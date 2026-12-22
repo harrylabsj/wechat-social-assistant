@@ -55,3 +55,27 @@ bash scripts/run.sh watch_status
 默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字进入资料库。
 
 问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
+
+## CRM 调用
+
+使用本技能脚本，操作名后空格与独立的 `-`，标准输入为 JSON 对象。以下示例只演示字段，真实联系人和版本取自刚刚核对的结果。
+
+- query_crm 只读。view 为 contacts、tags、categories、tasks，page 从 1 开始。可选 category、tag（空串表示未分类或无标签）、name_query、incomplete（缺少分类、标签或备注之一）。tasks 可加 status（all、candidate、open、overdue、today、done、ignored）和 actor（all、me、other、unknown）。
+- get_contact_profile 只读。name 必填，suggest=true 查询有证据的标签和分类建议，history=true 查最近 20 次变更。fields 下的 category、company、role、context、priority、next_followup、notes 分别是分类、公司、职务、认识渠道、重要程度、下次跟进计划、备注。tags 是独立数组。next_followup 是文字计划，不会自动设置提醒。
+- update_contact_profiles 写入。传 confirmed=true、confirmation_text="update contact profiles" 和 changes 数组，每项必填 name 与 version，另附实际要更改的字段。最多 30 位，任意一项冲突整批不写。priority 为核心、重要、普通。用 add_tags 或 remove_tags 增删，tags 表示替换全部，不能混用。append_notes 与 notes 二选一。清空文字用空串，清空标签用空数组，必须明确获准。
+- scan_crm_tasks 补扫有效私聊。仅传 confirmed=true 和 confirmation_text="extract private tasks"。无新增要如实反馈。候选状态管理沿用 update_commitment 的 task_id 和 revision。
+
+```json
+{"view":"tasks","status":"open","actor":"me","tag":"报价"}
+```
+```json
+{"confirmed":true,"confirmation_text":"update contact profiles","changes":[{"name":"张三","version":"使用查询返回值","category":"合作伙伴","add_tags":["AI","项目合作"],"append_notes":"安排下次沟通"}]}
+```
+
+## 打开人脉工作台
+
+当用户说“打开人脉工作台”“人脉看板”“打开 CRM”时，优先在当前 WorkBuddy 会话右侧展示本机的只读工作台。通过本专家 wsa-runtime 技能目录的 `bash scripts/run.sh open_workbench` 无参调用。未就绪先按初始化约定处理。
+
+成功后只使用本次 data.url（必须是 http://127.0.0.1:数字端口/contacts），使用 WorkBuddy 内置浏览器在右侧面板打开。不要用系统浏览器、shell open、外部网站或发布功能。不要把页面的联系人、聊天或待办抄进回复。看到加载结果才说已打开。若宿主未提供内置浏览器控制，给出可点击的本机链接“打开人脉工作台”，提醒在 WorkBuddy 右侧浏览器打开。不要在会话里替用户启用浏览器权限。
+
+只能在工作台浏览、筛选、搜索和刷新。修改仍由当前专家对话执行，写入后提示点击刷新。链接只在本机有效，闲置约 60 分钟自动关闭，再次打开重新调用。不得将链接分享、同步或发布到外部平台。

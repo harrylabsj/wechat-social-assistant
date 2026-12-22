@@ -2,6 +2,12 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 2.1.4 - Unreleased
+
+- Manage contact fields and batch tag/category changes in WorkBuddy with revision checks and per-field history.
+- Suggest topics from direct conversations and review extracted promises, requests and appointments before assigning tasks.
+- Publish read-only contact, tag, category and task views with per-message speaker labels.
+
 ## 2.1.3 - Unreleased
 
 - Detect the divider and chat header boundary from pixels before OCR. Read only the right pane, requiring consistent title evidence and rejecting group counts.

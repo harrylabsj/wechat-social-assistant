@@ -34,6 +34,17 @@ _AUTO_INTERACTION = object()
 SCHEMA_VERSION = 8
 
 
+PROFILE_SCHEMA = """
+create table if not exists contact_profile_events (
+    id integer primary key autoincrement,
+    person_name text not null references contact_enrichments(person_name) on delete cascade,
+    changed_at text not null,
+    before_json text not null,
+    after_json text not null
+);
+create index if not exists profile_events_by_name on contact_profile_events(person_name,id);
+"""
+
 SCHEMA = """
 create table if not exists schema_migrations (
     version integer primary key,
@@ -474,7 +485,7 @@ def init_db(db_path: Path | str, *, upgrade=False) -> None:
                 raise DatabaseMigrationError("保留原资料库，请用 upgrade-copy --into 新目录 创建 v1.8 副本。")
     secure_directory(path.parent)
     with connect(path) as conn:
-        conn.executescript(SCHEMA)
+        conn.executescript(SCHEMA + PROFILE_SCHEMA)
         conn.execute("begin immediate")
         _apply_schema_migrations(conn)
         conn.commit()

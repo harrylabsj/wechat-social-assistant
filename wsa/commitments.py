@@ -121,7 +121,32 @@ def install(conn):
         sync(conn, row[0])
 
 
-def sync(conn, capture_id):
+REQUEST = re.compile(r"^(?:请(?:你|您)?|麻烦(?:你|您)?|劳烦(?:你|您)?|记得|别忘了)(?:帮忙|帮我|把|在|于|给我)?")
+REQUEST_ACTION = re.compile(r"提交|发送|发给我|发我|给我发|确认|补发|安排|整理|联系|跟进|提供|处理|回复|转给|准备|归还|寄给|交付|付款|签署|带上|同步|提醒|开会|参加|见面")
+REQUEST_SKIP = re.compile(r"不必|不用|不需要|别再|无需|取消|不要|已经|已发|已处理|已完成|如果|假如|有空再|请问|请查收|收到请|验证码|登录|请勿|这条消息|系统提示|转述|[「“>]|他说|她说|[？?]")
+
+
+APPOINTMENT = re.compile(r"(?:今天|明天|后天|周[一二三四五六日]|星期[一二三四五六日]|\d{1,2}月\d{1,2}日|\d{1,2}(?:点|[:：]\d{2})).{0,18}(?:开会|见面|面谈|碰面|到访|楼下见|会议室见|视频会议|电话沟通|线上会议)")
+
+
+def requests(text):
+    """Explicit direct requests are candidates, never automatic assignments."""
+    for raw in re.split(r"[。！;；\n]",text):
+        clause=re.sub(r"^(?:我|对方)[:：]\s*", "", raw.strip())
+        if not 5<=len(clause)<=180 or REQUEST_SKIP.search(clause) or re.search(r"完成了|过了|开过|不用|改天|不能|不去|暂缓|改期|不见|不开|开完|建议|可能|要不要|能否",clause):
+            continue
+        action=REQUEST_ACTION.search(clause)
+        if not FINISHED.search(clause) and ((REQUEST.match(clause) and action and action.start()<35) or (APPOINTMENT.search(clause) and not list(promises(clause)))):
+            if re.search(r"(?:提供|提交|发送|整理|补发|带上|转给)$",clause):
+                full=next((line.strip() for line in text.splitlines() if clause in line),"")
+                if len(full)>len(clause)+2 and len(full)<=180 and not REQUEST_SKIP.search(full):
+                    clause=full
+                else:
+                    continue
+            yield clause
+
+
+def sync(conn, capture_id, *, add_only=False):
     """Reconcile evidence in the ingest/review transaction. Keep unchanged decisions."""
     existing = {(r[0], r[1]): r[2] for r in conn.execute("""
         select s.task_id,s.slot,t.status from commitment_sources s
@@ -137,19 +162,61 @@ def sync(conn, capture_id):
         if name in UNASSIGNED or source.startswith("pending:"):
             continue
         event = when or interaction
-        for clause in promises(body):
+        clauses = list(promises(body))
+        if direct.acceptable(name) and source in ("manual","dashboard-text","workbuddy-watch","verified:workbuddy-watch","watch"):
+            request_body = re.sub(r"(?m)^\s*" + re.escape(name) + r"[:：]\s*", "", body)
+            clauses.extend(requests(request_body))
+            if source in ("watch", "workbuddy-watch") and not stamp and not when:
+                # Only join visual line wraps inside a single bubble, never across speakers.
+                from .timeline import bubbles
+                from .observations import OCRObservation
+                from .layout import split_window
+                points = [OCRObservation(*r[:7], sequence=r[7], role=r[8], subrole=r[9])
+                          for r in conn.execute("""select text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,
+                              source,sequence,role,subrole from ocr_observations where capture_id=? order by sequence""",(capture_id,))]
+                win = split_window(points)
+                if win and not win.history and not conn.execute(
+                        "select 1 from library_documents where capture_id=? and reviewed=1",(capture_id,)).fetchone():
+                    for bubble in bubbles(win, parse_datetime(captured)):
+                        if "\n" not in bubble.body:
+                            continue
+                        joined = bubble.body.replace("\n","")
+                        for clause in (*promises(joined), *requests(joined)):
+                            if clause not in clauses and not any(c in clause for c in clauses):
+                                clauses.append(clause)
+        for clause in dict.fromkeys(clauses):
             # A repeated history screenshot may be additional evidence for the same task.
             # Keep the original first-occurrence key so unchanged, previously
             # confirmed evidence survives a duplicate ingest after upgrade.
             identity = [owner, when, speaker, occurrence, clause, 1,
                         None if stamp else capture_id]
             digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+            # Same request visible in two adjacent passive screenshots. Keep both
+            # evidence references and retain any confirmed or dismissed decision.
+            if not when and source in ("watch","workbuddy-watch","verified:workbuddy-watch"):
+                candidates=conn.execute("""select t.id,d.body from commitments t
+                     join commitment_sources s on s.task_id=t.id join captures c on c.id=s.capture_id
+                     join library_documents d on d.capture_id=c.id and d.slot=s.slot
+                     where t.owner_id=? and t.evidence=? and t.speaker=? and c.source=?
+                     and c.id!=? and abs(julianday(c.captured_at)-julianday(?))<=900.0/86400
+                     and not exists(select 1 from commitments where fingerprint=?) order by c.id desc limit 20""",
+                     (owner,clause,speaker,source,capture_id,captured,digest))
+                context={line.strip() for line in body.splitlines() if len(line.strip())>=6 and clause not in line}
+                repeated=next((r for r in candidates if r[1]==body or
+                               len(context.intersection(line.strip() for line in r[1].splitlines()))>=2),None)
+                if repeated:
+                    tid=repeated[0]
+                    conn.execute("insert or ignore into commitment_sources values(?,?,?)",(tid,capture_id,slot))
+                    existing.pop((tid,slot),None)
+                    continue
             conn.execute("""insert or ignore into commitments
                 (fingerprint,owner_id,evidence,speaker,event_at,due,title,updated_at)
                 values(?,?,?,?,?,?,?,?)""", (digest,owner,clause,speaker,event,due_date(clause,event),clause,captured))
             tid = conn.execute("select id from commitments where fingerprint=?", (digest,)).fetchone()[0]
             conn.execute("insert or ignore into commitment_sources values(?,?,?)", (tid,capture_id,slot))
             existing.pop((tid,slot),None)
+    if add_only:
+        return
     for (tid,slot), state in existing.items():
         if state == "open" and conn.execute(
             "select count(*) from commitment_sources where task_id=?", (tid,)
