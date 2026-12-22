@@ -264,7 +264,7 @@ class WebDashboardTests(unittest.TestCase):
                     return json.load(response)
 
             try:
-                for route in ("intake", "library", "identity"):
+                for route in ("intake", "library", "identity", "memory", "retention"):
                     with self.assertRaises(HTTPError) as err:
                         call(route, {}, "")
                     self.assertEqual(err.exception.code, 403)
@@ -286,6 +286,16 @@ class WebDashboardTests(unittest.TestCase):
                 call("identity", dict(linked, action="unlink", confirmed=True), server.csrf_token)
                 after = call("library", {"query":"报表"}, server.csrf_token)["items"][0]
                 self.assertEqual(after["name"], "测试甲")
+                call("memory",dict(name="测试甲",action="add",category="progress",content="样本已更新",
+                     capture_id=after["id"],confirmed=True,confirmation_text="update contact memory"),server.csrf_token)
+                self.assertEqual(call("memory",{"name":"测试甲"},server.csrf_token)["confirmed"][0]["content"],"样本已更新")
+                self.assertEqual(call("retention",{},server.csrf_token)["days"],7)
+                self.assertEqual(call("retention",dict(retention_days=14,confirmed=True,
+                                 confirmation_text="watch config"),server.csrf_token)["days"],14)
+                with self.assertRaises(HTTPError) as error:
+                    call("retention",dict(apply=True),server.csrf_token)
+                self.assertEqual(error.exception.code,400)
+                error.exception.close()
             finally:
                 server.shutdown()
                 thread.join(timeout=3)

@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from typing import Sequence
 
-from . import messages
+from . import messages, retention
 from .layout import PENDING, split_window, uncertain_window
 from .parser import ParsedCapture, Signal, extract_signals, parse_capture
 from .observations import OCRObservation, normalize_observations
@@ -31,7 +31,7 @@ class DatabaseMigrationError(RuntimeError):
     """Raised when a database is newer than the running WSA schema."""
 
 _AUTO_INTERACTION = object()
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 SCHEMA = """
@@ -432,8 +432,8 @@ def init_db(db_path: Path | str, *, upgrade=False) -> None:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
             if reader.execute(
                 "select 1 from sqlite_master where type='table' and name='schema_migrations'"
-            ).fetchone() and reader.execute("select max(version) from schema_migrations").fetchone()[0] in (5, 6):
-                raise DatabaseMigrationError("保留原资料库，请用 upgrade-copy --into 新目录 创建 v1.7 副本。")
+            ).fetchone() and reader.execute("select max(version) from schema_migrations").fetchone()[0] in (5, 6, 7):
+                raise DatabaseMigrationError("保留原资料库，请用 upgrade-copy --into 新目录 创建 v1.8 副本。")
     secure_directory(path.parent)
     with connect(path) as conn:
         conn.executescript(SCHEMA)
@@ -483,6 +483,7 @@ def ingest_capture(
         source = "pending:" + source
     if not pending and not parsed.clean_text.strip():
         raise EmptyCaptureError("empty capture text after OCR cleanup")
+    created_by_app = image_managed is True
     if image_managed is None:
         image_managed = _is_managed_capture_path(db_path, image_path)
     try:
@@ -568,6 +569,7 @@ def ingest_capture(
                         int(existing["id"]),
                     ),
                 )
+                retention.register(conn, existing["id"], image_path, created_by_app)
                 image_attached = True
             elif capture_frames != 1 or capture_stability != 1.0:
                 conn.execute(
@@ -653,6 +655,7 @@ def ingest_capture(
             ),
         )
         capture_id = int(cursor.lastrowid)
+        retention.register(conn, capture_id, image_path, created_by_app)
         conn.execute("insert into capture_interactions values(?,?)", (capture_id, interaction_at))
         if message_at and not pending:
             conn.execute("insert into message_times values(?,?)", (capture_id, message_at))
@@ -913,6 +916,7 @@ def _apply_schema_migrations(conn: sqlite3.Connection) -> None:
         5: _migration_v5_outreach_drafts,
         6: messages.install,
         7: commitments.install,
+        8: _migration_v8_memory_cards,
     }
     for version in range(current + 1, SCHEMA_VERSION + 1):
         migrations[version](conn)
@@ -920,6 +924,12 @@ def _apply_schema_migrations(conn: sqlite3.Connection) -> None:
             "insert into schema_migrations(version, applied_at) values (?, ?)",
             (version, now_iso()),
         )
+
+
+def _migration_v8_memory_cards(conn):
+    from .memory_cards import install
+    install(conn)
+    retention.install(conn)
 
 
 def _migration_v1_structured_ocr(conn: sqlite3.Connection) -> None:
@@ -1517,6 +1527,9 @@ def upgrade_copy(source: Path, directory: Path) -> Path:
             old.backup(new)
             with new:
                 new.execute("update captures set image_managed=0 where image_managed!=0")
+                if "screenshot_receipts" in tables:
+                    new.execute("delete from screenshot_receipts")
+                    new.execute("delete from screenshot_sweep")
     init_db(dest, upgrade=True)
     with connect(dest) as conn:
         if conn.execute("pragma quick_check").fetchone()[0] != "ok" or conn.execute("pragma foreign_key_check").fetchone():

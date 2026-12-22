@@ -13,6 +13,7 @@ dist/
 data/
 data-v16/
 data-v17/
+data-v18/
 reports/
 
 # Local-only list of private terms used by the release hygiene test

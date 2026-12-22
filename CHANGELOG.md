@@ -2,6 +2,12 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## 1.8.0 - Unreleased
+
+- Add contact memory cards in the relationship panel, CLI and MCP. Keep explicit facts, unverified excerpts, open commitments and expired entries separate.
+- Add a seven-day screenshot-only retention setting for new managed images. Both watch loops check the daily schedule. Keep text, tasks and memory, and skip unverified or shared files.
+- Support isolated upgrades from schema 5, 6 and 7. A copy cannot claim the original screenshot receipts.
+
 ## 1.7.1 - Unreleased
 
 - Require a nearby first-person action, exclude descriptions and nominal phrases, and recognize short promises after conversational openers.

@@ -16,6 +16,7 @@ import tempfile
 import time
 from threading import Thread
 
+from . import retention
 from .watch_menu import WatchMenu
 from .autostart import LABEL, _job, _read_job
 from .ocr import CaptureError, capture_screenshot, frontmost_app_status, frontmost_window_id, next_capture_path, ocr_image
@@ -29,11 +30,13 @@ TOOLS = {
     "watch_pause": "暂停采集，可指定暂停分钟数，省略则等待显式恢复。",
     "watch_resume": "恢复已暂停的前台微信采集，继续遵守每日时段。",
     "watch_stop": "停止本次后台服务，不影响下次登录和独立手动任务。",
-    "watch_config": "配置采集间隔、是否保留原图和本地每日时段，不自动启动服务。",
+    "watch_config": "配置间隔、原图保存、原图保留天数和每日时段，不自动启动服务。",
 }
 OPTIONS = {
     "interval_seconds": {"type": "integer", "minimum": 5, "maximum": 86400},
     "keep_images": {"type": "boolean"},
+    "retention_days": {"type":"integer", "minimum":0, "maximum":retention.MAX_DAYS,
+                       "description":"原图保留天数，默认 7，0 关闭定期清理。保留文字及待办。"},
     "hours": {"type": "string", "description": "本地 HH:MM-HH:MM，可跨午夜；all 为全天"},
 }
 MINUTES = {"type": "integer", "minimum": 1, "maximum": 10080}
@@ -125,6 +128,7 @@ def _policy(db):
     if "interval_seconds" not in data:
         data["interval_seconds"] = load_settings(db).watch_interval_seconds
     data.setdefault("keep_images", False)
+    data.setdefault("retention_days", retention.DEFAULT_DAYS)
     data.setdefault("hours", "all")
     _validate({k: data[k] for k in OPTIONS})
     return data
@@ -299,6 +303,7 @@ def run(db, log):
     def menu_action(name):
         control(db, name, {"confirmed": True, "confirmation_text": name.replace("_", " ")})
 
+    cleanup = retention.DailyCleanup(db, log)
     menu = WatchMenu(menu_action, log)
     _write(db, "service", info)
     try:
@@ -307,6 +312,7 @@ def run(db, log):
             current = _policy(db)
             if current.get("stop") == info["session"]:
                 return 0
+            cleanup.tick()
             phase = _phase(current, datetime.now())
             failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "cancelled"}
             menu.update("error" if failure and phase == "running" else phase)

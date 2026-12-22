@@ -17,3 +17,7 @@ description: 在 macOS 上查询、启动、暂停、恢复、停止微信助手
 - 配置用 `watch_config '{"confirmed":true,"confirmation_text":"watch config","interval_seconds":10,"hours":"09:00-21:00","keep_images":false}'`。仅传用户指定的字段。间隔 5 至 86400 秒，时段按本机时间，可跨午夜，全天填 `all`。保存原图需要明确同意。配置不会启动进程。
 
 操作后核对状态。scheduled 表示等待时段，stopping 表示正在退出，需要再查。running 只代表服务在运行，成功采集请核对 last_capture。inserted 为本次新增片段数，不等于消息数或联系人数。不要输出原始日志、聊天内容或声称已获取全部历史记录。
+
+## 原图保留（需 1.8 或以上）
+
+`watch_status` 返回 `retention_days` 时才支持此功能。默认 7 天。用户请求调整时，说明运行中的采集服务每天检查一次，超过期限的已登记原图会被删除，文字、待办和长期记忆仍保留。用户明确授权后才调用 `watch_config`，传入 `retention_days`（1 至 3650，0 为关闭）和确认字段。切勿调用会清除采集正文的 `purge_expired_captures` 处理只删图的请求。

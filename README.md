@@ -11,6 +11,26 @@
 
 本地数据按「仅本人可读」创建：数据目录 `0700`，数据库、截图、`settings.json`、日志、报告和导出文件 `0600`。同一台 Mac 上的其他账户无法读取你的聊天记录。
 
+## v1.8 联系人长期记忆
+
+在“关系面板”选择私聊联系人，点击“查看长期记忆卡片”。卡片同时列出已有档案、已确认的长期记忆、未完成事项和最近 8 条待核实记录。近期原话不会自行成为事实。可以手动新增记忆，或从近期记录选择“引用为记忆”，写下核实后的认识背景、沟通偏好、合作进展或下次交流计划。
+
+- 每条记录可设有效期、编辑、归档、恢复或移除。过期、已归档或证据发生变化的记忆与当前事实分开显示，不参与跟进建议。原截图到期不影响文字证据。删除底层采集记录会一并移除其引用记忆。
+- 联系人合并只影响展示，卡片保留原归属，撤销合并后各自独立。群内同名发言人不自动并入。设为不联系时不生成卡片跟进建议。
+- CLI 使用 `memory-card "完整联系人名称"`，MCP 提供 `get_memory_card` 和 `update_memory_card`。写入需要用户明确确认并传 `confirmed=true` 和 `confirmation_text="update contact memory"`。编辑已有记忆需携带原归属和最新修订号。返回的摘要和原话仍可能包含私人内容。
+
+## 截图保留与清理
+
+“查聊天记录 → 原图保留与定期清理”可预览和修改策略。默认保留 **7 天**，可设 1–3650 天，0 表示关闭。运行中的后台服务和命令行 watch 在启动时检查，之后每小时判断是否需要执行，正常情况下每 24 小时清一次。暂停截图不会暂停清理，服务停止期间不执行。设置按资料库保存，不会启动截图。后台采集仍默认只留文字。
+
+```bash
+./start.sh --db ./data-v18/social.db screenshots             # 预览到期数量及预计释放空间
+./start.sh --db ./data-v18/social.db screenshots --days 14   # 修改周期，不立即删图
+./start.sh --db ./data-v18/social.db screenshots --days 0    # 关闭自动清理
+```
+
+只清理 v1.8 采集时登记过、文件身份仍匹配、超出保留期的助手原图。用户导入、旧库未登记、备份副本、其他记录仍需使用的图片、硬链接、符号链接、移出管理目录和被替换的文件一律跳过。清理后保留 OCR、消息、待办及记忆，无法恢复原图；若管理目录位于 iCloud，删除可能同步到其他设备。确需手动立即执行时，先预览，再用 `screenshots --apply --yes`。切勿用 `privacy purge` 替代，该旧命令会同时删除采集记录。
+
 ## v1.7 承诺与待办
 
 在本机查阅面板打开“承诺与待办”。本页只查主库，默认按进行中、待确认和已关闭分组，并优先显示较早的截止日。
@@ -21,25 +41,25 @@
 4. **证据与清理**。重复历史画面可以共享一条待办。改归属或 OCR 修改会同步候选。若编辑将移除进行中待办的唯一证据，请先完成或忽略。清空、删除联系人或按保留期清理最后一份证据时，关联的事项和操作记录一起删除。
 
 ```bash
-./start.sh --db ./data-v17/social.db tasks --status candidate
+./start.sh --db ./data-v18/social.db tasks --status candidate
 # 用返回的 id 和 revision 替换示例编号。每次写入后 revision 都会增加。
-./start.sh --db ./data-v17/social.db task 1 confirm --revision 0 --actor me --title "发送方案" --due 2026-12-25 --yes
-./start.sh --db ./data-v17/social.db tasks --status open
-./start.sh --db ./data-v17/social.db task 1 postpone --revision 1 --due 2026-12-28 --yes
-./start.sh --db ./data-v17/social.db task 1 complete --revision 2 --yes
+./start.sh --db ./data-v18/social.db task 1 confirm --revision 0 --actor me --title "发送方案" --due 2026-12-25 --yes
+./start.sh --db ./data-v18/social.db tasks --status open
+./start.sh --db ./data-v18/social.db task 1 postpone --revision 1 --due 2026-12-28 --yes
+./start.sh --db ./data-v18/social.db task 1 complete --revision 2 --yes
 ```
 
 MCP 提供 `list_commitments` 和 `update_commitment`。只控制绑定库。写入要求明确同意、当前版本号、`confirmed=true` 及 `confirmation_text="update local commitment"`。列表文字可能包含私人信息，仅在用户需要时调用。
 
 ## 消息检索与副本试用
 
-新建资料库使用 schema 7。原 v1.5（schema 5）和 v1.6（schema 6）库仍可通过查阅面板、`messages` 和只读 MCP 检索。写入、分析或启动新版采集前，先建立独立试用副本。原版本继续使用原库，不要拿它打开新版副本。
+新建资料库使用 schema 8。原 v1.5、v1.6 和 v1.7（schema 5 至 7）库仍可通过查阅面板、`messages` 和只读 MCP 检索。写入、分析或启动新版采集前，先建立独立试用副本。原版本继续使用原库，不要拿它打开新版副本。
 
 ```bash
 # --into 必须是尚不存在的目录。请替换源路径。
-./start.sh --db "/path/to/social.db" upgrade-copy --into ./data-v17
-./start.sh --db ./data-v17/social.db messages --query "项目进度"
-./start.sh --db ./data-v17/social.db ui --port 0
+./start.sh --db "/path/to/social.db" upgrade-copy --into ./data-v18
+./start.sh --db ./data-v18/social.db messages --query "项目进度"
+./start.sh --db ./data-v18/social.db ui --port 0
 ```
 
 副本包含私人对话与索引。复制使用 SQLite 一致性备份，保留原图引用，不复制图片，也不取得原图删除权。原库后续新增内容不会自动同步，不要同时启动两套采集。试用不会切换现有登录项、WorkBuddy 技能或默认资料库。若需回退，请继续使用原版本与原库。
@@ -652,7 +672,7 @@ python3 -m wsa.cli import-image ./phone-screenshots --contact 张三
 | 工具 | 行为 |
 | --- | --- |
 | `watch_status` | 查询运行状态、自动登录设置、本次统计和当天已归属片段与不同会话标签数，不返回聊天内容 |
-| `watch_config` | 设置间隔 `interval_seconds`（5–86400）、原图保留 `keep_images`、每日本地时段 `hours`（如 `21:00-09:00`，全天为 `all`）。保存后跨登录生效，不启动服务 |
+| `watch_config` | 设置间隔 `interval_seconds`（5–86400）、保留原图 `keep_images`、原图保留天数 `retention_days`（默认 7，0 关闭定期清理）、每日本地时段 `hours`（如 `21:00-09:00`，全天为 `all`）。保存后跨登录生效，不启动服务 |
 | `watch_start` | 独立运行，重复请求不会创建第二个进程，保留已有暂停和时段 |
 | `watch_pause` | 可选 `minutes`（1–10080），省略则暂停至显式恢复，暂停跨登录有效 |
 | `watch_resume` | 解除暂停，仍遵守时段，已停止的服务需要另行启动 |

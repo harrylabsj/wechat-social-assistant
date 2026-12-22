@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
-from . import commitments
+from . import commitments, memory_cards, retention, watch_service
 from .connectors import connector_statuses
 from .identity import change, links
 from .library import Library, IMAGE_LIMIT
@@ -1274,7 +1274,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not self._trusted_origin():
             self._send_error_json(403, "cross-origin request rejected")
             return
-        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity", "/api/tasks"}:
+        if parsed.path not in {"/api/enrichment", "/api/outreach", "/api/library", "/api/intake", "/api/identity", "/api/tasks", "/api/memory", "/api/retention"}:
             self._send_error_json(404, "not found")
             return
         # A JSON content type cannot be produced by a CORS "simple request",
@@ -1305,7 +1305,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "invalid JSON body")
             return
         try:
-            if parsed.path == "/api/tasks":
+            if parsed.path == "/api/memory":
+                result = memory_cards.dispatch(self.server.db_path, payload)
+            elif parsed.path == "/api/retention":
+                db = self.server.db_path
+                if payload:
+                    if set(payload) != {"retention_days", "confirmed", "confirmation_text"}:
+                        raise ValueError("只允许修改原图保留天数。")
+                    watch_service.control(db, "watch_config", payload)
+                result = retention.sweep(db, watch_service._policy(db)["retention_days"])
+            elif parsed.path == "/api/tasks":
                 operation = payload.pop("operation", "list")
                 result = commitments.dispatch(self.server.db_path, operation, payload)
             elif parsed.path == "/api/identity":
@@ -1602,6 +1611,10 @@ function renderDetail() {
   (contact.source_chats||[]).forEach((chat)=>meta.appendChild(pill(chat===contact.name ? `会话：${chat}` : `来自群聊：${chat}`, chat===contact.name ? '' : 'blue')));
   meta.appendChild(pill(`最近互动 ${fmtTime(contact.last_interaction_at)}`));
   titleWrap.appendChild(meta); panel.appendChild(titleWrap);
+  if(contact.kind==='direct'){
+    const card=document.createElement('button');card.className='memory-open';card.textContent='查看长期记忆卡片';
+    card.onclick=()=>openMemory(contact.name);panel.appendChild(card);
+  }
   if((contact.organizations||[]).length || (contact.identity_hints||[]).length) {
     const row=document.createElement('div'); row.className='meta-row';
     (contact.organizations||[]).forEach((org)=>row.appendChild(pill(`组织：${org}`,'blue')));

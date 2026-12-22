@@ -10,7 +10,7 @@ import sys
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import commitments, watch_service
+from . import commitments, memory_cards, watch_service
 from .audit import audit_report_to_dict, build_audit_report, render_audit_report_markdown
 from .benchmark import benchmark_report_to_dict, run_perception_benchmark
 from .cli import (
@@ -109,7 +109,7 @@ from .web import build_crm_view, save_contact_meta
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-SERVER_VERSION = "1.7.1"
+SERVER_VERSION = "1.8.0"
 SERVER_SCHEMA_VERSION = "1.4.0"
 MCP_CAPABILITIES = (
     "read_relationship_memory",
@@ -461,6 +461,26 @@ MCP_TOOLS = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name":"get_memory_card",
+        "description":"只读查看指定私聊联系人的确认记忆、待核实原话、过期信息与待办。",
+        "inputSchema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}},
+                       "additionalProperties":False},
+        "annotations":{"readOnlyHint":True,"destructiveHint":False,"idempotentHint":True},
+    },
+    {
+        "name":"update_memory_card",
+        "description":"用户明确授权后，新增、编辑、归档、恢复或移除一条联系人长期记忆。编辑等操作需提供当前版本。",
+        "inputSchema":{"type":"object","required":["name","action","confirmed","confirmation_text"],
+          "additionalProperties":False,"properties":{
+            "name":{"type":"string"},"action":{"type":"string","enum":["add","edit","archive","restore","remove"]},
+            "memory_id":{"type":"integer"},"revision":{"type":"integer"},
+            "category":{"type":"string","enum":list(memory_cards.CATEGORIES)},
+            "content":{"type":"string","maxLength":500},"expires_on":{"type":"string"},
+            "capture_id":{"type":"integer"},"confirmed":{"type":"boolean","enum":[True]},
+            "confirmation_text":{"type":"string","enum":[memory_cards.CONFIRM]}}},
+        "annotations":{"readOnlyHint":False,"destructiveHint":True,"idempotentHint":False},
     },
     {
         "name": "list_commitments",
@@ -898,6 +918,11 @@ def _handle_tool_call(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("tools/call requires a tool name")
     if not isinstance(arguments, dict):
         raise ValueError("tools/call arguments must be an object")
+    if name in {"get_memory_card","update_memory_card"}:
+        if (name=="get_memory_card") != (set(arguments)=={"name"}):
+            raise ValueError("记忆卡片操作与参数不匹配。")
+        result = memory_cards.dispatch(_db_path({}),arguments)
+        return _tool_result(json.dumps(result,ensure_ascii=False),result)
     if name in {"list_commitments","update_commitment"}:
         operation = "list" if name == "list_commitments" else "update"
         result = commitments.dispatch(_db_path({}), operation, arguments)

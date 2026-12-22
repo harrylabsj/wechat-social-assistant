@@ -168,7 +168,7 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(self.rows("select image_managed from captures"),[(1,)])
         with connect(copy) as conn:
             self.assertEqual(conn.execute("select image_managed from captures").fetchone()[0],0)
-            self.assertEqual(conn.execute("select max(version) from schema_migrations").fetchone()[0],7)
+            self.assertEqual(conn.execute("select max(version) from schema_migrations").fetchone()[0],8)
         with self.assertRaises(FileExistsError):
             upgrade_copy(self.db,copy.parent)
 

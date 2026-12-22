@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import json
@@ -11,7 +12,7 @@ import sqlite3
 import sys
 import time
 
-from . import commitments
+from . import commitments, memory_cards, retention, watch_service
 from .audit import (
     build_audit_report,
     delete_contact_data,
@@ -187,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ingest error: {exc}", file=sys.stderr)
         return 2
     except (ValueError, OSError, sqlite3.Error) as exc:
-        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task"}:
+        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task", "memory-card", "screenshots"}:
             raise
         print(f"操作失败。{exc}", file=sys.stderr)
         return 2
@@ -206,6 +207,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     init_cmd = sub.add_parser("init", help="Create the local SQLite database.")
     init_cmd.set_defaults(func=cmd_init)
+
+    memory = sub.add_parser("memory-card", help="查看私聊联系人的长期记忆卡片。")
+    memory.add_argument("name")
+    memory.set_defaults(func=cmd_memory_card)
+    photos = sub.add_parser("screenshots", help="预览原图保留策略。不会删除聊天记录。")
+    photos.add_argument("--days", type=int, help="设置保留天数，0 关闭自动清理。")
+    photos.add_argument("--apply", action="store_true", help="按当前策略立即清理已到期的助手原图。")
+    photos.add_argument("--yes", action="store_true", help="确认立即删除已过期的原图。")
+    photos.set_defaults(func=cmd_screenshots)
 
     tasks = sub.add_parser("tasks", help="查看承诺候选、已确认待办和完成线索。")
     tasks.add_argument("--status", choices=("all", *commitments.STATES), default="all")
@@ -672,6 +682,24 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_init(args: argparse.Namespace) -> int:
     init_db(args.db)
     print(f"initialized {args.db} schema={schema_version(args.db)}")
+    return 0
+
+
+def cmd_memory_card(args):
+    print(json.dumps(memory_cards.card(args.db, args.name), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_screenshots(args):
+    if args.apply and not args.yes:
+        raise ValueError("立即清理截图须附加 --yes，请先不加 --apply 预览。")
+    if args.days is not None:
+        watch_service.control(args.db, "watch_config", dict(
+            retention_days=args.days,confirmed=True,confirmation_text="watch config"))
+    with watch_service._control_lock(args.db.resolve()) if args.apply else nullcontext():
+        days = watch_service._policy(args.db)["retention_days"]
+        result = retention.sweep(args.db, days, apply=args.apply)
+    print(json.dumps(result,ensure_ascii=False,indent=2))
     return 0
 
 
@@ -2904,7 +2932,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
     try:
         with watch_registration(args.db):
-            from . import watch_service
             from .autostart import _job
 
             # Existing 1.5.2 LaunchAgents already pin the exact window command.
@@ -2924,9 +2951,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 def _run_watch(args: argparse.Namespace) -> int:
     log_state = WatchLogState()
+    cleanup = retention.DailyCleanup(args.db,
+        lambda action,detail: _safe_log_watch(args,action,detail,app_name="-"),args.captures_dir)
     target_apps = list(getattr(args, "app", None) or DEFAULT_WATCH_APPS)
     _log_watch(args, "start", "watching frontmost WeChat window; press Ctrl-C to stop", app_name="-")
     while True:
+        cleanup.tick()
         status = frontmost_app_status()
         app_name = status.name
         if app_name and app_name in target_apps:
