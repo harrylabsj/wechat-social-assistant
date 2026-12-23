@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from itertools import groupby
 from pathlib import Path
+import statistics
 import re
 import sqlite3
 from . import direct
@@ -157,6 +158,23 @@ def _voice_seconds(text: str, width: float) -> int | None:
     return dur if 1 <= dur <= 600 else None
 
 
+def _panel_cluster_mode(vals, tol=.016):
+    """Largest dense cluster center of numeric positions (window-width tolerant)."""
+    if not vals:
+        return None
+    vals = sorted(vals)
+    groups, cur = [], [vals[0]]
+    for v in vals[1:]:
+        if v - cur[-1] <= tol:
+            cur.append(v)
+        else:
+            groups.append(cur)
+            cur = [v]
+    groups.append(cur)
+    best = max(groups, key=lambda g: (len(g), -abs(statistics.median(g))))
+    return statistics.median(best)
+
+
 def bubbles(layout, at):
     """Group aligned direct-chat text and classify non-text blocks from layout evidence."""
     if not layout or layout.history:
@@ -288,6 +306,48 @@ def bubbles(layout, at):
             img_consumed.add(k)
         img_first[first] = Bubble("[图片]", side, "", None, group_slots, None, "image")
 
+    # Estimate left text column and right bubble right-edge per frame relative to
+    # the chat pane (clock separators sit at the pane's horizontal center).
+    _clock_centers = [r.bbox_x + r.bbox_width / 2 for _, r in all_rows
+                      if r.bbox_width < .23 and .25 < r.bbox_x + r.bbox_width / 2 < .88
+                      and CLOCK.fullmatch(normalized(r.text))]
+    _C = statistics.median(_clock_centers) if _clock_centers else None
+    _cand = [(i, r) for i, r in all_rows
+             if i not in file_consumed and i not in img_consumed and r.bbox_height >= .012
+             and not CLOCK.fullmatch(normalized(r.text)) and not CHROME_OCR.fullmatch(r.text.strip())]
+    _L_in = _R_out = None
+    if _C is not None:
+        _left_xs = [r.bbox_x for _, r in _cand if r.bbox_x < _C - .06]
+        _right_xs = [r.bbox_x + r.bbox_width for _, r in _cand if r.bbox_x + r.bbox_width > _C + .08]
+        _rx = _panel_cluster_mode(_right_xs)
+        if _rx is not None:
+            _R_out = _rx
+            _target_l = 2 * _C - _R_out
+            _near_ls = [x for x in _left_xs if abs(x - _target_l) <= .035]
+            _L_in = _panel_cluster_mode(_near_ls) if _near_ls else _target_l
+            if _L_in >= _C - .05 or _R_out <= _C + .05:
+                _L_in = _R_out = None
+    elif _cand:
+        _L_in = _panel_cluster_mode([r.bbox_x for _, r in _cand])
+        if _L_in is not None:
+            _right_xs = [r.bbox_x + r.bbox_width for _, r in _cand if r.bbox_x + r.bbox_width > _L_in + .28]
+            _R_out = _panel_cluster_mode(_right_xs) if _right_xs else None
+
+    def _panel_side(row):
+        x, y, width, height = row.bbox
+        right = x + width
+        left0 = .18 <= x <= .41
+        margin0 = .92 <= right <= .965 and height >= .013
+        s0 = "outgoing" if margin0 and not left0 else "incoming" if left0 and not margin0 else "unknown"
+        if _L_in is not None and _R_out is not None:
+            near_left = abs(x - _L_in) <= .026 and (_C is None or x < _C)
+            near_right = abs(right - _R_out) <= .026 and (_C is None or right > _C)
+            if near_left and not near_right:
+                return "incoming"
+            if near_right and not near_left:
+                return "outgoing"
+        return s0
+
     # 3. Emit ordered bubbles, classifying voice rows before text grouping.
     rows = [(i, r) for i, r in all_rows
             if i not in file_consumed or i in file_first
@@ -312,7 +372,7 @@ def bubbles(layout, at):
         x, y, width, height = row.bbox
         right = x + width
         text = row.text.strip()
-        if .43 < x+width/2 < .70 and width < .23 and CLOCK.fullmatch(normalized(text)):
+        if .25 < x+width/2 < .88 and width < .23 and CLOCK.fullmatch(normalized(text)):
             mark = separator(text, at)
             mark_raw = row.text
             prev = None
@@ -322,28 +382,27 @@ def bubbles(layout, at):
             continue
         dur = _voice_seconds(text, width)
         if dur is not None:
-            side = "outgoing" if (.92 <= right <= .965 and not (.18 <= x <= .41)) else "incoming" if (.18 <= x <= .41) else "unknown"
-            if side == "unknown":
-                side = side_of(x, width)
+            side = _panel_side(row)
             out.append(Bubble(f"[语音 {dur}秒]", side, "", mark, (i,), mark_raw, "voice"))
             prev = None
             continue
         if height < .0135:
             prev = None
             continue
-        # Standard text bubble direction rule.
-        left = .18 <= x <= .41
-        margin = .92 <= right <= .965 and height >= .013
-        side = "outgoing" if margin and not left else "incoming" if left and not margin else "unknown"
+        side = _panel_side(row)
         gap = prev.bbox_y - y if prev else 1
-        if (prev and out and out[-1].kind == "text" and .009 <= gap <= .030 and abs(prev.bbox_x-x) < .014
-                and not (out[-1].direction == "incoming" and side == "outgoing")):
-            out[-1].body += "\n" + row.text
-            out[-1].slots += (i,)
+        # Merge consecutive column-aligned lines of one wrapped bubble; never
+        # drop unknown-direction blocks (group them instead of per-line fallback).
+        can_merge = (prev and out and out[-1].kind == "text" and .007 <= gap <= .033
+                     and abs(prev.bbox_x - x) < .016
+                     and not ({out[-1].direction, side} == {"incoming", "outgoing"}))
+        if can_merge:
+            b = out[-1]
+            b.body += "\n" + row.text
+            b.slots += (i,)
+            if b.direction == "unknown" and side != "unknown":
+                b.direction = side
             prev = row
-            continue
-        if side == "unknown" or (x > .5 and right > .965):
-            prev = None
             continue
         out.append(Bubble(text, side, "", mark, (i,), mark_raw, "text"))
         prev = row

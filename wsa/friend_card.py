@@ -1100,6 +1100,45 @@ def get_friend_card(db, *, card_id=None, wechat_id=None, query=None, with_histor
         return dict(card=_card_public_dict(r), ambiguous=False, candidates=[], history=history)
 
 
+def match_friend_cards_to_contacts(cards: list[dict], contacts_info: list[dict]) -> dict[str, str]:
+    """Return {card_id: contact_name} for confirmed/unambiguous 1-to-1 assignments only.
+
+    A card with explicit person_id binds only to the group containing that person
+    identity. Unbound cards match by name/remark aliases, and must have exactly one
+    matching contact AND that contact must have exactly one candidate card;
+    ambiguous cards are never auto-attached to multiple people.
+    """
+    card_to_contacts: dict[str, set[str]] = {}
+    contact_to_cards: dict[str, set[str]] = {}
+    for c in cards or ():
+        cid = c.get("card_id")
+        if not cid:
+            continue
+        aliases = {v.strip() for v in (c.get("name"), c.get("nickname"), c.get("display_name"), c.get("remark"))
+                   if isinstance(v, str) and v.strip()}
+        pid = c.get("person_id")
+        for info in contacts_info or ():
+            gname = info.get("name")
+            if not gname:
+                continue
+            if pid is not None:
+                ok = (pid in info.get("person_ids", set())) or (pid in info.get("resolved_person_ids", set()))
+            else:
+                cal = {str(x).strip() for x in (info.get("remark") or "", gname) if str(x or "").strip()}
+                ok = bool(aliases and (cal & aliases))
+            if ok:
+                card_to_contacts.setdefault(cid, set()).add(gname)
+                contact_to_cards.setdefault(gname, set()).add(cid)
+    out: dict[str, str] = {}
+    for cid, names in card_to_contacts.items():
+        if len(names) != 1:
+            continue
+        gname = next(iter(names))
+        if len(contact_to_cards.get(gname, ())) == 1:
+            out[cid] = gname
+    return out
+
+
 def directory_friend_cards(conn) -> tuple[list[dict], dict[str, dict]]:
     """Read-only helper for read_directory: returns (all_cards, by_contact_name_map)."""
     if not _tables_exist(conn):
