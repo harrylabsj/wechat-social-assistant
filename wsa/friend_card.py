@@ -107,11 +107,16 @@ def _clean_text(value: str, limit: int = 200) -> str:
     return s[:limit]
 
 
+PROTECT_SHANG = ("向上", "以上", "之上", "而上", "追上", "登上", "爱上", "赶上", "掌上")
+
+
 def _clean_nickname(raw: str) -> str:
     s = raw.strip().rstrip("♂♀♂️♀️").strip()
-    # Mixed Latin+CJK nickname followed by OCR of the blue gender glyph ("上").
-    if len(s) >= 3 and s.endswith("上") and re.search(r"[A-Za-z]", s[:-1]):
-        s = s[:-1].rstrip()
+    s = re.sub(r"(?:\.\.\.|…|⋯)+$", "", s).strip()
+    # Gender glyph OCR commonly becomes trailing 上; keep idiomatic Chinese endings like 向上/以上.
+    if s.endswith("上") and not any(s.endswith(p) for p in PROTECT_SHANG):
+        if (re.search(r"[A-Za-z]", s[:-1]) and len(s) >= 3) or (len(s) >= 4 and re.search(r"[\u4e00-\u9fff]$", s[:-1])):
+            s = s[:-1].rstrip()
     return s[:80]
 
 
@@ -121,8 +126,25 @@ def _row_dict(row) -> dict:
     return dict(row)
 
 
+SECTION_LABEL_SET = {
+    "朋友资料", "更多信息", "详细资料", "备注", "备注名", "共同群聊", "个性签名",
+    "签名", "来源", "朋友来源", "添加来源", "添加时间", "添加日期", "标签", "电话", "手机号",
+}
+
+
+def _is_ui_label_or_button(text: str) -> bool:
+    t = text.strip()
+    nl = _norm_label(t)
+    return (nl in LABEL_MAP or t in SECTION_HEADERS or t in BUTTON_TEXTS or t == "朋友圈"
+            or nl in SECTION_LABEL_SET)
+
+
 def parse_friend_profile_observations(observations, *, source_name: str = "") -> dict:
-    """Parse WeChat friend profile fields from right-panel OCR observations."""
+    """Parse WeChat friend profile fields from full-page or popup-card OCR observations.
+
+    Only the dominant section-label column and its aligned value column are read.
+    Sidebar lists, chat bubbles behind/around popups, OS menu bars and buttons are excluded.
+    """
     items = []
     for idx, o in enumerate(observations or ()):
         get = (lambda k: o.get(k)) if isinstance(o, dict) else (lambda k: getattr(o, k, None))
@@ -131,68 +153,129 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         if not bbox or not text or len(bbox) != 4:
             continue
         x, y, w, h = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
-        # Drop OS menu bar / mobile status strip at very top of screen.
         if y >= .965:
             continue
         items.append(dict(i=idx, text=text, x=x, y=y, w=w, h=h, right=x + w))
 
-    # Anchor labels on the right panel (never sidebar labels with x <= .30).
-    anchors = [r for r in items if r["x"] > .30 and _norm_label(r["text"]) in ANCHOR_LABELS]
-    if not anchors:
+    # 1. Locate the body section-label column L using known section labels (x > .25, never sidebar).
+    sec_anchors = [r for r in items if r["x"] > .25 and _norm_label(r["text"]) in SECTION_LABEL_SET
+                   and (r["text"].strip() == _norm_label(r["text"]) or _norm_label(r["text"]) in ("朋友资料", "更多信息"))]
+    if not sec_anchors:
+        sec_anchors = [r for r in items if r["x"] > .25 and _norm_label(r["text"]) in SECTION_LABEL_SET]
+
+    best_col = []
+    for a in sec_anchors:
+        col = [r for r in sec_anchors if abs(r["x"] - a["x"]) <= .03]
+        if len(col) > len(best_col):
+            best_col = col
+    if len(best_col) < 2:
         raise ValueError("未识别到朋友资料页关键栏目（微信号、备注、添加时间等），未做任何写入。")
 
-    # Choose dominant aligned label column (friend profile labels align vertically).
-    best_col = None
-    best_count = 0
-    for a in anchors:
-        col = [r for r in anchors if abs(r["x"] - a["x"]) <= .03]
-        if len(col) > best_count:
-            best_count, best_col = len(col), col
-    label_col_x = sum(r["x"] for r in best_col) / len(best_col)
-    panel_left = label_col_x - .012
+    L = sum(r["x"] for r in best_col) / len(best_col)
+    panel_left = L - .015
 
-    panel = [r for r in items if r["x"] >= panel_left and r["y"] < .965]
+    # Inline header labels (微信号：xxx / 地区：xxx) establish the header/value column x.
+    inline_hdr_xs = []
+    for r in items:
+        parts = re.split(r"[：:]", r["text"], maxsplit=1)
+        if len(parts) == 2 and _norm_label(parts[0]) in ("微信号", "微信帐号", "微信号码", "地区"):
+            if L + .015 <= r["x"] <= L + .12:
+                inline_hdr_xs.append(r["x"])
+    if inline_hdr_xs:
+        inline_hdr_xs.sort()
+        header_x = inline_hdr_xs[len(inline_hdr_xs) // 2]
+    else:
+        header_x = L + .052
 
-    # Known labels map; section headers and action buttons are tracked separately.
+    def _near_label_x(r) -> bool:
+        return abs(r["x"] - L) <= .028 or abs(r["x"] - header_x) <= .032
+
+    # 2. Collect label rows (pure label or inline label:value) with card vertical bound above buttons.
+    button_ys = [r["y"] for r in items if r["text"].strip() in BUTTON_TEXTS and abs(r["x"] - L) < .2]
+    min_label_y = (min(button_ys) + .03) if button_ys else 0.0
     labels_rows = []
-    for r in panel:
-        nl = _norm_label(r["text"])
-        # Inline "label：value" format.
+    for r in items:
+        if r["x"] < panel_left or r["y"] <= min_label_y or not _near_label_x(r):
+            continue
         split_inline = re.split(r"[：:]", r["text"], maxsplit=1)
         if len(split_inline) == 2 and _norm_label(split_inline[0]) in LABEL_MAP:
             lbl = _norm_label(split_inline[0])
             val = split_inline[1].strip()
             labels_rows.append((r, lbl, val, True))
-        elif nl in LABEL_MAP and nl not in SECTION_HEADERS:
-            labels_rows.append((r, nl, None, False))
+        elif _norm_label(r["text"]) in LABEL_MAP:
+            labels_rows.append((r, _norm_label(r["text"]), None, False))
+
+    # Deduplicate identical inline/pure label rows (e.g. OCR overlapping passes at same position).
+    dedup_labels = []
+    for entry in labels_rows:
+        row = entry[0]
+        if any(e[1] == entry[1] and abs(e[0]["y"] - row["y"]) < .008 and abs(e[0]["x"] - row["x"]) < .012 for e in dedup_labels):
+            continue
+        dedup_labels.append(entry)
+    labels_rows = dedup_labels
 
     fields = {}
-    extra = {}
     field_evidence = {}
     field_confidence = {}
     consumed_ids = {r["i"] for r, _, _, _ in labels_rows}
+    all_label_ys = sorted(r["y"] for r, _, _, _ in labels_rows)
 
-    def _row_value(row, val):
-        return (row["i"], val)
+    # Estimate body value column V from pure-label value rows on same horizontal line.
+    value_xs = []
+    for row, lbl, inline_val, is_inline in labels_rows:
+        if is_inline:
+            continue
+        cands = [c for c in items
+                 if c["i"] != row["i"] and not _is_ui_label_or_button(c["text"])
+                 and abs(c["y"] - row["y"]) <= .012 and c["x"] >= row["right"] - .005
+                 and c["x"] <= L + .14 and c["x"] - row["right"] <= .10]
+        for c in cands:
+            value_xs.append(c["x"])
+    if value_xs:
+        value_xs.sort()
+        V = value_xs[len(value_xs) // 2]
+    else:
+        V = header_x
 
     for row, lbl, inline_val, is_inline in labels_rows:
         fkey = LABEL_MAP[lbl]
         if is_inline:
             val = inline_val
+            val_lines = []
         else:
-            # Find value observations on the same horizontal row to the right of label.
-            candidates = [r for r in panel
-                          if r["i"] != row["i"] and r["i"] not in consumed_ids
-                          and abs(r["y"] - row["y"]) <= .012
-                          and r["x"] >= row["right"] - .006
-                          and r["x"] - row["right"] <= .30
-                          and _norm_label(r["text"]) not in LABEL_MAP
-                          and r["text"].strip() not in BUTTON_TEXTS
-                          and r["text"].strip() not in SECTION_HEADERS]
-            candidates.sort(key=lambda r: r["x"])
-            val = " ".join(c["text"].strip() for c in candidates).strip()
+            candidates = [c for c in items
+                          if c["i"] != row["i"] and c["i"] not in consumed_ids
+                          and not _is_ui_label_or_button(c["text"])
+                          and abs(c["y"] - row["y"]) <= .012
+                          and abs(c["x"] - V) <= .026
+                          and c["x"] >= row["right"] - .005
+                          and c["x"] - row["right"] <= .12]
+            candidates.sort(key=lambda c: c["x"])
+            val_lines = []
             for c in candidates:
+                val_lines.append(c["text"].strip())
                 consumed_ids.add(c["i"])
+            # Multi-line wrapped values: lines below label down to the next known label above/below.
+            if lbl in ("个性签名", "签名", "描述", "朋友描述", "备注", "备注名", "电话", "手机号", "标签", "来源", "朋友来源", "添加来源"):
+                below = [y for y in all_label_ys if y < row["y"] - .015]
+                next_label_y = max(below) if below else None
+                cont = [c for c in items
+                        if c["i"] not in consumed_ids and not _is_ui_label_or_button(c["text"])
+                        and c["y"] < row["y"] - .010
+                        and (next_label_y is None or c["y"] > next_label_y + .011)
+                        and abs(c["x"] - V) <= .026 and abs(c["x"] - row["x"]) > .04]
+                cont.sort(key=lambda c: -c["y"])
+                for c in cont[:4]:
+                    val_lines.append(c["text"].strip())
+                    consumed_ids.add(c["i"])
+            val = ""
+            for piece in val_lines:
+                if not piece:
+                    continue
+                if val and val[-1].isascii() and val[-1].isalnum() and piece[0].isascii() and piece[0].isalnum():
+                    val += " " + piece
+                else:
+                    val += piece
         val = _clean_text(val, 240)
         if fkey in fields and fields[fkey] not in (None, "", []):
             continue
@@ -208,9 +291,8 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         if m_cg:
             common_groups_count = int(m_cg.group(1))
             field_confidence["common_groups_count"] = 0.95
-            field_evidence["common_groups_count"] = field_evidence.get("common_groups", {"label": "共同群聊", "value": cg_raw})
-        elif "查看" in cg_raw:
-            common_groups_count = None
+        if field_evidence.get("common_groups"):
+            field_evidence["common_groups_count"] = {"label": "共同群聊", "value": cg_raw}
 
     # Add date -> ISO YYYY-MM-DD.
     added_raw = fields.pop("added_date", "") or ""
@@ -224,9 +306,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
                 field_confidence["added_date"] = 0.96
             except ValueError:
                 added_date = ""
-        field_evidence["added_date"] = field_evidence.get("added_date", {"label": "添加时间", "value": added_raw})
-        if added_date and field_evidence.get("added_date"):
-            field_evidence["added_date"] = {"label": "添加时间", "value": added_date}
+        field_evidence["added_date"] = {"label": "添加时间", "value": added_date or added_raw}
 
     # Tags list.
     tags_raw = fields.pop("tags", "") or ""
@@ -241,36 +321,51 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
     remark_raw = fields.get("remark", "") or ""
     if remark_raw.strip() in PLACEHOLDER_REMARKS:
         remark = ""
-        field_confidence["remark"] = 1.0  # confidently unset
+        field_confidence["remark"] = 1.0
     else:
         remark = _clean_text(remark_raw, 80) if remark_raw else ""
 
-    # Nickname: column-aligned line just above 微信号 (or first anchor label).
+    # Nickname: column-aligned line(s) just above 微信号, merged top-to-bottom.
     ref_row = next((row for row, lbl, _, _ in labels_rows if lbl in ("微信号", "微信帐号")), None)
     if ref_row is None:
         ref_row = next((row for row, lbl, _, _ in labels_rows if lbl in ("地区", "备注", "添加时间")), labels_rows[0][0])
-    nick_candidates = []
-    for r in panel:
-        if r["i"] in consumed_ids:
-            continue
-        if _norm_label(r["text"]) in LABEL_MAP or r["text"].strip() in SECTION_HEADERS or r["text"].strip() in BUTTON_TEXTS:
-            continue
-        if abs(r["x"] - ref_row["x"]) <= .045 and (ref_row["y"] + .012) < r["y"] < (ref_row["y"] + .11):
-            # Skip rows that look like key:value pairs from profile body.
-            if r["text"].strip().startswith(("微信号", "地区")):
-                continue
-            nick_candidates.append(r)
-    nick_candidates.sort(key=lambda r: (-r["y"], r["x"]))
-    nickname_raw = nick_candidates[0]["text"] if nick_candidates else ""
-    nickname = _clean_nickname(nickname_raw)
+    nick_rows = [r for r in items
+                 if r["i"] not in consumed_ids and not _is_ui_label_or_button(r["text"])
+                 and abs(r["x"] - header_x) <= .038
+                 and (ref_row["y"] + .010) < r["y"] < (ref_row["y"] + .14)
+                 and not r["text"].strip().startswith(("微信号", "地区", "昵称"))]
+    # Group fragments on the same visual line by y proximity.
+    line_groups = []
+    for r in sorted(nick_rows, key=lambda r: (-r["y"], r["x"])):
+        grp = next((g for g in line_groups if abs(g[0]["y"] - r["y"]) <= .011), None)
+        if grp is None:
+            line_groups.append([r])
+        else:
+            grp.append(r)
+    line_texts = []
+    for grp in sorted(line_groups, key=lambda g: -max(r["y"] for r in g)):
+        grp.sort(key=lambda r: r["x"])
+        txt = "".join(r["text"].strip() for r in grp).strip()
+        txt = re.sub(r"(?:\.\.\.|…|⋯)+$", "", txt)
+        if txt:
+            line_texts.append(txt)
+    nickname_raw = "\n".join(line_texts) if line_texts else ""
+    joined_nick = ""
+    for part in line_texts:
+        if joined_nick and joined_nick[-1].isascii() and joined_nick[-1].isalnum() and part[0].isascii() and part[0].isalnum():
+            joined_nick += " " + part
+        else:
+            joined_nick += part
+    nickname = _clean_nickname(joined_nick)
 
-    # Extra label:value pairs (non-empty, unknown labels with colon or aligned labels) for future AI.
-    extra_consumed_label_ids = set(consumed_ids)
-    for r in panel:
-        if r["i"] in consumed_ids:
+    # Extra unknown inline label:value pairs strictly inside label/header columns below nickname.
+    extra = {}
+    nick_bottom_y = max((r["y"] for r in nick_rows), default=ref_row["y"]) - .03
+    for r in items:
+        if r["i"] in consumed_ids or r["y"] > nick_bottom_y or r["y"] <= min_label_y or not _near_label_x(r):
             continue
         txt = r["text"].strip()
-        if txt in BUTTON_TEXTS or txt in SECTION_HEADERS or txt == "朋友圈":
+        if _is_ui_label_or_button(txt):
             continue
         parts = re.split(r"[：:]", txt, maxsplit=1)
         if len(parts) == 2:
@@ -278,7 +373,6 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
             if lname and lval and 1 <= len(lname) <= 16 and lname not in LABEL_MAP:
                 if lname not in extra and lname not in SECTION_HEADERS:
                     extra[lname] = lval
-                    extra_consumed_label_ids.add(r["i"])
 
     if not nickname:
         nickname = remark or _clean_text(extra.get("昵称", ""), 80)
@@ -286,7 +380,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         raise ValueError("未能识别联系人昵称，未做任何导入。")
     display_name = remark or nickname
 
-    moments_section = any(r["text"].strip() == "朋友圈" for r in panel)
+    moments_section = any(r["text"].strip() == "朋友圈" and abs(r["x"] - L) <= .03 for r in items)
 
     result = dict(
         nickname=nickname,
@@ -309,7 +403,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
     )
     result["field_evidence"]["nickname"] = {"label": "昵称", "value": nickname_raw}
     result["field_confidence"].setdefault("nickname", 0.85 if nickname_raw else 0.6)
-    if nickname and nickname != nickname_raw:
+    if nickname and nickname != joined_nick:
         result["field_confidence"]["nickname"] = 0.9
     if result["wechat_id"]:
         result["field_confidence"]["wechat_id"] = max(result["field_confidence"].get("wechat_id", 0), 0.95)

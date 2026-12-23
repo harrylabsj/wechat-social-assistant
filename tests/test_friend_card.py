@@ -69,6 +69,36 @@ class ParserTests(unittest.TestCase):
         d2 = friend_card.parse_friend_profile_observations(sample_obs(nickname="奋斗向上"))
         self.assertEqual(d2["nickname"], "奋斗向上")
 
+    def test_popup_card_layout_multiline_nickname_and_signature(self):
+        rows = [
+            obs("•微信 文件 编辑", .013, .975, .1),
+            obs("聊天标题-某人", .254, .928, .12),  # background chat header, outside card x
+            obs("我通过了你的朋友验证请求", .298, .796, .22, .02),  # chat bubble above card
+            obs("葛示例-行业研究⋯", .353, .624, .10, .02),
+            obs("网络专版上", .353, .597, .067, .02),
+            obs("微信号：demo_pop_778", .355, .575, .08, .014),
+            obs("地区：测试大陆", .355, .557, .06, .013),
+            obs("朋友资料", .302, .499, .04), obs("备注", .302, .470, .02), obs("添加备注名", .355, .474, .045),
+            obs("朋友圈", .302, .418, .03), obs("更多信息", .302, .347, .04),
+            obs("共同群聊", .302, .318, .04), obs("1个", .349, .318, .02),
+            obs("个性签名", .302, .290, .04), obs("充电网络超充，万桩", .353, .286, .094),
+            obs("畅通无阻覆盖", .353, .266, .065), obs("来源", .302, .242, .02),
+            obs("通过群聊添加", .352, .242, .06), obs("添加时间", .302, .215, .04), obs("2026-12-07", .353, .217, .055),
+            obs("发消息", .315, .116, .025), obs("语音聊天", .366, .116, .034),
+            obs("远处的聊天回复内容", .882, .300, .08, .018),
+        ]
+        d = friend_card.parse_friend_profile_observations(rows)
+        self.assertEqual(d["nickname"], "葛示例-行业研究网络专版")
+        self.assertEqual(d["wechat_id"], "demo_pop_778")
+        self.assertEqual(d["signature"], "充电网络超充，万桩畅通无阻覆盖")
+        self.assertEqual(d["common_groups_count"], 1)
+        self.assertEqual(d["added_date"], "2026-12-07")
+        self.assertEqual(d["source_info"], "通过群聊添加")
+        dumped = json.dumps(d, ensure_ascii=False)
+        self.assertNotIn("我通过了你的朋友验证请求", dumped)
+        self.assertNotIn("远处的聊天回复", dumped)
+        self.assertNotIn("聊天标题", dumped)
+
     def test_inline_remark_and_separate_row_pairing(self):
         d = friend_card.parse_friend_profile_observations(sample_obs(remark_inline=True, remark_val="老张·合作"))
         self.assertEqual(d["remark"], "老张·合作")
