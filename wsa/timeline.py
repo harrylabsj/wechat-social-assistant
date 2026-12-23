@@ -72,6 +72,7 @@ class Bubble:
     anchor_raw: str | None = None
     kind: str = "text"
     ink: str | None = None
+    position: tuple[float, float] | None = None
 
 
 FILE_EXT = re.compile(r"\.[A-Za-z0-9]{2,4}$")
@@ -583,6 +584,13 @@ def _calib_pair_from_cand(cand, C):
     return None
 
 
+def _possible_glyph_drift(x, y):
+    if len(x) < 20 or len(x) != len(y):
+        return False
+    changes = [u+v for u, v in zip(x, y) if u != v]
+    return len(changes) == 1 and not re.search(r"[0-9不无勿未非别否莫]", changes[0])
+
+
 def equivalent(a, b):
     if getattr(a, "kind", "text") != getattr(b, "kind", "text"):
         return False
@@ -595,10 +603,7 @@ def equivalent(a, b):
     x, y = normalized(a.body), normalized(b.body)
     if x == y:
         return True
-    if not a.ink or a.ink != b.ink or len(x) != len(y) or len(x) < 20:
-        return False
-    changes = [(u, v) for u, v in zip(x, y) if u != v]
-    return len(changes) == 1 and not re.search(r"[0-9不无勿未非别否莫]", "".join(changes[0]))
+    return bool(a.ink and a.ink == b.ink and _possible_glyph_drift(x, y))
 
 
 def overlap(old, new):
@@ -624,15 +629,111 @@ def overlap(old, new):
     return best
 
 
+def _stationary_subset(old, new):
+    """A one-to-one subsequence at the same OCR coordinates, not a text set."""
+    if not new or len(new) > len(old):
+        return {}
+    matches = {}
+    start = 0
+    for j, b in enumerate(new):
+        for k in range(start, len(old)):
+            a = old[k]
+            if a.anchor != b.anchor or not equivalent(a, b):
+                continue
+            same_ink = a.ink and a.ink == b.ink
+            if not same_ink and not (a.position and b.position
+                    and abs(a.position[0] - b.position[0]) <= .02
+                    and abs(a.position[1] - b.position[1]) <= .014):
+                continue
+            matches[j] = k
+            start = k + 1
+            break
+        else:
+            return {}
+    return matches
+
+
+def _anchored_overlap(old, new):
+    """Use shared clock and consistent scroll motion to bridge OCR holes."""
+    best = {}
+    for shift in range(1-len(new), len(old)):
+        aligned = {}
+        offsets = []
+        anchored = False
+        support = set()
+        for j in range(max(0, -shift), min(len(new), len(old)-shift)):
+            k = j + shift
+            a, b = old[k], new[j]
+            if not (a.position and b.position and a.direction == b.direction and a.kind == b.kind):
+                continue
+            if abs(a.position[0] - b.position[0]) > .025:
+                continue
+            if a.anchor and b.anchor and a.anchor[0] != b.anchor[0]:
+                continue
+            if equivalent(a, b):
+                aligned[j] = k
+                if a.anchor and a.anchor == b.anchor:
+                    anchored = True
+            else:
+                # One drifting glyph may corroborate the offset, but never
+                # discard that changed message (including negations/amounts).
+                x, y = normalized(a.body), normalized(b.body)
+                if len(x) < 20 or len(x) != len(y) or sum(u != v for u, v in zip(x, y)) != 1:
+                    continue
+            support.add(normalized(b.body))
+            offsets.append(b.position[1] - a.position[1])
+        if not anchored or len(aligned) <= len(best):
+            continue
+        # An unchanged anchored slot can stand alone when other slots
+        # have changed. A scroll needs a second, distinct corroborating row.
+        if len(support) >= 2 and max(offsets) - min(offsets) <= .025:
+            best = aligned
+        elif shift == 0 and all(abs(dy) <= .014 for dy in offsets):
+            fixed = {j: k for j, k in aligned.items()
+                     if new[j].anchor and new[j].anchor == old[k].anchor}
+            if len(fixed) > len(best):
+                best = fixed
+    return best
+
+
 class Stream:
     """Bounded per-conversation comparison. Retain raw evidence even for reused bubbles."""
     def __init__(self):
         self.previous = {}
+        self.complete = {}
+        self.penultimate = {}
 
     def delta(self, owner, at, batch):
         """Emit new bubbles; trim only a proven multi-line scroll boundary."""
         previous_at, prior = self.previous.get(owner, (at, []))
+        older_at, older = self.penultimate.get(owner, (at, []))
+        self.penultimate[owner] = previous_at, prior
         reused = self.add(owner, at, batch)
+        # One intervening frame may have a selection overlay or OCR drift.
+        # Only reuse a full visual match, or an anchored turn between two
+        # unchanged neighbours. Never treat the changed text as equivalent.
+        if (older and batch and older_at.date() == at.date()
+                and older_at <= previous_at <= at):
+            if len(older) == len(batch) and all(
+                x.ink and x.ink == y.ink and x.anchor == y.anchor and equivalent(x, y)
+                for x, y in zip(older, batch)
+            ):
+                return
+            if len(prior) == len(batch):
+                for j in range(1, len(batch)-1):
+                    if j in reused or reused.get(j-1) != j-1 or reused.get(j+1) != j+1:
+                        continue
+                    a, b = prior[j], batch[j]
+                    if not (a.position and b.position and a.anchor and a.anchor == b.anchor
+                            and a.direction == b.direction and a.kind == b.kind == "text"
+                            and abs(a.position[1] - b.position[1]) <= .014
+                            and abs(a.position[0] - b.position[0]) <= .02):
+                        continue
+                    if not _possible_glyph_drift(normalized(a.body), normalized(b.body)):
+                        continue
+                    if (sum(equivalent(b, other) for other in batch) == 1
+                            and any(b.anchor == other.anchor and equivalent(b, other) for other in older)):
+                        reused[j] = j
         for j, msg in enumerate(batch):
             if j in reused:
                 continue
@@ -653,18 +754,35 @@ class Stream:
     def add(self, owner, at, batch):
         old_at, old = self.previous.get(owner, (at, []))
         self.previous[owner] = at, batch
+        complete = self.complete.pop(owner, None)
         seconds = (at-old_at).total_seconds()
         if not 0 <= seconds <= 48*3600:
             return {}
+        same_day = old_at.date() == at.date()
+        if same_day and old and batch:
+            # A partial OCR read may omit one or more bubbles. Recover only
+            # at their original positions. All scroll and prefix comparisons
+            # below still use the actual immediately preceding frame.
+            reference = complete if complete is not None else old
+            stationary = _stationary_subset(reference, batch[:len(reference)])
+            if stationary:
+                if len(batch) < len(reference):
+                    self.complete[owner] = reference
+                return stationary
         # Compare the entire preceding viewport, including previously suppressed
         # bubbles. Match each occurrence at most once and keep a newly appended
         # identical reply. A different time anchor always starts a new turn.
-        if seconds <= 900 and old_at.date() == at.date() and old and batch:
+        if seconds <= 900 and same_day and old and batch:
             common = min(len(old), len(batch))
             if all(equivalent(old[i], batch[i]) and old[i].anchor == batch[i].anchor
                    for i in range(common)):
                 return {i: i for i in range(common)}
         matches = overlap(old, batch)
+        if (same_day and any(b.anchor for b in batch)
+                and (seconds > 900 or len(matches) < min(len(old), len(batch)))):
+            anchored = _anchored_overlap(old, batch)
+            if anchored and (seconds > 900 or len(anchored) > len(matches)):
+                return anchored
         if seconds > 900:
             # Redisplaying yesterday's viewport needs stronger evidence than a scroll.
             exact = {normalized(batch[j].body) for j,k in matches.items()
@@ -715,6 +833,14 @@ def frames(conn, since=None, until=None, watch_only=False):
         image_paths = {r[0]: r[1] for r in conn.execute("select id, image_path from captures").fetchall()}
     except Exception:
         image_paths = {}
+    # Only explicit, still-active user links share a viewport. A display
+    # name or an unconfirmed legacy link is not sufficient evidence.
+    aliases = {}
+    if conn.execute("select 1 from sqlite_master where type='table' and name='contact_link_confirmations'").fetchone():
+        aliases = {r[0]: (r[1], r[2]) for r in conn.execute("""
+            select l.member_id,l.primary_id,p.name from contact_links l
+            join contact_link_confirmations v using(member_id,primary_id)
+            join people p on p.id=l.primary_id""")}
     prepared = []
     for cid, records in groupby(conn.execute(query, args), key=lambda r:r[0]):
         rows = list(records)
@@ -765,7 +891,13 @@ def frames(conn, since=None, until=None, watch_only=False):
             img_p = image_paths.get(cid)
             img_path = Path(img_p) if img_p and Path(img_p).is_file() else _bp.find_image_for_timestamp(db_path, stamp_iso)
             bboxes = _bp.detect_bubble_boxes(img_path) if img_path is not None else None
-        yield cid, (owner, layout.title), layout.title if name in UNASSIGNED else name, at, bubbles(layout, at, geom=geom, bboxes=bboxes)
+        batch = bubbles(layout, at, geom=geom, bboxes=bboxes)
+        for bubble in batch:
+            if bubble.slots:
+                top = max((layout.body[i] for i in bubble.slots), key=lambda r: r.bbox_y)
+                bubble.position = (top.bbox_x, top.bbox_y)
+        key = aliases.get(owner, (owner, layout.title))
+        yield cid, key, layout.title if name in UNASSIGNED else name, at, batch
 
 
 def reconstruct(conn, since=None, until=None, watch_only=False):
