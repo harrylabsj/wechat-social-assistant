@@ -3,7 +3,8 @@
 Privacy and storage rules:
 - Parse ONLY the right-side WeChat friend profile panel. Sidebar contact lists,
   OS menu bars and action buttons are excluded before field extraction.
-- OCR runs locally through macOS Vision (`ocr.ocr_image_observations`). No
+- OCR runs locally through macOS Vision or Windows built-in WinRT
+  `Windows.Media.Ocr` offline OCR (`ocr.ocr_image_observations`). No
   network upload, no cloud model and no URL input.
 - Storage is additive (`contact_friend_cards` + audit event table). Explicit
   import creates these tables on demand and idempotently adds card columns via
@@ -17,6 +18,7 @@ from datetime import date
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import sqlite3
@@ -428,7 +430,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
     result = dict(
         nickname=nickname,
         display_name=display_name,
-        wechat_id=(fields.get("wechat_id") or "").strip() or None,
+        wechat_id=re.sub(r"\s+", "", fields.get("wechat_id") or "") or None,
         remark=remark,
         region=_clean_text(fields.get("region", ""), 80) or None,
         phone=_clean_text(fields.get("phone", ""), 40) or None,
@@ -580,20 +582,107 @@ def _public_snapshot(parsed: dict) -> dict:
 
 
 def _image_size(path: Path) -> tuple[int, int]:
-    import subprocess
-    r = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
-                       capture_output=True, text=True, timeout=10)
-    vals = []
-    for line in r.stdout.splitlines():
-        if "pixelWidth:" in line or "pixelHeight:" in line:
-            vals.append(int(line.split(":")[-1].strip()))
-    if len(vals) < 2 or vals[0] <= 0 or vals[1] <= 0:
-        raise ValueError("无法读取图片尺寸。")
-    return vals[0], vals[1]
+    import struct
+    with Path(path).open("rb") as fh:
+        head = fh.read(262144)
+    if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", head[16:24])
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    if len(head) >= 10 and head[:2] == b"\xff\xd8":
+        off = 2
+        sof = set(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+        while off + 9 < len(head):
+            if head[off] != 0xFF:
+                off += 1
+                continue
+            marker = head[off + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                off += 2
+                continue
+            seglen = struct.unpack(">H", head[off + 2:off + 4])[0]
+            if seglen < 2:
+                break
+            if marker in sof:
+                h, w = struct.unpack(">HH", head[off + 5:off + 9])
+                if w > 0 and h > 0:
+                    return int(w), int(h)
+                break
+            off += 2 + seglen
+    if len(head) >= 10 and head[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", head[6:10])
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    if len(head) >= 26 and head[:2] == b"BM":
+        w, h = struct.unpack("<ii", head[18:26])
+        if w > 0 and h != 0:
+            return int(w), abs(int(h))
+
+    import subprocess, shutil
+    if platform.system() != "Windows" and shutil.which("sips"):
+        r = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
+                           capture_output=True, text=True, timeout=10)
+        vals = []
+        for line in r.stdout.splitlines():
+            if "pixelWidth:" in line or "pixelHeight:" in line:
+                vals.append(int(line.split(":")[-1].strip()))
+        if len(vals) >= 2 and vals[0] > 0 and vals[1] > 0:
+            return vals[0], vals[1]
+    raise ValueError("无法读取图片尺寸。")
+
+
+AVATAR_CROP_PS1 = r"""param(
+    [Parameter(Mandatory = $true)][string]$ImagePath,
+    [Parameter(Mandatory = $true)][string]$OutPath,
+    [Parameter(Mandatory = $true)][int]$Left,
+    [Parameter(Mandatory = $true)][int]$Top,
+    [Parameter(Mandatory = $true)][int]$Size,
+    [Parameter(Mandatory = $true)][int]$TargetSize
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+$src = [System.Drawing.Image]::FromFile($ImagePath)
+try {
+    if ($Left -lt 0 -or $Top -lt 0 -or $Size -le 0 -or ($Left + $Size) -gt $src.Width -or ($Top + $Size) -gt $src.Height) {
+        exit 3
+    }
+    $dst = New-Object System.Drawing.Bitmap($TargetSize, $TargetSize)
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($dst)
+        try {
+            $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $destRect = New-Object System.Drawing.Rectangle(0, 0, $TargetSize, $TargetSize)
+            $srcRect = New-Object System.Drawing.Rectangle($Left, $Top, $Size, $Size)
+            $g.DrawImage($src, $destRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel)
+        } finally {
+            $g.Dispose()
+        }
+        $dst.Save($OutPath, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+    } finally {
+        $dst.Dispose()
+    }
+} finally {
+    $src.Dispose()
+}
+exit 0
+"""
+
+
+def _extract_avatar_windows(path: Path, out_jpg: Path, left: int, top: int, size: int, target: int) -> bytes | None:
+    from . import windows_ocr
+    res = windows_ocr.run_powershell(
+        AVATAR_CROP_PS1,
+        ["-ImagePath", str(path), "-OutPath", str(out_jpg), "-Left", str(left), "-Top", str(top),
+         "-Size", str(size), "-TargetSize", str(target)],
+        timeout=30,
+    )
+    if res.returncode != 0 or not out_jpg.is_file():
+        return None
+    return out_jpg.read_bytes()
 
 
 def extract_avatar_photo(image_file, geom: dict | None):
-    """Crop square avatar left of header column with system sips, encode compact JPEG."""
+    """Crop square avatar left of header column (sips on macOS, System.Drawing on Windows)."""
     if not geom:
         return None
     import subprocess, tempfile
@@ -608,8 +697,16 @@ def extract_avatar_photo(image_file, geom: dict | None):
         if S < 16 or left < 0 or top < 0 or left + S > W or top + S > H:
             return None
         with tempfile.TemporaryDirectory(prefix="fc-avatar-") as td:
-            crop_png = Path(td) / "crop.png"
             out_jpg = Path(td) / "avatar.jpg"
+            if platform.system() == "Windows":
+                raw = _extract_avatar_windows(path, out_jpg, left, top, S, min(S, 160))
+                if raw is not None and len(raw) >= 4 and raw[:3] == b"\xff\xd8\xff" and len(raw) <= 262144:
+                    return raw, "image/jpeg"
+                return None
+            import shutil
+            if not shutil.which("sips"):
+                return None
+            crop_png = Path(td) / "crop.png"
             subprocess.run(["sips", "-c", str(S), str(S), "--cropOffset", str(top), str(left), str(path), "--out", str(crop_png)],
                            capture_output=True, timeout=15, check=True)
             subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "80", str(crop_png), "--out", str(out_jpg)],
@@ -617,7 +714,7 @@ def extract_avatar_photo(image_file, geom: dict | None):
             raw = out_jpg.read_bytes()
             if len(raw) >= 4 and raw[:3] == b"\xff\xd8\xff" and len(raw) <= 262144:
                 return raw, "image/jpeg"
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
         return None
     return None
 

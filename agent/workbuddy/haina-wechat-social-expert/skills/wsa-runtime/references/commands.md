@@ -20,7 +20,7 @@
 | list_handoffs | 无参。仅当前 WorkBuddy 内置撰稿协作。stale 表示需要重新核对 |
 | list_drafts | 可选 name、status、page；默认 draft，其他状态 approved、dismissed、sent |
 | retention_preview | 无参。只读预览到期的已登记原图，绝不清除采集正文 |
-| preview_friend_card | image_file（本地图片绝对路径，不接受 URL）。只读本机 OCR 解析朋友资料截图右侧资料区，返回昵称、微信号、地区、备注、共同群聊数、添加时间等字段与来源哈希，不写库 |
+| preview_friend_card | image_file（本地图片绝对路径，不接受 URL）。只读本机离线 OCR（macOS Vision；Windows 用系统自带 Windows.Media.Ocr）解析朋友资料截图右侧资料区，返回昵称、微信号、地区、备注、共同群聊数、添加时间等字段与来源哈希，不写库 |
 | list_friend_cards | 可选 query、region、tag、page、page_size。只读查询已导入的朋友资料卡 14 项字段（名字 name/nickname、备注名 remark、电话 phone、关系 relationship、标签 tags、备忘 memo、照片 has_photo/photo_data_url、权限 permission、签名 signature、来源 source_info、共同群聊 common_groups_count、地区 region、添加时间 added_date、AI 摘要 ai_summary/summary 及 summary_meta），另含微信号与来源追溯，供对话查看和未来 AI 分析 |
 | get_friend_card | card_id、wechat_id 或 query 三选一，可选 with_history。只读返回资料卡详情与字段变更历史；同名多条时返回 ambiguous=true 和候选列表，不猜测 |
 | list_crm_suggestions | 可选 person_ref 或 name、page。只读返回当前 pending 建议，field 区分 category（主分类）、tag（长期标签）、topic（近期主题）；带 suggestion_id、evidence_refs、evidence_excerpt、reason、confidence_level、last_evidence_at、conflicts。同证据已拒绝的不返回 |
@@ -101,7 +101,7 @@ bash scripts/run.sh watch_status
 ### 朋友资料截图导入、资料卡维护与 AI 摘要
 
 用户给出本地朋友资料页截图路径或拖入截图文件时：
-1. 先用 `preview_friend_card` 本机识别并展示右侧资料区字段（昵称、微信号、地区、备注、电话、个性签名、标签、朋友权限、共同群聊、来源、添加时间等）。左侧联系人列表、系统菜单栏和“添加备注名”占位文字不会作为资料导入。只使用本机 Vision OCR，不上传截图到外部服务。
+1. 先用 `preview_friend_card` 本机识别并展示右侧资料区字段（昵称、微信号、地区、备注、电话、个性签名、标签、朋友权限、共同群聊、来源、添加时间等）。左侧联系人列表、系统菜单栏和“添加备注名”占位文字不会作为资料导入。只使用本机离线 OCR（macOS 用系统 Vision；Windows 用系统自带 WinRT `Windows.Media.Ocr`，经系统自带 Windows PowerShell 5.1 调用，不上传截图、无需联网或第三方 OCR 软件）。Windows 要求 Windows 10/11、Python 3.11+、已安装对应语言的“光学字符识别 (OCR)”可选语言功能（中文 Windows 通常默认已装中文 OCR）；默认采用用户配置文件 OCR 语言，缺失时回退 `zh-Hans-CN`/`en-US`，也可用环境变量 `WSA_OCR_LANGUAGE`（如 `zh-Hans-CN`）指定已安装语言。头像裁剪 macOS 用 `sips`，Windows 用系统 .NET `System.Drawing`，失败均不影响文字入库。
 2. 向用户回显识别到的字段并确认导入；得到明确同意后调用 `import_friend_card`（传 `image_file` 和确认参数）。导入时会用本机 `sips` 裁剪头像为紧凑 JPEG 存为 BLOB（裁剪失败不影响文字字段入库）。写入成功后提示到工作台「资料卡」页签查看或刷新。
 3. 补充或修正资料卡字段（如关系、备忘、电话、权限、标签）时，先读取当前 `get_friend_card` 结果，向用户回显字段前后变化并取得明确同意，再调用 `update_friend_card`（`confirmed=true`、`confirmation_text="update friend card"`，携带 `expected_updated_at` 防并发覆盖）。两个工作台页面均为只读，不在页面表单里改库。
 4. 生成「摘要（AI 画像）」的标准流程：先用只读 `get_friend_card` / `get_contact_profile` / `recent_messages` / `search_messages` 获取该联系人的资料卡字段和**本地私聊记录**；仅依据读到的真实聊天与资料字段，在对话中归纳 3–5 句主要画像（职业/业务方向、与本人关系、近期关注或合作点、沟通风格或待跟进事项，证据不足处明确说明，严禁编造谈话内容）；把摘要草稿回显用户确认后，调用 `update_friend_card` 写入 `ai_summary`，`summary_source` 取 `workbuddy_ai`（本地模型生成取 `local_model`，人工撰写取 `manual`），并在 `summary_basis` 记录参考的 `message_count`、`capture_ids` 或简短 `note`（无足够私聊记录时在摘要与 note 中如实注明“暂无足够私聊记录，仅基于资料卡”）。再次 OCR 导入截图不会覆盖已写入的 `ai_summary`、`relationship`、`memo`。
