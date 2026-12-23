@@ -55,9 +55,10 @@ def _eligible(conn, path):
 
 
 def _message_text(body, title):
-    """Keep short replies and multi-line bubbles, but exclude interface text."""
+    """Keep short replies and multi-line bubbles, but exclude interface and file-card chrome text."""
+    from .timeline import filter_file_fragment_lines
     lines = []
-    for raw in body.splitlines():
+    for raw in filter_file_fragment_lines(body).splitlines():
         line = raw.strip()
         if (not line or line == title or _crm_content_noise(line) or CLOCK.fullmatch(normalized(line))
                 or re.search(r'^(?:我是|我通过|来自|通过|你通过|对方通过|你已添加).{0,15}群|群聊[“「【"]|群公告|群成员', line)
@@ -86,7 +87,7 @@ def _conversation(conn, groups):
         if not body:
             return
         info = structuring.classify(body)
-        if info["kind"] == "system":
+        if info["kind"] in ("system", "file"):
             return
         speaker = {"incoming": row["title"], "outgoing": "我", "unknown": "发送者待确认"}[direction]
         basis = anchor[1] if anchor else "unknown"
@@ -121,7 +122,8 @@ def _conversation(conn, groups):
             continue
         # No usable geometry (manual entries, reviewed text, legacy records).
         # Never infer authorship from a pronoun or the owner of a capture.
-        for line in row["body"].splitlines():
+        cleaned_body = _message_text(row["body"], row["title"])
+        for line in cleaned_body.splitlines():
             direction = "unknown"
             if row["source"] in ("manual", "dashboard-text"):
                 match = re.match(r"^\s*(我|" + re.escape(row["title"]) + r")\s*[:：]\s*(.+)$", line)
@@ -149,6 +151,8 @@ def _directory(conn, path, now, requested):
     actions = {r["name"]: r for r in proactive._brief(conn, now)["items"]}
     cards = []
     active = followups = count = 0
+    from . import friend_card as _fc
+    friend_cards_all, friend_cards_by_name = _fc.directory_friend_cards(conn)
     for name, rows in groups.items():
         ids = {r["cid"] for r in rows}
         count += len(ids)
@@ -171,6 +175,7 @@ def _directory(conn, path, now, requested):
         person_ids = {r["person_id"] for r in rows}
         linked_tasks = by_name[name]
         tag_list = crm.tags(fields.get("tags",""))
+        _fc_match = next((friend_cards_by_name[k] for k in (name, fields.get("remark") or "") if k in friend_cards_by_name), None)
         cards.append(dict(name=name, kind="direct", is_valid_contact=True,
                           tag_list=[redact_text(t) for t in tag_list], tasks=linked_tasks,
                           missing_fields=[k for k in ("category","tags","notes") if not fields.get(k,"").strip()],
@@ -184,12 +189,15 @@ def _directory(conn, path, now, requested):
                           interaction_count=len(ids), summary=preview, timeline=timeline, message_count=total,
                           next_action=next_action, source_chats=list(dict.fromkeys(r["title"] for r in rows)),
                           **{field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}))
+        if _fc_match is not None:
+            cards[-1]["friend_card"] = _fc_match
     unknown_interaction = sum(1 for c in cards if not c["interaction_known"])
     stats = dict(contacts=len(cards), interactions=count, captures=count, active_7d=active,
                  active_7d_confirmed=active, interaction_unknown_count=unknown_interaction, followups=followups)
     capabilities = crm22.capabilities(conn)
-    return dict(policy=POLICY, generated_at=now.isoformat(timespec="seconds"), capabilities=capabilities,
-                crm=dict(stats=stats, contacts=cards, tasks=tasks, capabilities=capabilities, **crm.dimensions(cards)),
+    return dict(policy=POLICY, generated_at=now.isoformat(timespec="seconds"), capabilities=capabilities, friend_cards=friend_cards_all,
+                crm=dict(stats=stats, contacts=cards, tasks=tasks, capabilities=capabilities,
+                         friend_cards=friend_cards_all, **crm.dimensions(cards)),
                 overview=dict(counts=dict(contacts=len(cards),captures=count)),
                 outreach=[])
 

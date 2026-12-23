@@ -202,8 +202,12 @@ def ocr_image(image_path: Path | str, *, build: bool = True) -> str:
 
 
 def ocr_image_observations(image_path: Path | str, *, build: bool = True) -> tuple[OCRObservation, ...]:
-    if platform.system() != "Darwin":
-        raise CaptureError("OCR helper currently supports macOS only.")
+    system = platform.system()
+    if system == "Windows":
+        from . import windows_ocr
+        return windows_ocr.ocr_image_observations(image_path)
+    if system != "Darwin":
+        raise CaptureError("OCR helper supports macOS (Vision) and Windows (Windows.Media.Ocr offline OCR) only.")
     binary = ensure_ocr_helper() if build else OCR_BINARY
     if not binary.exists():
         raise CaptureError(f"OCR helper is not built. Run: swiftc {OCR_SOURCE} -o {OCR_BINARY}")

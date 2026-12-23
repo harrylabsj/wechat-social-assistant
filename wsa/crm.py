@@ -309,8 +309,32 @@ def task_view(conn, groups, messages, today):
         if cid not in cids:
             cids.append(cid)
 
+    seen_candidate = {}
+    merged_cids = {}
+    skip_tids = set()
+    for tid in sorted(task_rows):
+        row, cids = task_rows[tid]
+        if row["status"] != "candidate" or not cids:
+            continue
+        key = (by_capture.get(cids[0], row["owner"]), _norm(row["title"] or row["evidence"]))
+        if not key[1]:
+            continue
+        keep = seen_candidate.get(key)
+        if keep is None:
+            seen_candidate[key] = tid
+            merged_cids[tid] = list(cids)
+            continue
+        keep_cids = merged_cids.setdefault(keep, list(task_rows[keep][1]))
+        for c in cids:
+            if c not in keep_cids:
+                keep_cids.append(c)
+        skip_tids.add(tid)
+
     result = []
     for tid, (row, source_cids) in task_rows.items():
+        if tid in skip_tids:
+            continue
+        source_cids = merged_cids.get(tid, source_cids)
         name = by_capture[source_cids[0]]
         m = meta_map.get(tid)
         pool = []
@@ -491,7 +515,9 @@ def scan(db):
                         primary_message=excluded.primary_message,
                         followup_actor=case when excluded.followup_actor in ('me','other') then excluded.followup_actor else crm22_task_meta.followup_actor end""",
                         (tid, mid, fu if fu in ("me", "other") else "unknown"))
-            _merge_duplicate_candidates(conn)
+
+        _merge_duplicate_candidates(conn)
+        if has_crm:
             crm22.prune_orphans(conn)
 
         after_ids = {r[0] for r in conn.execute("select id from commitments")}

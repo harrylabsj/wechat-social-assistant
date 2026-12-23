@@ -12,12 +12,13 @@ VERSION = "2.2.0"
 READ = {
     "open_workbench",
     "query_crm", "get_contact_profile", "list_crm_suggestions", "preview_crm_changes",
+    "preview_friend_card", "list_friend_cards", "get_friend_card",
     "watch_status", "get_daily_brief", "get_memory_card", "list_commitments",
     "prepare_followup", "local_model_status", "list_handoffs", "list_drafts",
     "recent_messages", "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
-    "update_contact_profiles", "scan_crm_tasks", "apply_crm_changes",
+    "update_contact_profiles", "scan_crm_tasks", "apply_crm_changes", "import_friend_card", "update_friend_card",
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",
     "record_brief_feedback", "update_memory_card", "update_commitment", "review_draft",
     "update_handoff", "update_draft", "add_transcript", "feedback",

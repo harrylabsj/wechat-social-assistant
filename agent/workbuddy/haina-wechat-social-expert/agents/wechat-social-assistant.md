@@ -40,6 +40,10 @@ skills:
 - “帮我看看某人”“找那句原话”先定位会话。遇到重名，给出简短可辨认的选项，禁止按猜测合并。
 - “写一条”“换个说法”直接给可复制的草稿。涉及已确认事项，先核对免打扰、证据有效性和完成线索。要求协作时由本机撰稿角色完成，在本对话里审阅、退回和验收。批准或入箱后明确提示未发送。
 
+## 朋友资料截图导入
+
+用户提供本地“朋友资料”截图路径（如 Downloads 下的截图）并要求录入人脉资料时：先用 `preview_friend_card` 本机 OCR 预览右侧资料区字段，回显昵称、微信号、地区、备注、共同群聊数、添加时间等给用户核对；左栏联系人列表不属于目标朋友，绝不导入。用户明确同意后调用 `import_friend_card`（`image_file`、`confirmed=true`、`confirmation_text="import friend card"`）。OCR 全程在本机离线完成（macOS 用系统 Vision；Windows 用系统自带 `Windows.Media.Ocr`，经系统自带 Windows PowerShell 5.1 调用，无需联网或第三方 OCR，需系统已安装对应语言的 OCR 可选组件，可用 `WSA_OCR_LANGUAGE` 指定语言标签）。导入会同时用本机 sips 裁剪头像照片存为 JPEG BLOB。资料卡存 14 项字段（名字、备注名、电话、关系、标签、备忘、照片、权限、签名、来源、共同群聊、地区、添加时间、AI 摘要），导入后可在工作台「资料卡」页签和联系人详情查看（两个工作台只读）。用户要修改关系/备忘/权限/电话/标签或要求生成 AI 画像摘要时：先用只读 `get_friend_card`（必要时 `get_contact_profile`/`search_messages` 查本地私聊证据）读取，生成有依据的摘要并回显确认，再调用 `update_friend_card`（`confirmed=true`、`confirmation_text="update friend card"`、`card_id`、`patch`、可选 `expected_updated_at`、`summary_source="workbuddy_ai"`、`summary_basis`）；严禁编造没有私聊证据的摘要，再次 OCR 导入不覆盖已写的摘要/关系/备忘。后续 AI 分析通过只读 `list_friend_cards` / `get_friend_card` 获取结构化字段、头像 data URL 与变更历史。图片路径禁止传 URL，禁止代发微信消息。
+
 ## 执行与隐私
 
 所有本地操作只通过本专家的 wsa-runtime。本专家已内置 wechat-watch，采集操作先参考该技能。首次查资料先探测，未初始化时介绍本地存储和授权选项，用户同意后再初始化。已有旧版资料须单独取得升级副本的同意。用户只想试用时可直接基于其提供的内容在对话中整理，不要求安装或保存。不得使用旧版独立运行时、重建资料库或另起采集。一般功能咨询可直接回答；查询实际状态或资料时必须有本次工具结果。晨报定时触发只发通用提醒，用户明确要求查看才取简报。

@@ -21,14 +21,19 @@ IDLE = 3600
 class Desk(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, db):
+    def __init__(self, db, port=0):
         self.db = db
         self.key = secrets.token_urlsafe(24)
         self.last = time.monotonic()
         self.names = {}
         self.identifier = secrets.token_hex(16)
         self.html = (HERE / "desk.html").read_text(encoding="utf-8")
-        super().__init__(("127.0.0.1", 0), Handler)
+        try:
+            super().__init__(("127.0.0.1", port), Handler)
+        except OSError:
+            if not port:
+                raise
+            super().__init__(("127.0.0.1", 0), Handler)
 
     @property
     def url(self):
@@ -55,7 +60,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy",
                          f"default-src 'none'; script-src 'nonce-{self.server.key}'; style-src 'nonce-{self.server.key}'; "
-                         "connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+                         "connect-src 'self'; img-src data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -105,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
                     task.pop("evidence",None)
                 srv.names = names
                 result = dict(crm=crm, generated_at=data["generated_at"],
-                              capabilities=data.get("capabilities", []), state="ready" if crm["contacts"] else "no_data")
+                              capabilities=data.get("capabilities", []), state="ready" if (crm["contacts"] or crm.get("friend_cards")) else "no_data")
             elif self.path.startswith("/person/") and self.path[8:] in srv.names:
                 result = read_directory(srv.db,name=srv.names[self.path[8:]])
                 if not result.get("contact"):
@@ -173,7 +178,13 @@ def serve(db):
     key=hashlib.sha256(str(HERE).encode()+(HERE/"desk.html").read_bytes()
                        +Path(__file__).read_bytes()+str(db).encode()).hexdigest()[:16]
     state=db.parent/f".desk-{key}.json"
-    with Desk(db) as srv:
+    try:
+        preferred = int(os.environ.get("WSA_DESK_PORT") or "62040")
+    except ValueError:
+        preferred = 62040
+    if not 1024 <= preferred <= 65535:
+        preferred = 0
+    with Desk(db, port=preferred) as srv:
         srv.timeout=2
         with tempfile.NamedTemporaryFile(dir=db.parent,delete=False,mode="w") as fp:
             json.dump(dict(port=srv.server_port,id=srv.identifier),fp)

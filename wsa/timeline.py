@@ -76,8 +76,74 @@ FILE_EXT = re.compile(r"\.[A-Za-z0-9]{2,4}$")
 FILE_SIZE = re.compile(r"^\d+(?:\.\d+)?\s*[KMGT]B?$", re.I)
 FILE_BADGE = re.compile(r"^(?:PDF|DOCX?|XLSX?|PPTX?|ZIP|RAR|7Z)$", re.I)
 SYMBOL_ONLY = re.compile(r"^[■□●○▪▫◆◇]{1,4}$")
+ICON_LETTER = re.compile(r"^[Ww]{1,2}$")
+DOC_FILENAME_EXT = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|txt|pages|key|numbers)$", re.I)
+FILE_CAPTION_RE = re.compile(r"微信电脑版|微信网页版")
 VOICE_OCR = re.compile(r"^[^\u4e00-\u9fff]{0,6}?(\d{1,3})\s*[\"″'’]+[^\u4e00-\u9fff]{0,6}$")
 CHROME_OCR = re.compile(r"^(?:[•*·\s]*转文字|[“\"‘']?微信电脑版|.*长按触控板.*|.*语音输入.*)$")
+
+
+def _is_doc_filename_line(text: str) -> bool:
+    t = (text or "").strip().strip('“”"‘\'').strip()
+    if len(t) > 140 or not DOC_FILENAME_EXT.search(t):
+        return False
+    return bool(re.search(r"[\u4e00-\u9fffA-Za-z]", t))
+
+
+def file_fragment_indices(texts: list[str]) -> set[int]:
+    """Return indices of lines belonging to file-attachment card chrome/names/sizes.
+
+    Text-only policy: pure file sizes (e.g. 196.6K), bare PDF/DOCX type badges and
+    WeChat PC source captions are dropped directly; filenames (with an optional
+    wrapped continuation line above) and adjacent icon letters like W are dropped
+    when corroborated by a file-card companion cue nearby.
+    """
+    n = len(texts)
+    drop: set[int] = set()
+    cue: set[int] = set()
+    icon: set[int] = set()
+    for i, raw in enumerate(texts):
+        t = (raw or "").strip()
+        if not t:
+            continue
+        if FILE_SIZE.fullmatch(t) or FILE_BADGE.fullmatch(t) or FILE_CAPTION_RE.search(t):
+            drop.add(i)
+            cue.add(i)
+        elif ICON_LETTER.fullmatch(t):
+            icon.add(i)
+
+    for i, raw in enumerate(texts):
+        if not _is_doc_filename_line(raw):
+            continue
+        lo, hi = max(0, i - 4), min(n, i + 5)
+        near_cue = any(j in cue for j in range(lo, hi))
+        near_icon = any(j in icon for j in range(max(0, i - 3), min(n, i + 4)))
+        if not (near_cue or near_icon):
+            continue
+        drop.add(i)
+        # One wrapped filename line above (no trailing sentence punctuation).
+        prev = texts[i - 1].strip() if i > 0 else ""
+        unclosed = (prev.count("《") > prev.count("》") or prev.count("（") > prev.count("）")
+                    or prev.count("(") > prev.count(")"))
+        if (i - 1 not in cue and prev and len(prev) <= 45 and unclosed
+                and not prev.endswith(("。", "！", "？", "!", "?"))
+                and not CLOCK.fullmatch(normalized(prev))):
+            drop.add(i - 1)
+
+    out = set(drop)
+    for i in icon:
+        if any(abs(i - d) <= 4 for d in drop):
+            out.add(i)
+    return out
+
+
+def filter_file_fragment_lines(text: str) -> str:
+    lines = (text or "").splitlines()
+    if not lines:
+        return ""
+    drop = file_fragment_indices(lines)
+    kept = [line for i, line in enumerate(lines) if i not in drop]
+    return "\n".join(kept).strip()
 
 
 def _voice_seconds(text: str, width: float) -> int | None:
@@ -106,34 +172,54 @@ def bubbles(layout, at):
         margin = .90 <= right <= .965 and width >= .015
         return "outgoing" if margin and not left else "incoming" if left and not margin else "unknown"
 
-    # 1. Pre-group file cards: filename lines plus size / type badge / WeChat PC caption.
+    # 1. Pre-group file cards: filename line(s) plus size / type badge / WeChat PC caption.
+    # Coordinates are judged by column alignment and companion cues rather than a
+    # narrow hardcoded x band, since sidebar width shifts bubble text x across windows.
     file_first = {}
     file_consumed = set()
     for idx, er in all_rows:
         if idx in file_consumed or not FILE_EXT.search(er.text.strip()):
             continue
-        right_side = er.bbox_x >= .55
-        left_side = .18 <= er.bbox_x <= .41
-        if not (right_side or left_side):
-            continue
-        win = [(j, r) for j, r in all_rows
-               if j not in file_consumed and (r.bbox_x >= .55 if right_side else r.bbox_x < .5)
-               and er.bbox_y - .078 <= r.bbox_y <= er.bbox_y + .042
-               and not CHROME_OCR.fullmatch(r.text.strip()) or
-               (j not in file_consumed and (r.bbox_x >= .55 if right_side else r.bbox_x < .5)
-                and er.bbox_y - .078 <= r.bbox_y <= er.bbox_y + .042 and "微信电脑版" in r.text)]
-        # Include chrome caption rows explicitly and drop pure time separators from card slots.
-        win = [(j, r) for j, r in win if not (CLOCK.fullmatch(normalized(r.text)) and .43 < r.bbox_x + r.bbox_width / 2 < .70)]
-        texts = [r.text.strip() for _, r in win]
+        fx = er.bbox_x
+        band = [(ci, cr) for ci, cr in all_rows
+                if ci not in file_consumed and ci != idx
+                and er.bbox_y - .075 <= cr.bbox_y <= er.bbox_y + .042
+                and (fx - .025 <= cr.bbox_x <= fx + .30)
+                and not (CLOCK.fullmatch(normalized(cr.text)) and .35 < cr.bbox_x + cr.bbox_width / 2 < .85)]
+        texts = [cr.text.strip() for _, cr in band]
         has_size = any(FILE_SIZE.fullmatch(t) for t in texts)
         has_badge = any(FILE_BADGE.fullmatch(t) for t in texts)
-        has_caption = any("微信电脑版" in t for t in texts)
+        has_caption = any("微信电脑版" in t or "微信网页版" in t for t in texts)
         if not (has_size or has_badge or has_caption):
+            continue
+        size_ys = [cr.bbox_y for _, cr in band if FILE_SIZE.fullmatch(cr.text.strip())]
+        badge_ys = [cr.bbox_y for _, cr in band if FILE_BADGE.fullmatch(cr.text.strip())]
+        lowest_main = min(size_ys or badge_ys or [er.bbox_y])
+        bottom_main = lowest_main - .012
+        win = []
+        for j, r in all_rows:
+            if j in file_consumed or j == idx:
+                continue
+            t = r.text.strip()
+            if CLOCK.fullmatch(normalized(t)):
+                continue
+            in_main_y = bottom_main <= r.bbox_y <= (er.bbox_y + .042)
+            near_col = abs(r.bbox_x - fx) <= .022
+            is_part = bool(FILE_SIZE.fullmatch(t) or FILE_BADGE.fullmatch(t) or "微信电脑版" in t or "微信网页版" in t)
+            is_icon = bool(ICON_LETTER.fullmatch(t) and (fx - .01 <= r.bbox_x <= fx + .30))
+            if (in_main_y and (near_col or is_part or is_icon)) or ("微信电脑版" in t and bottom_main - .055 <= r.bbox_y <= er.bbox_y and abs(r.bbox_x - fx) < .045):
+                win.append((j, r))
+        # Ensure the anchor row itself is included once.
+        if not any(j == idx for j, _ in win):
+            win.append((idx, er))
+        # Require at least a size or badge or caption still present in selected window.
+        wtexts = [r.text.strip() for _, r in win]
+        if not any(FILE_SIZE.fullmatch(t) or FILE_BADGE.fullmatch(t) or "微信电脑版" in t or "微信网页版" in t for t in wtexts):
             continue
         name_parts = []
         for j, r in sorted(win, key=lambda v: -v[1].bbox_y):
             t = r.text.strip().lstrip('“"‘')
-            if FILE_SIZE.fullmatch(t) or FILE_BADGE.fullmatch(t) or "微信电脑版" in t:
+            if FILE_SIZE.fullmatch(t) or FILE_BADGE.fullmatch(t) or "微信电脑版" in t or "微信网页版" in t or ICON_LETTER.fullmatch(t):
                 continue
             if SYMBOL_ONLY.fullmatch(t) or not re.search(r"[\u4e00-\u9fffA-Za-z]", t):
                 continue
@@ -142,7 +228,7 @@ def bubbles(layout, at):
         body = f"[文件 {fname}]" if fname else "[文件]"
         slots = tuple(sorted(j for j, _ in win))
         mean_x = sum(r.bbox_x for _, r in win) / len(win)
-        direction = "outgoing" if right_side else "incoming"
+        direction = "outgoing" if fx >= .58 else "incoming"
         for j, _ in win:
             file_consumed.add(j)
         first = max((j for j, _ in win), key=lambda j: layout.body[j].bbox_y)
