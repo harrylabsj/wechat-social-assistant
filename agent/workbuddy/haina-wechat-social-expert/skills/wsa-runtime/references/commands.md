@@ -20,6 +20,9 @@
 | list_handoffs | 无参。仅当前 WorkBuddy 内置撰稿协作。stale 表示需要重新核对 |
 | list_drafts | 可选 name、status、page；默认 draft，其他状态 approved、dismissed、sent |
 | retention_preview | 无参。只读预览到期的已登记原图，绝不清除采集正文 |
+| preview_friend_card | image_file（本地图片绝对路径，不接受 URL）。只读本机 OCR 解析朋友资料截图右侧资料区，返回昵称、微信号、地区、备注、共同群聊数、添加时间等字段与来源哈希，不写库 |
+| list_friend_cards | 可选 query、region、tag、page、page_size。只读查询已导入的朋友资料卡结构化字段（供对话查看和未来 AI 分析） |
+| get_friend_card | card_id、wechat_id 或 query 三选一，可选 with_history。只读返回资料卡详情与字段变更历史；同名多条时返回 ambiguous=true 和候选列表，不猜测 |
 | list_crm_suggestions | 可选 person_ref 或 name、page。只读返回当前 pending 建议，field 区分 category（主分类）、tag（长期标签）、topic（近期主题）；带 suggestion_id、evidence_refs、evidence_excerpt、reason、confidence_level、last_evidence_at、conflicts。同证据已拒绝的不返回 |
 | preview_crm_changes | items 数组（1–30 项）。只读生成一次性签名预览引用 preview_ref、expires_at 与逐项 before/after，不写资料库。支持 suggestion_id+decision(accept/reject)、changes 档案字段、task_id+revision 待办变更，以及 undo_latest=true 或 undo_event_id 撤销预览 |
 
@@ -37,6 +40,7 @@
 | feedback | record local feedback | person_name、action，如 do_not_contact 或 snooze，后者需 until_at |
 | record_brief_feedback | record brief feedback | key、action 为 tomorrow、week、dismiss、gentler 或 useful。不会完成待办 |
 | update_memory_card | update contact memory | name、action。add 与 edit 填 category 和 content，可选 expires_on；category 为 background、preference、progress、next、other。新增可引用本人的 capture_id。edit、archive、restore、remove 都需要原归属、memory_id 和 revision |
+| import_friend_card | import friend card | image_file。仅在用户确认本次导入后调用（需 confirmed=true）。本机 OCR 解析右侧资料区并写入 WSA 朋友资料卡表（增量表，不改动资料库 schema 版本、不导入左栏联系人列表）；重复导入幂等，字段变化追加审计历史 |
 | apply_crm_changes | apply reviewed crm changes | preview_ref、selected（选中的 item_id 列表）、request_id（助手生成的 1–128 位字母数字/._:-；同一次预览重试复用原值）。必须先向用户回显实名、前后差异、证据与原因，并取得针对该版本变更的明确同意后调用；返回 ok=false 且 code 为 STALE/PREVIEW_EXPIRED/NOT_VISIBLE/UNAVAILABLE/INVALID 时 written=0，需重新预览，禁止自动覆盖 |
 | update_commitment | update local commitment | task_id、revision、action 为 confirm、postpone、complete、ignore 或 reopen。确认时 actor 必填 me 或 other，可修改 title、due；延期需晚于原期限的 due |
 | review_draft | prepare workbuddy review | name、context_key、request_id，另可选 provider、tone。context_key 来自 prepare_followup。request_id 为助手生成的 8 至 80 位字母数字、短横线或下划线。重试及退回重写复用原值，replayed 时查询原稿 |
@@ -91,3 +95,11 @@ bash scripts/run.sh watch_status
 - 主分类建议取商务关系、合作关系、职业关系、投资关系、社会关系、家庭关系、专业服务、生活服务；空值显示为“未分类”，历史自定义类别保留不重排。topic（发票、报价、会议等）是近期主题，接受 topic 不会自动写入长期标签 tags。
 - 待办区分 `status`（candidate/open/done/ignored）、`actor`（已确认执行人）、`suggested_actor`/`followup_actor`（建议跟进责任人）与 `joint`（是否双方约见）。`query_crm` tasks 支持 `assignee`（me/other/unknown/all）和 `joint`（布尔）交叉筛选；`historical_review=true` 的历史约见不催办、不计入正式逾期。
 - 撤销同样通过 `preview_crm_changes`（传 `undo_latest=true` 或 `undo_event_id`）生成逆变更预览，经用户确认后 `apply_crm_changes` 追加新事件，绝不删除历史或覆盖后续他人修改。确认词仅为内部适配参数，不能替代用户在对话中的真实授权。
+
+
+### 朋友资料截图导入与 AI 查询
+
+用户给出本地朋友资料页截图路径或拖入截图文件时：
+1. 先用 `preview_friend_card` 本机识别并展示右侧资料区字段（昵称、微信号、地区、备注、共同群聊、添加时间等）。左侧联系人列表、系统菜单栏和“添加备注名”占位文字不会作为资料导入。只使用本机 Vision OCR，不上传截图到外部服务。
+2. 向用户回显识别到的字段并确认导入；得到明确同意后调用 `import_friend_card`（传 `image_file` 和确认参数）。写入成功后提示到工作台「资料卡」页签查看或刷新。
+3. 回答“某人微信号/地区/什么时候加的好友/共同群聊数”或做人脉资料分析时，用 `list_friend_cards`、`get_friend_card` 读取结构化资料与变更历史。资料卡字段存于本机数据库 `contact_friend_cards`（含字段来源证据与置信度、变更审计表 `contact_friend_card_events`），也可供本机后续 AI 程序直接消费。电话等敏感字段在对话模型上下文中可能按本地隐私策略显示为 `[PHONE]`，本机库和本机页面保留原值。

@@ -149,6 +149,8 @@ def _directory(conn, path, now, requested):
     actions = {r["name"]: r for r in proactive._brief(conn, now)["items"]}
     cards = []
     active = followups = count = 0
+    from . import friend_card as _fc
+    friend_cards_all, friend_cards_by_name = _fc.directory_friend_cards(conn)
     for name, rows in groups.items():
         ids = {r["cid"] for r in rows}
         count += len(ids)
@@ -171,6 +173,7 @@ def _directory(conn, path, now, requested):
         person_ids = {r["person_id"] for r in rows}
         linked_tasks = by_name[name]
         tag_list = crm.tags(fields.get("tags",""))
+        _fc_match = next((friend_cards_by_name[k] for k in (name, fields.get("remark") or "") if k in friend_cards_by_name), None)
         cards.append(dict(name=name, kind="direct", is_valid_contact=True,
                           tag_list=[redact_text(t) for t in tag_list], tasks=linked_tasks,
                           missing_fields=[k for k in ("category","tags","notes") if not fields.get(k,"").strip()],
@@ -184,12 +187,15 @@ def _directory(conn, path, now, requested):
                           interaction_count=len(ids), summary=preview, timeline=timeline, message_count=total,
                           next_action=next_action, source_chats=list(dict.fromkeys(r["title"] for r in rows)),
                           **{field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}))
+        if _fc_match is not None:
+            cards[-1]["friend_card"] = _fc_match
     unknown_interaction = sum(1 for c in cards if not c["interaction_known"])
     stats = dict(contacts=len(cards), interactions=count, captures=count, active_7d=active,
                  active_7d_confirmed=active, interaction_unknown_count=unknown_interaction, followups=followups)
     capabilities = crm22.capabilities(conn)
-    return dict(policy=POLICY, generated_at=now.isoformat(timespec="seconds"), capabilities=capabilities,
-                crm=dict(stats=stats, contacts=cards, tasks=tasks, capabilities=capabilities, **crm.dimensions(cards)),
+    return dict(policy=POLICY, generated_at=now.isoformat(timespec="seconds"), capabilities=capabilities, friend_cards=friend_cards_all,
+                crm=dict(stats=stats, contacts=cards, tasks=tasks, capabilities=capabilities,
+                         friend_cards=friend_cards_all, **crm.dimensions(cards)),
                 overview=dict(counts=dict(contacts=len(cards),captures=count)),
                 outreach=[])
 

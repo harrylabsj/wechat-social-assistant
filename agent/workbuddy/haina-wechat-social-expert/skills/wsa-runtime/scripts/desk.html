@@ -23,8 +23,8 @@ small,.muted,time{color:var(--sub);font-size:12px}.pill{padding:2px 8px;border-r
 #compat{margin-bottom:10px;padding:8px 12px;border-radius:8px;background:#fff0e5;color:var(--rust);font-size:12px}
 #panes{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(310px,1fr);gap:14px;align-items:start}
 .panel{background:white;border:1px solid var(--edge);border-radius:15px;min-width:0;overflow-wrap:anywhere}
-#browse{padding:0 16px 8px}nav{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--edge);gap:0}
-nav button,nav button[aria-pressed=true]{border:0;border-radius:0;border-bottom:3px solid transparent;padding:13px 0 10px;background:none;font-weight:600;color:var(--sub)}
+#browse{padding:0 16px 8px}nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border-bottom:1px solid var(--edge);gap:0}
+nav button,nav button[aria-pressed=true]{border:0;border-radius:0;border-bottom:3px solid transparent;padding:13px 2px 10px;background:none;font-weight:600;font-size:13px;color:var(--sub)}
 nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
 #search{width:100%;background:var(--paper);padding:10px 12px;border-radius:9px;border:1px solid var(--edge);margin:12px 0 8px}
 #filters{margin-bottom:8px}#filters button,#filters select,#buckets button{font-size:12px;max-width:100%;padding:4px 8px}
@@ -52,7 +52,7 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 </style></head>
 <body><main id="app">
 <header><div><h1>人脉工作台</h1><small id="stamp">正在读取微信人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="clear-filters" type="button">清空筛选</button><button id="refresh" type="button">刷新</button></div></header>
-<div class="subbar"><span id="scope">范围：有效私聊</span><span id="active-line">已确认活跃 — 人 · 时间未知 — 人</span><span>修改请返回对话</span></div>
+<div class="subbar"><span id="scope">范围：有效私聊</span><span id="active-line">已确认活跃 — 人 · 时间未知 — 人</span><span id="fc-count">已收录资料卡 — 张</span><span>修改请返回对话</span></div>
 <p id="error" role="alert"></p>
 <p id="compat" hidden></p>
 <div id="metrics"></div>
@@ -66,7 +66,7 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 <script nonce="__NONCE__">
 "use strict";
 const nonce=document.currentScript.nonce, $=id=>document.getElementById(id);
-const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办"};
+const views={contacts:"联系人",friend_cards:"资料卡",tags:"标签",categories:"分类",tasks:"待办"};
 const states={all:"全部状态",candidate:"待确认",open:"待办进行中",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
 const actors={all:"全部参与人",me:"我来办",other:"等对方",unknown:"责任人待确认"};
 const buckets={pending:"待确认",mine:"待我处理",other:"等待对方",joint:"双方约定",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
@@ -102,7 +102,9 @@ function resetFilters(){
 }
 function renderNav(){
  const tabs=$("tabs"),f=$("filters"),bk=$("buckets");tabs.replaceChildren();f.replaceChildren();bk.replaceChildren();
- for(const [k,v] of Object.entries(views))tabs.append(button(v,()=>{view=k;bucket=null;taskBucket=null;missing=false;actor=statusKey="all";$("search").value="";closeDetail(false);renderNav();renderList()},view===k));
+ for(const [k,v] of Object.entries(views)){const label=v;tabs.append(button(label,()=>{view=k;bucket=null;taskBucket=null;missing=false;actor=statusKey="all";$("search").value="";closeDetail(false);renderNav();renderList()},view===k))}
+ if(view==="friend_cards"){bk.append(el("small","本机截图 OCR 导入 · 仅右侧资料区 · 来源可追溯"));$("search").placeholder="搜索昵称、微信号、地区或备注";return;}
+ $("search").placeholder="搜索姓名、公司、已确认标签或摘要";
  if(view==="contacts"){
   f.append(button("资料待补全",()=>{missing=!missing;renderNav();renderList()},missing));
   for(const cat of crm.categories.slice(0,8)){f.append(button(cat.label+"·"+cat.count,()=>{bucket=bucket===cat?null:cat;renderNav();renderList()},bucket===cat))}
@@ -139,9 +141,51 @@ function matchTask(t,q){
  if(actor!=="all"&&effActor(t)!==actor)return false;
  return [t.name,t.title].join(" ").toLowerCase().includes(q)
 }
+function friendCards(){return (crm&&Array.isArray(crm.friend_cards))?crm.friend_cards:[]}
+function fcSummaryRows(c,full){
+ const dl=el("dl");
+ const add=(k,v)=>{if(v!=null&&v!=="")dl.append(el("dt",k),el("dd",String(v)))};
+ add("昵称",c.nickname);add("显示名",c.display_name);
+ add("微信号",c.wechat_id||"未识别");add("地区",c.region||"未填写");add("备注",c.remark||"未设置");
+ add("电话",c.phone);add("个性签名",c.signature);add("标签",(c.tags||[]).length?(c.tags||[]).join("、"):"");
+ add("共同群聊",c.common_groups_count!=null?(c.common_groups_count+" 个"):(c.common_groups_text||"未记录"));
+ add("添加时间",c.added_date||"未记录");add("朋友圈区域",c.moments_section?"页面显示":"未显示");
+ if(full){
+  add("来源截图",c.source&&c.source.image_name);add("首次导入",c.source&&c.source.first_imported_at);add("最近更新",c.source&&c.source.updated_at);
+  if(c.extra&&Object.keys(c.extra).length)for(const [k,v] of Object.entries(c.extra))add(k,v);
+  if(c.field_confidence){const cf=Object.entries(c.field_confidence).filter(([,v])=>typeof v==="number").map(([k,v])=>k+" "+Math.round(v*100)+"%").join(" · ");if(cf)add("OCR 置信参考",cf)}
+ }
+ return dl
+}
+function renderFriendCardList(root,q){
+ const all=friendCards().filter(c=>!q||[c.nickname,c.display_name,c.wechat_id||"",c.region||"",c.remark||"",(c.tags||[]).join(" ")].join(" ").toLowerCase().includes(q));
+ $("count").textContent="共 "+all.length+" 张资料卡";
+ if(!all.length)root.append(empty(q?"无匹配：换个关键词试试":"尚无数据：在对话中提供朋友资料截图即可导入"));
+ for(const c of all){
+  const key="fc:"+c.card_id;
+  const b=button("",()=>{savedTriggerName=key;savedScroll=window.scrollY;showFriendCard(c)}),info=el("span",null,"copy");
+  b.className="entry"+(current===key?" current":"");entryButtons.set(key,b);
+  b.append(el("span",Array.from(c.display_name||c.nickname)[0],"avatar"));
+  info.append(el("b",c.display_name||c.nickname));
+  const pills=el("span",null,"chips");pills.append(pill(c.region||"地区未知"));
+  if(c.wechat_id)pills.append(pill("微信："+c.wechat_id,"good"));
+  if(c.common_groups_count!=null)pills.append(pill("共同群聊 "+c.common_groups_count+" 个"));
+  if(c.added_date)pills.append(pill("添加于 "+c.added_date));
+  info.append(pills,el("small","更新 "+time(c.source&&c.source.updated_at)));
+  b.append(info,el("span","›","arrow"));root.append(b)
+ }
+}
+function showFriendCard(c){
+ const job=++serial,key="fc:"+c.card_id;current=key;const root=$("detail");$("app").classList.add("focus");renderList();
+ const head=el("div",null,"line");head.append(el("h2",c.display_name||c.nickname),button("返回列表",()=>closeDetail(true)));
+ root.replaceChildren(head);root.scrollTop=0;if(innerWidth<=760)window.scrollTo(0,0);
+ const sec=section("朋友资料卡（截图导入）");sec.append(el("small","仅解析截图右侧资料区；左栏联系人列表未导入。修改请回 WorkBuddy 对话。"),fcSummaryRows(c,true));
+ root.append(sec)
+}
 function renderList(){
  if(!crm)return;
  const root=$("results"),q=$("search").value.trim().toLowerCase(),tasks=view==="tasks";root.replaceChildren();entryButtons.clear();
+ if(view==="friend_cards"){renderFriendCardList(root,q);return;}
  const matches=(tasks?crm.tasks:crm.contacts).filter(r=>{
   if(tasks)return matchTask(r,q);
   const tagsText=(r.tag_list||[]).join(" ");
@@ -217,7 +261,9 @@ async function detail(name,opt){
   };
   if(!c.tasks.length)tasks.append(el("small","暂无关联待办"));
   c.tasks.forEach(t=>tasks.append(taskInfo(t,locate)));
-  root.append(tasks,conv);
+  root.append(tasks);
+  if(c.friend_card){const fs=section("朋友资料卡（截图导入）");fs.append(fcSummaryRows(c.friend_card,false));root.append(fs)}
+  root.append(conv);
   if(opt&&opt.locate)locate(opt.locate)
  }catch(e){if(job===serial)root.replaceChildren(head,empty(e.code==="no_match"?"无匹配：该联系人已不可见。":"读取失败：档案读取失败，请刷新重试。"))}
 }
@@ -237,6 +283,7 @@ function renderMetrics(data){
  const active=st.active_7d!=null?st.active_7d:crm.contacts.filter(c=>c.last_interaction_at).length;
  const unknown=st.interaction_unknown_count!=null?st.interaction_unknown_count:crm.contacts.filter(c=>!c.last_interaction_at).length;
  $("active-line").textContent=`已确认活跃 ${active} 人 · 时间未知 ${unknown} 人`;
+ $("fc-count").textContent="已收录资料卡 "+friendCards().length+" 张";
 }
 async function refresh(){
  const prevView=view,prevBucket=bucket?bucket.value:null,prevTaskBucket=taskBucket;serial++;$("refresh").disabled=true;
@@ -256,5 +303,6 @@ async function refresh(){
   if(!crm)$("metrics").replaceChildren();
  }finally{$("refresh").disabled=false}
 }
+if(location.hash==="#friend_cards")view="friend_cards";
 $("search").oninput=renderList;$("refresh").onclick=refresh;$("clear-filters").onclick=resetFilters;refresh()
 </script></body></html>

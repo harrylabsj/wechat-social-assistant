@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
                     task.pop("evidence",None)
                 srv.names = names
                 result = dict(crm=crm, generated_at=data["generated_at"],
-                              capabilities=data.get("capabilities", []), state="ready" if crm["contacts"] else "no_data")
+                              capabilities=data.get("capabilities", []), state="ready" if (crm["contacts"] or crm.get("friend_cards")) else "no_data")
             elif self.path.startswith("/person/") and self.path[8:] in srv.names:
                 result = read_directory(srv.db,name=srv.names[self.path[8:]])
                 if not result.get("contact"):
