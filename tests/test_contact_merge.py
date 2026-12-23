@@ -43,6 +43,7 @@ class ContactLinkAndNoiseTests(unittest.TestCase):
         self.assertNotIn("李四", names)
         merged = next(c for c in contacts if c["name"] == "张三")
         self.assertEqual(merged["interaction_count"], 4)
+        self.assertEqual(merged["identity_warning"], "", "explicitly linked ids must not trigger ambiguity warning")
         for m in merged["timeline"]:
             self.assertNotEqual(m["speaker"], "李四")
 

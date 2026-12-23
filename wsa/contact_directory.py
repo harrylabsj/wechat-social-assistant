@@ -35,7 +35,7 @@ def _eligible(conn, path):
     noise = load_local_noise_terms(path)
     rows = conn.execute("""
         select a.cid,a.title,c.captured_at,c.source,d.body,p.name as owner,c.person_id as person_id,
-               coalesce(t.name,a.title) as display_name, i.interaction_at
+               coalesce(t.name,a.title) as display_name, coalesce(l.primary_id,c.person_id) as resolved_person_id, i.interaction_at
           from allowed a join captures c on c.id=a.cid
           join people p on p.id=c.person_id
           join library_documents d on d.capture_id=c.id and d.zone='正文'
@@ -173,7 +173,7 @@ def _directory(conn, path, now, requested):
             next_action = dict(action=action["action"],why=action["reason"],draft=action["draft"])
             followups += 1
         fields = metadata.get(name, {})
-        person_ids = {r["person_id"] for r in rows}
+        person_ids = {(r["resolved_person_id"] if "resolved_person_id" in r.keys() else r["person_id"]) for r in rows}
         linked_tasks = by_name[name]
         tag_list = crm.tags(fields.get("tags",""))
         _fc_match = next((friend_cards_by_name[k] for k in (name, fields.get("remark") or "") if k in friend_cards_by_name), None)
