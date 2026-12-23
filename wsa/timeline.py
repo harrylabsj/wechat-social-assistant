@@ -193,7 +193,7 @@ def _panel_cluster_mode(vals, tol=.016):
     return statistics.median(best)
 
 
-def bubbles(layout, at, *, geom=None):
+def bubbles(layout, at, *, geom=None, bboxes=None):
     """Group aligned direct-chat text and classify non-text blocks from layout evidence."""
     if not layout or layout.history:
         return []
@@ -323,6 +323,78 @@ def bubbles(layout, at, *, geom=None):
         for k in group_slots:
             img_consumed.add(k)
         img_first[first] = Bubble("[图片]", side, "", None, group_slots, None, "image")
+    if bboxes:
+        # Pixel-segmented bubble boxes: exact bubble region and color-based direction.
+        text_rows = [(i, r) for i, r in all_rows
+                     if i not in file_first and i not in img_first
+                     and not CLOCK.fullmatch(normalized(r.text))
+                     and not CHROME_OCR.fullmatch(r.text.strip())
+                     and r.bbox_height >= .012 and r.bbox_width >= .015]
+        n_body_rows = sum(1 for _, r in text_rows if r.bbox_height >= .015)
+        in_box = 0
+        assigned = {b_idx: [] for b_idx in range(len(bboxes))}
+        for i, r in text_rows:
+            x, y, w, h = r.bbox
+            cx, cy = x + w / 2, y + h / 2
+            hit = None
+            for bi, bb in enumerate(bboxes):
+                if bb["y0"] - .006 <= cy <= bb["y1"] + .006 and bb["x0"] - .006 <= cx <= bb["x1"] + .006:
+                    hit = bi
+                    break
+            if hit is not None:
+                assigned[hit].append((i, r))
+                if r.bbox_height >= .015:
+                    in_box += 1
+        if n_body_rows and in_box / n_body_rows >= .60:
+            from .timeline import filter_file_fragment_lines as _ffl
+            from . import structuring as _st
+            clocks = sorted([r for _, r in all_rows
+                             if r.bbox_width < .23 and .25 < (r.bbox_x + r.bbox_width / 2) < .88
+                             and CLOCK.fullmatch(normalized(r.text))], key=lambda r: -r.bbox_y)
+            # Assign most recent clock separator above each bubble in top-down order.
+            clock_assign = {}
+            ci_idx = 0
+            cur_mark = cur_raw = None
+            ordered_boxes = sorted(range(len(bboxes)), key=lambda bi: -bboxes[bi]["y1"])
+            # Interleave clocks and box tops in descending Vision y.
+            events = []
+            for r in clocks:
+                events.append((r.bbox_y, 0, r))
+            for bi in ordered_boxes:
+                top_rows = assigned[bi]
+                top_y = max((r.bbox_y + r.bbox_height for _, r in top_rows), default=bboxes[bi]["y1"])
+                events.append((min(bboxes[bi]["y1"], top_y + .01), 1, bi))
+            events.sort(key=lambda e: (-e[0], e[1]))
+            for _, kind_e, obj in events:
+                if kind_e == 0:
+                    mk = separator(obj.text.strip(), at)
+                    if mk is not None:
+                        cur_mark, cur_raw = mk, obj.text.strip()
+                    else:
+                        cur_raw = obj.text.strip()
+                else:
+                    clock_assign[obj] = (cur_mark, cur_raw)
+            px_out = []
+            for bi in ordered_boxes:
+                rows_assigned = sorted(assigned[bi], key=lambda ir: (-round(ir[1].bbox_y, 3), ir[1].bbox_x))
+                if not rows_assigned:
+                    continue
+                raw_joined = "\n".join(r.text.strip() for _, r in rows_assigned if r.text.strip())
+                cleaned = _ffl(raw_joined)
+                if not cleaned:
+                    continue
+                info = _st.classify(cleaned)
+                if info["kind"] in ("file", "system"):
+                    continue
+                bb = bboxes[bi]
+                slots = tuple(sorted(i for i, _ in rows_assigned))
+                mk, mraw = clock_assign.get(bi, (None, None))
+                px_out.append(Bubble(cleaned, bb["side"], "", mk, slots, mraw, "text"))
+            if px_out:
+                px_out.sort(key=lambda b: -max(layout.body[s].bbox_y for s in b.slots if s < len(layout.body)))
+                return px_out
+        # Pixel boxes failed alignment check -> fall through to text geometry.
+
     # Pane geometry: use window-level calibration when supplied, otherwise estimate
     # from this frame's clock center. When insufficient evidence exists, keep unknown.
     cand_rows = [(i, r) for i, r in all_rows
@@ -411,7 +483,7 @@ def bubbles(layout, at, *, geom=None):
             ws = [layout.body[sl].bbox_width for sl in out[open_block_idx].slots if sl < len(layout.body)]
             med_w = statistics.median(ws) if ws else width
             wide_ctx = med_w >= .24 or width >= .24
-            max_dy = .045 if not wide_ctx else .088
+            max_dy = .038
             if dy <= max_dy and dx < .038 and dy >= -0.01:
                 # Two narrow short utterances separated by a clear bubble gap stay separate.
                 if not (dy > .038 and not wide_ctx):
@@ -581,6 +653,19 @@ def frames(conn, since=None, until=None, watch_only=False):
     if where:
         query += " and " + " and ".join(where)
     query += " order by julianday(c.captured_at),c.id,o.sequence"
+    from . import bubble_pixels as _bp
+    db_path = None
+    for row in conn.execute("pragma database_list").fetchall():
+        if (row[1] if not isinstance(row, dict) else row["name"]) == "main":
+            fname = row[2] if not isinstance(row, dict) else row["file"]
+            if fname:
+                db_path = Path(fname)
+            break
+    image_paths = {}
+    try:
+        image_paths = {r[0]: r[1] for r in conn.execute("select id, image_path from captures").fetchall()}
+    except Exception:
+        image_paths = {}
     prepared = []
     for cid, records in groupby(conn.execute(query, args), key=lambda r:r[0]):
         rows = list(records)
@@ -601,7 +686,7 @@ def frames(conn, since=None, until=None, watch_only=False):
         cc = [o.bbox_x + o.bbox_width / 2 for o in layout.body
               if o.bbox and o.bbox_width < .23 and .25 < o.bbox_x + o.bbox_width / 2 < .88
               and CLOCK.fullmatch(normalized(o.text))]
-        prepared.append((cid, owner, name, at, layout, tx, statistics.median(cc) if cc else None, obs_list))
+        prepared.append((cid, owner, name, at, layout, tx, statistics.median(cc) if cc else None, obs_list, stamp))
 
     by_tx = {}
     for item in prepared:
@@ -623,9 +708,12 @@ def frames(conn, since=None, until=None, watch_only=False):
         if pair is not None and pair[1] - pair[0] >= .25:
             calib[tx] = (pair[0], pair[1], C)
 
-    for cid, owner, name, at, layout, tx, _, _ in prepared:
+    for cid, owner, name, at, layout, tx, _, _, stamp_iso in prepared:
         geom = calib.get(tx)
-        yield cid, (owner, layout.title), layout.title if name in UNASSIGNED else name, at, bubbles(layout, at, geom=geom)
+        img_p = image_paths.get(cid)
+        img_path = Path(img_p) if (img_p and Path(img_p).is_file()) else _bp.find_image_for_timestamp(db_path, stamp_iso)
+        bboxes = _bp.detect_bubble_boxes(img_path) if img_path is not None else None
+        yield cid, (owner, layout.title), layout.title if name in UNASSIGNED else name, at, bubbles(layout, at, geom=geom, bboxes=bboxes)
 
 
 def reconstruct(conn, since=None, until=None, watch_only=False):

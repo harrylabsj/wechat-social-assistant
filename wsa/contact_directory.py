@@ -82,15 +82,15 @@ def _conversation(conn, groups):
     messages = defaultdict(list)
 
     id_counters = defaultdict(int)
-    recent_norm_lines = defaultdict(list)
+    cap_state = {}
 
     def append(row, text, direction, *, anchor=None, inferred=False, anchor_raw=None, salt=""):
         body = _message_text(text, row["title"])
         if not body:
-            return
+            return None
         info = structuring.classify(body)
         if info["kind"] in ("system", "file"):
-            return
+            return None
         sp_name = (row["display_name"] if "display_name" in row.keys() else row["title"]) or row["title"]
         speaker = {"incoming": sp_name, "outgoing": "我", "unknown": "发送者待确认"}[direction]
         basis = anchor[1] if anchor else "unknown"
@@ -109,44 +109,86 @@ def _conversation(conn, groups):
             time_quality=quality, message_at=None,
             evidence_id=structuring.message_id(row["person_id"], info["kind"], summary, direction, anchor_raw, occ, salt),
         ))
-        if info["kind"] in ("text", "quote"):
-            from .timeline import normalized as _tn
-            rl = recent_norm_lines[row["person_id"]]
-            for ln in summary.splitlines():
-                t = _tn(ln)
-                if t:
-                    rl.append(t)
-            del rl[:-80]
+        return summary
 
     for cid, owner, _, at, batch in frames(conn):
         if cid not in by_id or not batch:
             continue
         seen_frames.add(cid)
         overlap = stream.add(owner, at, batch)
+        from difflib import SequenceMatcher
+        from .timeline import normalized as _tn
+        row_meta = by_id[cid]
+        person_id = row_meta["person_id"]
+        try:
+            cap_ts = parse_datetime(row_meta["captured_at"]).timestamp()
+        except (ValueError, TypeError, OSError):
+            cap_ts = None
+        st = cap_state.get(person_id)
+        if st is None or st["cur_cid"] != cid:
+            st = {
+                "cur_cid": cid, "ts": cap_ts,
+                "prev_cid": st["cur_cid"] if st else None,
+                "prev_ts": st["ts"] if st else None,
+                "prev_lines": st["cur_lines"] if st else [],
+                "prev_bubbles": st["cur_bubbles"] if st else [],
+                "cur_lines": [], "cur_bubbles": [],
+            }
+            cap_state[person_id] = st
+        dedupe_ok = (st["prev_cid"] is not None and st["prev_cid"] != cid
+                     and st["prev_ts"] is not None and cap_ts is not None
+                     and abs(cap_ts - st["prev_ts"]) <= 120)
+
         for index, bubble in enumerate(batch):
             if index in overlap:
                 continue
+            direction = bubble.direction
             b_body = bubble.body
-            if getattr(bubble, "kind", "text") == "text":
-                from .timeline import normalized as _tn
-                lines = [ln for ln in b_body.splitlines() if ln.strip()]
+            if getattr(bubble, "kind", "text") != "text":
+                emitted = append(row_meta, b_body, direction, anchor=bubble.anchor, inferred=True,
+                                 anchor_raw=getattr(bubble, "anchor_raw", None))
+                if emitted:
+                    st["cur_bubbles"].append((_tn(emitted), direction, re.findall(r"\d+", _tn(emitted))))
+                continue
+
+            cleaned = _message_text(b_body, row_meta["title"])
+            if not cleaned:
+                continue
+            norm_b = _tn(cleaned)
+            digs = re.findall(r"\d+", norm_b)
+            if dedupe_ok:
+                dup = False
+                for p_norm, p_dir, p_digs in st["prev_bubbles"]:
+                    if p_dir != direction or p_digs != digs:
+                        continue
+                    if norm_b == p_norm or (len(norm_b) >= 20 and SequenceMatcher(None, norm_b, p_norm, autojunk=False).ratio() >= .93):
+                        dup = True
+                        break
+                if dup:
+                    continue
+                lines = [ln for ln in cleaned.splitlines() if ln.strip()]
                 norms = [_tn(ln) for ln in lines]
-                tail = recent_norm_lines[by_id[cid]["person_id"]]
+                prev_ls = st["prev_lines"]
                 cut = 0
-                max_k = min(len(lines), len(tail))
-                for k in range(max_k, 0, -1):
-                    # Single short repeated acknowledgments at boundary are ambiguous; require >=6 chars.
+                for k in range(min(len(lines), len(prev_ls)), 0, -1):
                     if k == 1 and len(norms[0]) < 6:
                         continue
-                    if norms[:k] == tail[-k:]:
+                    seg = prev_ls[-k:]
+                    if [x[0] for x in seg] == norms[:k] and all(x[1] == direction for x in seg):
                         cut = k
                         break
                 if cut >= len(lines) and cut > 0:
                     continue
                 if cut > 0:
-                    b_body = "\n".join(lines[cut:])
-            append(by_id[cid], b_body, bubble.direction, anchor=bubble.anchor, inferred=True,
-                   anchor_raw=getattr(bubble, "anchor_raw", None))
+                    cleaned = "\n".join(lines[cut:])
+            emitted = append(row_meta, cleaned, direction, anchor=bubble.anchor, inferred=True,
+                             anchor_raw=getattr(bubble, "anchor_raw", None))
+            if emitted:
+                st["cur_bubbles"].append((_tn(emitted), direction, re.findall(r"\d+", _tn(emitted))))
+                for ln in emitted.splitlines():
+                    t = _tn(ln)
+                    if t:
+                        st["cur_lines"].append((t, direction))
 
     for cid, row in by_id.items():
         if cid in seen_frames:
