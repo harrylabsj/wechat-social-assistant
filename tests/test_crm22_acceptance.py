@@ -1,7 +1,7 @@
 import _env_guard  # noqa: F401
 
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 import io
 import json
 import os
@@ -109,7 +109,7 @@ class ExtraAcceptanceTests(unittest.TestCase):
                        contact_hint="张三", source="manual", captured_at=REF, message_at=REF)
         self.call("scan_crm_tasks", confirmed=True, confirmation_text="extract private tasks")
         t0 = self.call("query_crm", view="tasks")["items"][0]
-        self.call("update_commitment", task_id=t0["task_id"], revision=t0["revision"], action="confirm", actor="other", due="2026-12-22",
+        self.call("update_commitment", task_id=t0["task_id"], revision=t0["revision"], action="confirm", actor="other", due=date.today().isoformat(),
                   confirmed=True, confirmation_text="update local commitment")
         token = direct.ACTIVE.set(True)
         try:
