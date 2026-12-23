@@ -12,7 +12,7 @@ ACTIVE = ContextVar("direct_only", default=False)
 SYSTEM = {"文件传输助手", "公众号", "服务号", "微信团队", "微信支付", "折叠的群聊", "服务通知",
           "订阅号", "订阅号消息", "公众号消息", "通讯录", "朋友圈", "收藏", "设置", "视频号",
           "搜索", "搜索结果", "聊天记录", "切换账号", "进入微信", "登录", "小程序", "群发助手",
-          "filetransfer", "wechat", "contacts", "settings", "subscriptions"}
+          "filetransfer", "wechat", "contacts", "settings", "subscriptions", "账号"}
 
 
 def acceptable(name):
