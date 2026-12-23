@@ -80,12 +80,18 @@ def backfill(conn, db_path):
     from . import direct
     # Only explicitly upgraded stores and approved scans call this writer.
     allowed = {cid for cid, _, _ in direct.visible(conn)}
-    rows = conn.execute("""select id,captured_at from captures
+    rows = conn.execute("""select id,captured_at,image_path from captures
         where source in ('watch','workbuddy-watch') and corrected_text is null
         and not exists(select 1 from capture_bubble_layouts where capture_id=captures.id)""")
-    for cid, stamp in rows.fetchall():
+    for cid, stamp, image_path in rows.fetchall():
         if cid in allowed:
-            image = find_image_for_timestamp(db_path, stamp)
+            # Older captures stored an explicit path. Match the read path, but
+            # never follow links or import an image outside this database.
+            folder = db_path.resolve().parent / "captures"
+            image = Path(image_path) if image_path else None
+            if not (image and image.parent == folder and not folder.is_symlink()
+                    and not image.is_symlink() and image.is_file() and image.suffix == ".png"):
+                image = find_image_for_timestamp(db_path, stamp)
             if image:
                 save_layout(conn, cid, detect_bubble_boxes(image))
 

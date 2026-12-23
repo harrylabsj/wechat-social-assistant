@@ -120,3 +120,21 @@ class StoredLayoutTests(unittest.TestCase):
             boxes = bubble_pixels.detect_bubble_boxes(self.frame, transient=True, crop=(.25, .8))
         self.assertAlmostEqual(boxes[0]["x0"], .25 + .43 * .75, delta=.005)
         self.assertAlmostEqual(boxes[0]["y1"], .115 + .9 * .8, delta=.005)
+
+    def test_upgrade_preserves_explicit_legacy_layout_only_inside_archive(self):
+        result = self.capture(None)
+        folder = self.dir / "captures"
+        folder.mkdir()
+        image = folder / "wechat-20260601-100000-123456.png"
+        image.touch()
+        with store.connect(self.db) as conn:
+            conn.execute("update captures set image_path=?", (str(self.frame),))
+        with patch.object(bubble_pixels, "detect_bubble_boxes", side_effect=AssertionError):
+            store.init_db(self.db, upgrade=True)
+        with store.connect(self.db) as conn:
+            conn.execute("update captures set image_path=?", (str(image),))
+        with patch.object(bubble_pixels, "_bmp_planes", return_value=(1000, 1000, self.planes)):
+            copied = store.upgrade_copy(self.db, self.dir / "legacy-copy")
+        with closing(sqlite3.connect(copied)) as conn:
+            self.assertEqual(conn.execute("select capture_id from capture_bubble_layouts").fetchone()[0],
+                             result.capture_id)

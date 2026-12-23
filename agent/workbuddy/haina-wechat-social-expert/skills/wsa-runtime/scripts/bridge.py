@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 READ = {
     "open_workbench",
     "query_crm", "get_contact_profile", "list_crm_suggestions", "preview_crm_changes",
