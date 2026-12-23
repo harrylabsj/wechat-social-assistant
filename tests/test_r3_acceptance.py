@@ -7,6 +7,7 @@ import unittest
 
 from wsa import identity, store
 from wsa.contact_directory import read_directory
+from wsa.layout import split_window
 from wsa.observations import OCRObservation
 from test_friend_card import sample_obs
 from wsa import friend_card
@@ -93,6 +94,37 @@ class CardAssignmentAndBubbleTests(unittest.TestCase):
         self.assertNotIn("unknown", dirs)
         self.assertEqual(dirs, {"incoming", "outgoing"})
 
+
+
+    def test_adjacent_short_replies_not_merged_and_sides_alternate(self):
+        rows = [OCRObservation("搜索", .99, .05, .96, .09, .02, source="vision-right-body"),
+                OCRObservation("张三", .99, .36, .96, .06, .02, source="vision-right-validated"),
+                OCRObservation("昨天 10:00", .99, .62, .91, .09, .018, source="vision-right-body"),
+                OCRObservation("收到", .99, .434, .82, .06, .022, source="vision-right-body"),
+                OCRObservation("好的", .99, .434, .75, .06, .022, source="vision-right-body"),
+                OCRObservation("谢谢", .99, .83, .67, .06, .022, source="vision-right-body")]
+        bs = __import__("wsa.timeline", fromlist=["bubbles"]).bubbles(split_window(rows), __import__("datetime").datetime(2026, 12, 23, 10, 0))
+        texts = [b.body for b in bs if b.kind == "text"]
+        self.assertIn("收到", texts)
+        self.assertIn("好的", texts)
+        # Narrow separate bubbles are never merged into one block.
+        self.assertFalse(any("\n" in t and "收到" in t and "好的" in t for t in texts))
+
+    def test_cross_frame_scroll_dedupes_repeated_blocks(self):
+        base = [OCRObservation("张三", .99, .36, .96, .06, .02, source="vision-right-validated")]
+        lines1 = [OCRObservation(f"项目进度说明第{i+1}行", .99, .434, .84 - .03*i, .38, .024, source="vision-right-body") for i in range(5)]
+        # Second capture scrolled down: repeats last 3 lines and adds 2 new lines.
+        lines2 = lines1[2:] + [OCRObservation(f"新增后续讨论第{i+1}行", .99, .434, .48 - .03*i, .38, .024, source="vision-right-body") for i in range(2)]
+        r1 = base + [OCRObservation("昨天 10:00", .99, .64, .91, .07, .018, source="vision-right-body")] + lines1
+        r2 = base + [OCRObservation("昨天 10:00", .99, .64, .91, .07, .018, source="vision-right-body")] + lines2
+        store.ingest_capture(self.db, raw_text="\n".join(r.text for r in r1), source="workbuddy-watch",
+                             observations=r1, captured_at="2026-12-22T10:00:00+08:00", interaction_at=None)
+        store.ingest_capture(self.db, raw_text="\n".join(r.text for r in r2), source="workbuddy-watch",
+                             observations=r2, captured_at="2026-12-22T10:00:30+08:00", interaction_at=None)
+        c = read_directory(self.db, name="张三")["contact"]
+        joined = "\n".join(m["summary"] for m in c["timeline"] if m["kind"] == "text")
+        # Repeated lines from the overlapping scroll frame are not duplicated.
+        self.assertEqual(joined.count("项目进度说明第3行"), 1, joined)
 
 if __name__ == "__main__":
     unittest.main()

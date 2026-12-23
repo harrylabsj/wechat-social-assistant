@@ -82,6 +82,7 @@ def _conversation(conn, groups):
     messages = defaultdict(list)
 
     id_counters = defaultdict(int)
+    recent_norm_lines = defaultdict(list)
 
     def append(row, text, direction, *, anchor=None, inferred=False, anchor_raw=None, salt=""):
         body = _message_text(text, row["title"])
@@ -108,6 +109,14 @@ def _conversation(conn, groups):
             time_quality=quality, message_at=None,
             evidence_id=structuring.message_id(row["person_id"], info["kind"], summary, direction, anchor_raw, occ, salt),
         ))
+        if info["kind"] in ("text", "quote"):
+            from .timeline import normalized as _tn
+            rl = recent_norm_lines[row["person_id"]]
+            for ln in summary.splitlines():
+                t = _tn(ln)
+                if t:
+                    rl.append(t)
+            del rl[:-80]
 
     for cid, owner, _, at, batch in frames(conn):
         if cid not in by_id or not batch:
@@ -115,8 +124,28 @@ def _conversation(conn, groups):
         seen_frames.add(cid)
         overlap = stream.add(owner, at, batch)
         for index, bubble in enumerate(batch):
-            if index not in overlap:
-                append(by_id[cid], bubble.body, bubble.direction, anchor=bubble.anchor, inferred=True,
+            if index in overlap:
+                continue
+            b_body = bubble.body
+            if getattr(bubble, "kind", "text") == "text":
+                from .timeline import normalized as _tn
+                lines = [ln for ln in b_body.splitlines() if ln.strip()]
+                norms = [_tn(ln) for ln in lines]
+                tail = recent_norm_lines[by_id[cid]["person_id"]]
+                cut = 0
+                max_k = min(len(lines), len(tail))
+                for k in range(max_k, 0, -1):
+                    # Single short repeated acknowledgments at boundary are ambiguous; require >=6 chars.
+                    if k == 1 and len(norms[0]) < 6:
+                        continue
+                    if norms[:k] == tail[-k:]:
+                        cut = k
+                        break
+                if cut >= len(lines) and cut > 0:
+                    continue
+                if cut > 0:
+                    b_body = "\n".join(lines[cut:])
+            append(by_id[cid], b_body, bubble.direction, anchor=bubble.anchor, inferred=True,
                    anchor_raw=getattr(bubble, "anchor_raw", None))
 
     for cid, row in by_id.items():
