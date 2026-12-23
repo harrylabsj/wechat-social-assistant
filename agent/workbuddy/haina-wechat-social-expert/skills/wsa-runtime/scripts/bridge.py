@@ -18,7 +18,7 @@ READ = {
     "recent_messages", "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
-    "update_contact_profiles", "scan_crm_tasks", "apply_crm_changes", "import_friend_card",
+    "update_contact_profiles", "scan_crm_tasks", "apply_crm_changes", "import_friend_card", "update_friend_card",
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",
     "record_brief_feedback", "update_memory_card", "update_commitment", "review_draft",
     "update_handoff", "update_draft", "add_transcript", "feedback",

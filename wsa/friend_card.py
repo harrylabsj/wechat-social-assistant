@@ -6,8 +6,9 @@ Privacy and storage rules:
 - OCR runs locally through macOS Vision (`ocr.ocr_image_observations`). No
   network upload, no cloud model and no URL input.
 - Storage is additive (`contact_friend_cards` + audit event table). Explicit
-  import creates these tables only on demand; schema_migrations version is
-  never changed and existing tables are never modified. Read paths never DDL.
+  import creates these tables on demand and idempotently adds card columns via
+  ALTER TABLE ... ADD COLUMN. schema_migrations version is never changed and
+  pre-existing v8 tables are never altered. Read paths never DDL.
 """
 from __future__ import annotations
 
@@ -24,12 +25,14 @@ import unicodedata
 from .store import now_iso
 
 IMPORT_CONFIRM = "import friend card"
+UPDATE_CONFIRM = "update friend card"
 SCHEMA_FORMAT = 1
 
 LABEL_MAP = {
     "微信号": "wechat_id", "微信帐号": "wechat_id", "微信号码": "wechat_id",
     "地区": "region",
     "备注": "remark", "备注名": "remark",
+    "朋友权限": "permission", "权限": "permission",
     "电话": "phone", "手机": "phone", "手机号": "phone", "手机号码": "phone",
     "个性签名": "signature", "签名": "signature",
     "标签": "tags",
@@ -44,6 +47,20 @@ BUTTON_TEXTS = {"发消息", "语音聊天", "视频聊天", "聊天", "⋯", ".
 PLACEHOLDER_REMARKS = {"添加备注名", "添加备注", "设置备注", "点击添加备注", "暂无备注", "未设置备注"}
 ANCHOR_LABELS = {"朋友资料", "微信号", "微信帐号", "更多信息", "备注", "添加时间"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+COLUMN_ADDITIONS = (
+    ("relationship", "relationship text not null default ''"),
+    ("memo", "memo text not null default ''"),
+    ("permission", "permission text not null default ''"),
+    ("ai_summary", "ai_summary text not null default ''"),
+    ("summary_source", "summary_source text not null default ''"),
+    ("summary_updated_at", "summary_updated_at text"),
+    ("summary_basis_json", "summary_basis_json text not null default '{}'"),
+    ("photo_mime", "photo_mime text"),
+    ("photo_sha256", "photo_sha256 text not null default ''"),
+    ("photo_blob", "photo_blob blob"),
+)
 
 FIELD_NAMES = (
     "nickname", "display_name", "wechat_id", "remark", "region", "phone",
@@ -73,6 +90,16 @@ CARD_DDL = (
         extra_json text not null default '{}',
         evidence_json text not null default '{}',
         confidence_json text not null default '{}',
+        relationship text not null default '',
+        memo text not null default '',
+        permission text not null default '',
+        ai_summary text not null default '',
+        summary_source text not null default '',
+        summary_updated_at text,
+        summary_basis_json text not null default '{}',
+        photo_mime text,
+        photo_sha256 text not null default '',
+        photo_blob blob,
         source_image_sha256 text not null,
         source_image_name text not null,
         source_kind text not null default 'wechat_friend_profile_screenshot',
@@ -96,6 +123,18 @@ CARD_DDL = (
     "create index if not exists idx_friend_card_events_card on contact_friend_card_events(card_id, id)",
 )
 
+
+def _next_stamp(prev: str | None = None) -> str:
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc).astimezone()
+    stamp = now.isoformat(timespec="microseconds")
+    if prev and stamp <= prev:
+        try:
+            nxt = datetime.fromisoformat(prev) + timedelta(microseconds=1)
+            stamp = nxt.isoformat(timespec="microseconds")
+        except ValueError:
+            pass
+    return stamp
 
 def _norm_label(text: str) -> str:
     s = re.sub(r"\s+", "", (text or "").strip())
@@ -129,6 +168,7 @@ def _row_dict(row) -> dict:
 SECTION_LABEL_SET = {
     "朋友资料", "更多信息", "详细资料", "备注", "备注名", "共同群聊", "个性签名",
     "签名", "来源", "朋友来源", "添加来源", "添加时间", "添加日期", "标签", "电话", "手机号",
+    "手机号码", "手机", "朋友权限", "权限",
 }
 
 
@@ -342,8 +382,11 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
             line_groups.append([r])
         else:
             grp.append(r)
+    ordered_groups = sorted(line_groups, key=lambda g: -max(r["y"] for r in g))
+    nick_top_v = (max(r["y"] + r["h"] for r in ordered_groups[0]) if ordered_groups
+                  else ref_row["y"] + ref_row["h"])
     line_texts = []
-    for grp in sorted(line_groups, key=lambda g: -max(r["y"] for r in g)):
+    for grp in ordered_groups:
         grp.sort(key=lambda r: r["x"])
         txt = "".join(r["text"].strip() for r in grp).strip()
         txt = re.sub(r"(?:\.\.\.|…|⋯)+$", "", txt)
@@ -395,11 +438,13 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         common_groups_text=_clean_text(cg_raw, 30) if cg_raw else None,
         added_date=added_date or None,
         moments_section=bool(moments_section),
+        permission=_clean_text(fields.get("permission", ""), 80) or None,
         source_info=_clean_text(fields.get("source_info", ""), 100) or None,
         description=_clean_text(fields.get("description", ""), 200) or None,
         extra=extra,
         field_evidence=field_evidence,
         field_confidence=field_confidence,
+        _avatar_geom={"header_x": header_x, "nick_top": nick_top_v},
     )
     result["field_evidence"]["nickname"] = {"label": "昵称", "value": nickname_raw}
     result["field_confidence"].setdefault("nickname", 0.85 if nickname_raw else 0.6)
@@ -435,25 +480,63 @@ def parse_friend_profile_image(image_file, *, ocr_runner=None) -> dict:
     return parsed
 
 
-def _card_public_dict(row: dict) -> dict:
-    return dict(
-        card_id=row["card_id"], person_id=row["person_id"],
-        nickname=row["nickname"], display_name=row["display_name"],
-        wechat_id=row["wechat_id"], remark=row["remark"] or "", region=row["region"] or "",
-        phone=row["phone"] or "", signature=row["signature"] or "",
-        tags=json.loads(row["tags_json"] or "[]"),
-        common_groups_count=row["common_groups_count"],
+def _ensure_card_columns(conn) -> None:
+    """Idempotently add v2 columns to an existing contact_friend_cards table."""
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(contact_friend_cards)")}
+    for name, ddl in COLUMN_ADDITIONS:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE contact_friend_cards ADD COLUMN {ddl}")
+
+
+def _photo_data_url(row: dict) -> str | None:
+    blob = row.get("photo_blob")
+    mime = row.get("photo_mime")
+    if not blob or mime not in ("image/jpeg", "image/png"):
+        return None
+    if len(blob) > 262144:
+        return None
+    import base64
+    return f"data:{mime};base64," + base64.b64encode(blob).decode("ascii")
+
+
+def _card_public_dict(row: dict, *, include_photo: bool = True) -> dict:
+    nickname = row.get("nickname") or ""
+    summary = row.get("ai_summary") or ""
+    pub = dict(
+        card_id=row.get("card_id"), person_id=row.get("person_id"),
+        name=nickname, nickname=nickname, display_name=row.get("display_name") or nickname,
+        wechat_id=row.get("wechat_id"),
+        remark=row.get("remark") or "",
+        phone=row.get("phone") or "",
+        relationship=row.get("relationship") or "",
+        tags=json.loads(row.get("tags_json") or "[]"),
+        memo=row.get("memo") or "",
+        permission=row.get("permission") or "",
+        signature=row.get("signature") or "",
+        source_info=row.get("source_info") or "",
+        common_groups_count=row.get("common_groups_count"),
         common_groups_text=row.get("common_groups_text"),
-        added_date=row["added_date"] or "",
-        moments_section=bool(row["moments_section"]),
-        source_info=row["source_info"] or "",
-        description=row["description"] or "",
-        extra=json.loads(row["extra_json"] or "{}"),
-        field_confidence=json.loads(row["confidence_json"] or "{}"),
-        source=dict(image_name=row["source_image_name"], image_sha256=row["source_image_sha256"],
-                    kind=row["source_kind"], format_version=row["format_version"],
-                    first_imported_at=row["imported_at"], updated_at=row["updated_at"]),
+        region=row.get("region") or "",
+        added_date=row.get("added_date") or "",
+        ai_summary=summary,
+        summary=summary,
+        summary_meta=dict(source=row.get("summary_source") or "",
+                          updated_at=row.get("summary_updated_at"),
+                          basis=json.loads(row.get("summary_basis_json") or "{}")),
+        has_photo=bool(row.get("photo_blob")),
+        photo_mime=row.get("photo_mime"),
+        photo_sha256=row.get("photo_sha256") or "",
+        moments_section=bool(row.get("moments_section")),
+        description=row.get("description") or "",
+        extra=json.loads(row.get("extra_json") or "{}"),
+        field_confidence=json.loads(row.get("confidence_json") or "{}"),
+        source=dict(image_name=row.get("source_image_name"), image_sha256=row.get("source_image_sha256"),
+                    kind=row.get("source_kind"), format_version=row.get("format_version"),
+                    first_imported_at=row.get("imported_at"), updated_at=row.get("updated_at")),
     )
+    if include_photo:
+        pub["photo_data_url"] = _photo_data_url(row)
+    return pub
 
 
 def _db_path_checked(db, *, must_exist: bool) -> Path:
@@ -485,21 +568,85 @@ def _public_snapshot(parsed: dict) -> dict:
     return dict(
         nickname=parsed["nickname"], display_name=parsed["display_name"],
         wechat_id=parsed.get("wechat_id"), remark=parsed.get("remark") or "",
-        region=parsed.get("region"), phone=parsed.get("phone"),
-        signature=parsed.get("signature"), tags=list(parsed.get("tags") or []),
+        region=parsed.get("region") or "", phone=parsed.get("phone") or "",
+        permission=parsed.get("permission") or "",
+        signature=parsed.get("signature") or "", tags=list(parsed.get("tags") or []),
         common_groups_count=parsed.get("common_groups_count"),
-        added_date=parsed.get("added_date"), moments_section=bool(parsed.get("moments_section")),
-        source_info=parsed.get("source_info"), description=parsed.get("description"),
+        common_groups_text=parsed.get("common_groups_text"),
+        added_date=parsed.get("added_date") or "", moments_section=bool(parsed.get("moments_section")),
+        source_info=parsed.get("source_info") or "", description=parsed.get("description") or "",
         extra=dict(parsed.get("extra") or {}),
     )
 
 
+def _image_size(path: Path) -> tuple[int, int]:
+    import subprocess
+    r = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
+                       capture_output=True, text=True, timeout=10)
+    vals = []
+    for line in r.stdout.splitlines():
+        if "pixelWidth:" in line or "pixelHeight:" in line:
+            vals.append(int(line.split(":")[-1].strip()))
+    if len(vals) < 2 or vals[0] <= 0 or vals[1] <= 0:
+        raise ValueError("无法读取图片尺寸。")
+    return vals[0], vals[1]
+
+
+def extract_avatar_photo(image_file, geom: dict | None):
+    """Crop square avatar left of header column with system sips, encode compact JPEG."""
+    if not geom:
+        return None
+    import subprocess, tempfile
+    try:
+        path = Path(image_file)
+        W, H = _image_size(path)
+        header_x = float(geom["header_x"])
+        nick_top = float(geom["nick_top"])
+        S = round(.0397 * W)
+        left = round((header_x - .0105) * W) - S
+        top = round((1 - (nick_top + .006)) * H)
+        if S < 16 or left < 0 or top < 0 or left + S > W or top + S > H:
+            return None
+        with tempfile.TemporaryDirectory(prefix="fc-avatar-") as td:
+            crop_png = Path(td) / "crop.png"
+            out_jpg = Path(td) / "avatar.jpg"
+            subprocess.run(["sips", "-c", str(S), str(S), "--cropOffset", str(top), str(left), str(path), "--out", str(crop_png)],
+                           capture_output=True, timeout=15, check=True)
+            subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "80", str(crop_png), "--out", str(out_jpg)],
+                           capture_output=True, timeout=15, check=True)
+            raw = out_jpg.read_bytes()
+            if len(raw) >= 4 and raw[:3] == b"\xff\xd8\xff" and len(raw) <= 262144:
+                return raw, "image/jpeg"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+_CARD_COLUMNS = (
+    "card_id", "dedupe_key", "person_id", "nickname", "display_name", "wechat_id", "remark",
+    "region", "phone", "signature", "tags_json", "common_groups_count", "common_groups_text",
+    "added_date", "moments_section", "source_info", "description",
+    "relationship", "memo", "permission", "ai_summary", "summary_source", "summary_updated_at", "summary_basis_json",
+    "photo_mime", "photo_sha256", "photo_blob",
+    "extra_json", "evidence_json", "confidence_json", "source_image_sha256", "source_image_name",
+    "source_kind", "format_version", "imported_at", "updated_at",
+)
+
+
+def _audit_snapshot(row_d: dict) -> dict:
+    pub = _card_public_dict(row_d, include_photo=False)
+    pub.pop("photo_data_url", None)
+    pub["summary"] = pub["ai_summary"]
+    return pub
+
+
 def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_text: str = "",
-                       ocr_runner=None) -> dict:
+                       ocr_runner=None, photo_provider=None) -> dict:
     """OCR a friend profile screenshot and upsert the personal card in WSA storage.
 
-    Explicit confirmation required. Adds only contact_friend_card* tables (if not
-    present) and never changes schema_migrations or existing table structures.
+    Explicit confirmation required. Adds contact_friend_card* tables/columns only
+    and never changes schema_migrations or existing table structures. Manual/AI
+    fields (relationship, memo, ai_summary, permission) are preserved on OCR re-import.
     """
     if confirmed is not True or confirmation_text != IMPORT_CONFIRM:
         raise ValueError("请先确认导入这张朋友资料截图。")
@@ -511,15 +658,23 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
     parsed = parse_friend_profile_image(image_file, ocr_runner=ocr_runner)
     image_sha = parsed.pop("_image_sha256")
     image_name = parsed.pop("_image_name")
+    avatar_geom = parsed.pop("_avatar_geom", None)
+
+    if photo_provider is not None:
+        photo_res = photo_provider()
+    elif ocr_runner is None:
+        photo_res = extract_avatar_photo(image_file, avatar_geom)
+    else:
+        photo_res = None
+    photo_bytes, photo_mime = (photo_res if photo_res else (None, None))
+    photo_sha = hashlib.sha256(photo_bytes).hexdigest() if photo_bytes else ""
 
     if created_new_db:
         from . import store
         store.init_db(dbp)
 
     from .store import connect
-    stamp = now_iso()
     snap = _public_snapshot(parsed)
-    # Dedupe by WeChat ID when available, otherwise by normalized nickname+wechat null.
     dedupe_key = ("wx:" + parsed["wechat_id"]) if parsed.get("wechat_id") else ("nick:" + parsed["nickname"])
 
     with connect(dbp) as conn:
@@ -527,10 +682,12 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
         try:
             for ddl in CARD_DDL:
                 conn.execute(ddl)
+            _ensure_card_columns(conn)
             row = conn.execute("select * from contact_friend_cards where dedupe_key=?", (dedupe_key,)).fetchone()
             if row is None and parsed.get("wechat_id"):
                 row = conn.execute("select * from contact_friend_cards where wechat_id=?", (parsed["wechat_id"],)).fetchone()
             row_d = _row_dict(row) if row is not None else None
+            stamp = _next_stamp(row_d.get("updated_at") if row_d else None)
 
             person_id = _link_person_id(conn, parsed)
             if person_id is None and row_d and row_d.get("person_id") is not None:
@@ -541,67 +698,232 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             evidence_json = json.dumps(parsed.get("field_evidence", {}), ensure_ascii=False)
             conf_json = json.dumps(parsed.get("field_confidence", {}), ensure_ascii=False)
 
+            # Preserve non-OCR/manual fields on re-import; fill OCR fields only when present or placeholder explicit.
+            preserved = {
+                "relationship": row_d.get("relationship", "") if row_d else "",
+                "memo": row_d.get("memo", "") if row_d else "",
+                "ai_summary": row_d.get("ai_summary", "") if row_d else "",
+                "summary_source": row_d.get("summary_source", "") if row_d else "",
+                "summary_updated_at": row_d.get("summary_updated_at") if row_d else None,
+                "summary_basis_json": row_d.get("summary_basis_json", "{}") if row_d else "{}",
+            }
+            phone_val = snap["phone"] or (row_d.get("phone") or "" if row_d else "")
+            sig_val = snap["signature"] or (row_d.get("signature") or "" if row_d else "")
+            src_val = snap["source_info"] or (row_d.get("source_info") or "" if row_d else "")
+            reg_val = snap["region"] or (row_d.get("region") or "" if row_d else "")
+            perm_val = snap["permission"] or (row_d.get("permission") or "" if row_d else "")
+            if not snap["tags"] and row_d and json.loads(row_d.get("tags_json") or "[]"):
+                tags_json = row_d["tags_json"]
+
             if row_d is None:
-                card_id = "fc_" + hashlib.sha256(("fc1\0" + dedupe_key).encode()).hexdigest()[:20]
-                cols = ("card_id", "dedupe_key", "person_id", "nickname", "display_name", "wechat_id", "remark",
-                        "region", "phone", "signature", "tags_json", "common_groups_count", "common_groups_text",
-                        "added_date", "moments_section", "source_info", "description", "extra_json", "evidence_json",
-                        "confidence_json", "source_image_sha256", "source_image_name", "source_kind", "format_version",
-                        "imported_at", "updated_at")
-                vals = (card_id, dedupe_key, person_id, snap["nickname"], snap["display_name"], snap["wechat_id"],
-                        snap["remark"], snap["region"], snap["phone"], snap["signature"], tags_json,
-                        snap["common_groups_count"], parsed.get("common_groups_text"), snap["added_date"],
-                        int(snap["moments_section"]), snap["source_info"], snap["description"],
-                        extra_json, evidence_json, conf_json, image_sha, image_name,
-                        "wechat_friend_profile_screenshot", 1, stamp, stamp)
-                assert len(cols) == len(vals)
-                conn.execute("insert into contact_friend_cards(" + ",".join(cols) + ") values(" + ",".join("?" * len(vals)) + ")", vals)
+                card_id = "fc_" + hashlib.sha256(("fc1\x00" + dedupe_key).encode()).hexdigest()[:20]
+                mapping = dict(
+                    card_id=card_id, dedupe_key=dedupe_key, person_id=person_id,
+                    nickname=snap["nickname"], display_name=snap["display_name"], wechat_id=snap["wechat_id"],
+                    remark=snap["remark"], region=reg_val or None, phone=phone_val or None, signature=sig_val or None,
+                    tags_json=tags_json, common_groups_count=snap["common_groups_count"],
+                    common_groups_text=snap["common_groups_text"], added_date=snap["added_date"] or None,
+                    moments_section=int(snap["moments_section"]), source_info=src_val or None, description=snap["description"] or None,
+                    permission=perm_val, extra_json=extra_json, evidence_json=evidence_json, confidence_json=conf_json,
+                    photo_mime=photo_mime if photo_bytes else None, photo_sha256=photo_sha, photo_blob=photo_bytes,
+                    source_image_sha256=image_sha, source_image_name=image_name,
+                    source_kind="wechat_friend_profile_screenshot", format_version=1,
+                    imported_at=stamp, updated_at=stamp,
+                )
+                mapping.update(preserved)
+                keys = [k for k in _CARD_COLUMNS if k in mapping]
+                vals = [mapping[k] for k in keys]
+                conn.execute("insert into contact_friend_cards(" + ",".join(keys) + ") values(" + ",".join("?" * len(vals)) + ")", vals)
                 new_row = _row_dict(conn.execute("select * from contact_friend_cards where card_id=?", (card_id,)).fetchone())
-                after_json = json.dumps(_card_public_dict(new_row), ensure_ascii=False, sort_keys=True)
                 conn.execute("""insert into contact_friend_card_events
                     (card_id,changed_at,action,changed_fields,before_json,after_json,source_image_sha256)
                     values(?,?,'create',?,?,?,?)""",
-                    (card_id, stamp, json.dumps([f for f in ("nickname", "wechat_id", "region", "remark", "common_groups_count", "added_date") if snap.get(f) not in (None, "")], ensure_ascii=False),
-                     "{}", after_json, image_sha))
+                    (card_id, stamp, json.dumps(["card"], ensure_ascii=False), "{}", json.dumps(_audit_snapshot(new_row), ensure_ascii=False), image_sha))
                 conn.commit()
                 return dict(card_id=card_id, created=True, updated=False, changed_fields=["create"],
                             card=_card_public_dict(new_row))
 
             card_id = row_d["card_id"]
-            before_pub = _card_public_dict(row_d)
-            # Compare against before public fields.
-            str_cmp_keys = ("nickname", "display_name", "wechat_id", "remark", "region", "phone", "signature", "added_date", "source_info", "description")
-            cmp_before = {k: (before_pub.get(k) or "") for k in str_cmp_keys}
-            cmp_after = {k: (snap.get(k) or "") for k in str_cmp_keys}
-            for k in ("tags", "common_groups_count", "moments_section", "extra"):
-                cmp_before[k] = before_pub.get(k)
-                cmp_after[k] = snap.get(k)
-            # Normalize display_name consistency.
-            cmp_after["display_name"] = snap["remark"] or snap["nickname"]
-            changed = sorted(k for k in cmp_before if cmp_before[k] != cmp_after[k])
+            before_pub = _card_public_dict(row_d, include_photo=False)
+            old_photo_sha = row_d.get("photo_sha256") or ""
+            eff_photo_bytes = photo_bytes if photo_bytes is not None else row_d.get("photo_blob")
+            eff_photo_mime = (photo_mime if photo_bytes is not None else row_d.get("photo_mime"))
+            eff_photo_sha = photo_sha if photo_bytes is not None else old_photo_sha
 
-            conn.execute("""update contact_friend_cards set
-                person_id=coalesce(?,person_id),nickname=?,display_name=?,wechat_id=?,remark=?,region=?,phone=?,signature=?,
-                tags_json=?,common_groups_count=?,common_groups_text=?,added_date=?,moments_section=?,source_info=?,description=?,
-                extra_json=?,evidence_json=?,confidence_json=?,source_image_sha256=?,source_image_name=?,updated_at=?
-                where card_id=?""",
-                (person_id, snap["nickname"], cmp_after["display_name"], snap["wechat_id"] or None, cmp_after["remark"],
-                 cmp_after["region"] or None, cmp_after["phone"] or None, cmp_after["signature"] or None, tags_json, snap["common_groups_count"],
-                 parsed.get("common_groups_text"), cmp_after["added_date"] or None, int(cmp_after["moments_section"]), cmp_after["source_info"] or None,
-                 cmp_after["description"] or None, extra_json, evidence_json, conf_json, image_sha, image_name, stamp, card_id))
+            mapping = dict(
+                person_id=person_id or row_d.get("person_id"),
+                nickname=snap["nickname"], display_name=snap["remark"] or snap["nickname"],
+                wechat_id=snap["wechat_id"] or None, remark=snap["remark"], region=reg_val or None,
+                phone=phone_val or None, signature=sig_val or None, tags_json=tags_json,
+                common_groups_count=snap["common_groups_count"], common_groups_text=snap["common_groups_text"],
+                added_date=snap["added_date"] or None, moments_section=int(snap["moments_section"]),
+                source_info=src_val or None, description=snap["description"] or None,
+                permission=perm_val, extra_json=extra_json, evidence_json=evidence_json, confidence_json=conf_json,
+                photo_mime=eff_photo_mime, photo_sha256=eff_photo_sha, photo_blob=eff_photo_bytes,
+                source_image_sha256=image_sha, source_image_name=image_name, updated_at=stamp,
+            )
+            new_row = dict(row_d, **mapping)
+            before_audit = _audit_snapshot(row_d)
+            after_audit = _audit_snapshot(new_row)
+            changed = sorted(k for k in set(before_audit) | set(after_audit)
+                             if before_audit.get(k) != after_audit.get(k) and k not in ("summary_meta", "field_confidence", "source"))
+
+            set_keys = [k for k in mapping if k != "updated_at"] + ["updated_at"]
+            conn.execute("update contact_friend_cards set " + ",".join(f"{k}=?" for k in set_keys) + " where card_id=?",
+                         [mapping[k] for k in set_keys[:-1]] + [stamp, card_id])
 
             if changed:
                 conn.execute("""insert into contact_friend_card_events
                     (card_id,changed_at,action,changed_fields,before_json,after_json,source_image_sha256)
                     values(?,?,'update',?,?,?,?)""",
                     (card_id, stamp, json.dumps(changed, ensure_ascii=False),
-                     json.dumps({k: cmp_before[k] for k in changed}, ensure_ascii=False),
-                     json.dumps({k: cmp_after[k] for k in changed}, ensure_ascii=False),
+                     json.dumps({k: before_audit.get(k) for k in changed}, ensure_ascii=False),
+                     json.dumps({k: after_audit.get(k) for k in changed}, ensure_ascii=False),
                      image_sha))
             new_row = _row_dict(conn.execute("select * from contact_friend_cards where card_id=?", (card_id,)).fetchone())
             conn.commit()
             return dict(card_id=card_id, created=False, updated=bool(changed), changed_fields=changed,
                         card=_card_public_dict(new_row))
+        except BaseException:
+            conn.rollback()
+            raise
+
+
+def _normalize_tags(value) -> list[str]:
+    if isinstance(value, str):
+        value = re.split(r"[,，、;；\n\s]+", value)
+    if not isinstance(value, list):
+        raise ValueError("标签须为列表。")
+    out = []
+    for item in value:
+        if not isinstance(item, str) or len(item.strip()) > 30:
+            raise ValueError("单个标签长度不能超过 30 字。")
+        t = re.sub(r"\s+", " ", item).strip()
+        if any(ch in t for ch in (",", "，", "、", ";", "；")):
+            raise ValueError("单个标签内请勿包含分隔符。")
+        if t and t not in out:
+            out.append(t)
+    if len(out) > 50:
+        raise ValueError("每位联系人最多 50 个标签。")
+    return out
+
+
+def update_friend_card(db, *, card_id, patch, expected_updated_at=None,
+                       summary_source=None, summary_basis=None,
+                       confirmed: bool = False, confirmation_text: str = "") -> dict:
+    """Confirmed manual/AI update of friend card fields."""
+    if confirmed is not True or confirmation_text != UPDATE_CONFIRM:
+        raise ValueError("请先确认本次资料卡字段更新。")
+    if not isinstance(card_id, str) or not 4 <= len(card_id) <= 64 or not isinstance(patch, dict):
+        raise ValueError("资料卡编号或更新内容格式不正确。")
+    allowed = {"name", "nickname", "remark", "phone", "relationship", "tags", "memo",
+               "permission", "signature", "source_info", "region", "ai_summary"}
+    if set(patch) - allowed:
+        raise ValueError("不支持更新的资料卡字段。")
+
+    str_limits = {"remark": 80, "phone": 40, "relationship": 40, "memo": 2000, "permission": 80,
+                  "signature": 200, "source_info": 120, "region": 80, "ai_summary": 2000}
+    norm_patch = {}
+    for k, v in patch.items():
+        if k in ("name", "nickname"):
+            if k == "nickname" and "name" in patch and patch["name"] != v:
+                raise ValueError("name 与 nickname 不能给出不同值。")
+            if not isinstance(v, str) or not v.strip() or len(v.strip()) > 80:
+                raise ValueError("名字不能为空且不超过 80 字。")
+            norm_patch["nickname"] = _clean_text(v, 80)
+        elif k == "tags":
+            norm_patch["tags"] = _normalize_tags(v)
+        elif k in str_limits:
+            if not isinstance(v, str) or len(v) > str_limits[k] or any(ord(ch) < 32 and ch not in "\n\r\t" for ch in v):
+                raise ValueError(f"字段 {k} 格式或长度不正确。")
+            norm_patch[k] = v.strip()
+
+    if summary_source is not None and summary_source not in ("workbuddy_ai", "local_model", "manual"):
+        raise ValueError("摘要来源标识无效。")
+    basis_clean = {}
+    if summary_basis is not None:
+        if not isinstance(summary_basis, dict) or set(summary_basis) - {"message_count", "capture_ids", "note"}:
+            raise ValueError("摘要依据字段格式不正确。")
+        if "message_count" in summary_basis:
+            mc = summary_basis["message_count"]
+            if type(mc) is not int or not 0 <= mc <= 1000000:
+                raise ValueError("摘要依据消息数无效。")
+            basis_clean["message_count"] = mc
+        if "capture_ids" in summary_basis:
+            cids = summary_basis["capture_ids"]
+            if not isinstance(cids, list) or len(cids) > 50 or any(type(x) is not int or x < 1 for x in cids):
+                raise ValueError("摘要依据采集编号无效。")
+            basis_clean["capture_ids"] = sorted(set(cids))
+        if "note" in summary_basis:
+            if not isinstance(summary_basis["note"], str) or len(summary_basis["note"]) > 120:
+                raise ValueError("摘要依据说明过长。")
+            basis_clean["note"] = summary_basis["note"]
+
+    from .store import connect
+    with connect(db) as conn:
+        conn.execute("begin immediate")
+        try:
+            if not _tables_exist(conn):
+                raise ValueError("资料库尚无朋友资料卡表。")
+            _ensure_card_columns(conn)
+            row = conn.execute("select * from contact_friend_cards where card_id=?", (card_id,)).fetchone()
+            if not row:
+                raise ValueError("未找到该朋友资料卡。")
+            row_d = _row_dict(row)
+            stamp = _next_stamp(row_d.get("updated_at"))
+            if expected_updated_at is not None and expected_updated_at != row_d["updated_at"]:
+                raise ValueError("资料卡已被其他操作更新，请刷新后重试。")
+
+            after_row = dict(row_d)
+            if "nickname" in norm_patch:
+                after_row["nickname"] = norm_patch["nickname"]
+            for k, v in norm_patch.items():
+                if k in ("nickname",):
+                    continue
+                if k == "tags":
+                    after_row["tags_json"] = json.dumps(v, ensure_ascii=False)
+                else:
+                    after_row[k] = v
+            if "ai_summary" in norm_patch:
+                s_val = norm_patch["ai_summary"]
+                after_row["summary_source"] = (summary_source or "workbuddy_ai") if s_val else ""
+                after_row["summary_updated_at"] = stamp if s_val else None
+                if summary_basis is not None or not basis_clean:
+                    after_row["summary_basis_json"] = json.dumps(basis_clean if s_val else {}, ensure_ascii=False)
+            elif summary_basis is not None:
+                after_row["summary_basis_json"] = json.dumps(basis_clean, ensure_ascii=False)
+
+            if "remark" in norm_patch or "nickname" in norm_patch:
+                after_row["display_name"] = after_row.get("remark") or after_row["nickname"]
+
+            before_pub = _card_public_dict(row_d, include_photo=False)
+            after_pub = _card_public_dict(after_row, include_photo=False)
+            cmp_keys = sorted((set(before_pub) | set(after_pub)) - {"source", "field_confidence", "summary_meta"})
+            changed = sorted(k for k in cmp_keys if before_pub.get(k) != after_pub.get(k))
+            if summary_basis is not None and after_row["summary_basis_json"] != row_d["summary_basis_json"]:
+                changed.append("summary_basis")
+
+            if changed:
+                upd_keys = ("nickname", "display_name", "remark", "phone", "relationship", "tags_json", "memo",
+                            "permission", "signature", "source_info", "region", "ai_summary", "summary_source",
+                            "summary_updated_at", "summary_basis_json")
+                vals = [after_row[k] for k in upd_keys] + [stamp, card_id]
+                conn.execute("update contact_friend_cards set " + ",".join(f"{k}=?" for k in upd_keys) +
+                             ", updated_at=? where card_id=?", vals)
+                conn.execute("""insert into contact_friend_card_events
+                    (card_id,changed_at,action,changed_fields,before_json,after_json,source_image_sha256)
+                    values(?,?,'update',?,?,?,?)""",
+                    (card_id, stamp, json.dumps(changed, ensure_ascii=False),
+                     json.dumps({k: before_pub.get(k) for k in changed if k in before_pub}, ensure_ascii=False),
+                     json.dumps({k: after_pub.get(k) for k in changed if k in after_pub}, ensure_ascii=False),
+                     row_d.get("source_image_sha256") or ""))
+                conn.commit()
+            else:
+                conn.commit()
+
+            final_row = _row_dict(conn.execute("select * from contact_friend_cards where card_id=?", (card_id,)).fetchone())
+            return dict(card_id=card_id, updated=bool(changed), changed_fields=changed,
+                        card=_card_public_dict(final_row, include_photo=True))
         except BaseException:
             conn.rollback()
             raise

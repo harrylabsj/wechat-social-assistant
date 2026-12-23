@@ -276,3 +276,181 @@ class DeskFriendCardHttpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExtendedFieldStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.db = self.root / "social.db"
+        self.img = self.root / "card.png"
+        self.img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 200)
+        self.fake_jpeg = b"\xff\xd8\xff\xe0" + b"jpeg-demo-bytes" * 30 + b"\xff\xd9"
+
+    def runner(self, **kw):
+        return lambda p: sample_obs(**kw)
+
+    def import_card(self, photo=None, **kw):
+        return friend_card.import_friend_card(
+            self.db, image_file=str(self.img), confirmed=True,
+            confirmation_text=friend_card.IMPORT_CONFIRM,
+            ocr_runner=self.runner(**kw), photo_provider=(lambda: (photo, "image/jpeg")) if photo else None)
+
+    def test_legacy_26col_table_read_no_ddl_and_idempotent_alter(self):
+        store.init_db(self.db)
+        with sqlite3.connect(self.db) as cm:
+            cm.execute("delete from schema_migrations where version >= 9")
+        # Simulate a legacy database where contact_friend_cards only has the original columns.
+        legacy_cols = [
+            ("card_id", "text primary key"), ("dedupe_key", "text not null unique"), ("person_id", "integer"),
+            ("nickname", "text not null"), ("display_name", "text not null"), ("wechat_id", "text"),
+            ("remark", "text"), ("region", "text"), ("phone", "text"), ("signature", "text"),
+            ("tags_json", "text not null default '[]'"), ("common_groups_count", "integer"),
+            ("common_groups_text", "text"), ("added_date", "text"), ("moments_section", "integer not null default 0"),
+            ("source_info", "text"), ("description", "text"), ("extra_json", "text not null default '{}'"),
+            ("evidence_json", "text not null default '{}'"), ("confidence_json", "text not null default '{}'"),
+            ("source_image_sha256", "text not null"), ("source_image_name", "text not null"),
+            ("source_kind", "text not null default 'wechat_friend_profile_screenshot'"), ("format_version", "integer not null default 1"),
+            ("imported_at", "text not null"), ("updated_at", "text not null"),
+        ]
+        self.assertEqual(len(legacy_cols), 26)
+        with sqlite3.connect(self.db) as c:
+            c.execute("create table contact_friend_cards(" + ",".join(f"{k} {t}" for k, t in legacy_cols) + ")")
+            c.execute("insert into contact_friend_cards(card_id,dedupe_key,nickname,display_name,wechat_id,tags_json,source_image_sha256,source_image_name,imported_at,updated_at) values('fc_legacy1','wx:wx_demo_1024','张三','张三','wx_demo_1024','[]','abc','legacy.png','2026-01-01','2026-01-01')")
+        lst = friend_card.list_friend_cards(self.db)
+        self.assertEqual(lst["total"], 1)
+        self.assertEqual(lst["items"][0]["relationship"], "")
+        self.assertEqual(lst["items"][0]["ai_summary"], "")
+        self.assertFalse(lst["items"][0]["has_photo"])
+        self.assertIsNone(lst["items"][0]["photo_data_url"])
+        with sqlite3.connect(self.db) as c:
+            cols_after_read = [r[1] for r in c.execute("pragma table_info(contact_friend_cards)")]
+            self.assertEqual(len(cols_after_read), 26, "read path must not add columns")
+            self.assertEqual(c.execute("select max(version) from schema_migrations").fetchone()[0], 8)
+
+        r1 = self.import_card(nickname="张三")
+        self.assertFalse(r1["created"])
+        self.assertEqual(r1["card"]["card_id"], "fc_legacy1")
+        with sqlite3.connect(self.db) as c:
+            cols1 = [r[1] for r in c.execute("pragma table_info(contact_friend_cards)")]
+            self.assertEqual(c.execute("select max(version) from schema_migrations").fetchone()[0], 8)
+        self.assertEqual(len(cols1), 36)
+        self.assertEqual(set(cols1) - {k for k, _ in legacy_cols}, {n for n, _ in friend_card.COLUMN_ADDITIONS})
+        self.import_card(nickname="张三")
+        with sqlite3.connect(self.db) as c:
+            cols2 = [r[1] for r in c.execute("pragma table_info(contact_friend_cards)")]
+            self.assertEqual(cols1, cols2, "second import must be idempotent")
+    
+    def test_photo_blob_roundtrip_and_audit_excludes_base64(self):
+        r = self.import_card(photo=self.fake_jpeg, nickname="张三")
+        card = r["card"]
+        self.assertTrue(card["has_photo"])
+        self.assertEqual(card["photo_mime"], "image/jpeg")
+        import base64
+        self.assertEqual(card["photo_data_url"], "data:image/jpeg;base64," + base64.b64encode(self.fake_jpeg).decode("ascii"))
+        g = friend_card.get_friend_card(self.db, card_id=card["card_id"])
+        self.assertEqual(g["card"]["photo_sha256"], card["photo_sha256"])
+        hist_raw = json.dumps(g["history"], ensure_ascii=False)
+        self.assertNotIn("data:image", hist_raw)
+        self.assertNotIn("base64", hist_raw)
+        self.assertEqual(g["history"][0]["after"].get("has_photo"), True)
+
+        # Re-import with identical screenshot text and a new photo updates photo_sha256 and audits it.
+        r2 = self.import_card(photo=b"\xff\xd8\xff\xe1" + b"second-photo" * 20, nickname="张三")
+        self.assertTrue(r2["updated"])
+        self.assertIn("photo_sha256", r2["changed_fields"])
+
+    def test_update_friend_card_14_fields_confirmation_optimistic_and_preserve(self):
+        r = self.import_card(photo=self.fake_jpeg, nickname="张三")
+        cid = r["card"]["card_id"]
+        ver = r["card"]["source"]["updated_at"]
+
+        with self.assertRaises(ValueError):
+            friend_card.update_friend_card(self.db, card_id=cid, patch={"memo": "未确认"})
+        with self.assertRaises(ValueError):
+            friend_card.update_friend_card(self.db, card_id=cid, patch={"photo_blob": "xx"}, confirmed=True, confirmation_text=friend_card.UPDATE_CONFIRM)
+
+        patch14 = {
+            "name": "张三（设备）", "remark": "张三备注", "phone": "13800000000",
+            "relationship": "合作伙伴", "tags": ["充电网络", "老朋友"], "memo": "年底回访",
+            "permission": "仅聊天", "signature": "签名更新", "source_info": "线下活动",
+            "region": "广东 深圳", "ai_summary": "张三主要从事充电设备网络合作，近期关注年底回访与渠道对接。",
+        }
+        u = friend_card.update_friend_card(
+            self.db, card_id=cid, patch=patch14, expected_updated_at=ver,
+            summary_source="workbuddy_ai", summary_basis={"message_count": 12, "capture_ids": [3, 1, 3], "note": "本地私聊"},
+            confirmed=True, confirmation_text=friend_card.UPDATE_CONFIRM)
+        self.assertTrue(u["updated"])
+        c = u["card"]
+        self.assertEqual(c["name"], "张三（设备）")
+        self.assertEqual(c["nickname"], "张三（设备）")
+        self.assertEqual(c["display_name"], "张三备注")
+        self.assertEqual(c["remark"], "张三备注")
+        self.assertEqual(c["phone"], "13800000000")
+        self.assertEqual(c["relationship"], "合作伙伴")
+        self.assertEqual(c["tags"], ["充电网络", "老朋友"])
+        self.assertEqual(c["memo"], "年底回访")
+        self.assertEqual(c["permission"], "仅聊天")
+        self.assertEqual(c["signature"], "签名更新")
+        self.assertEqual(c["source_info"], "线下活动")
+        self.assertEqual(c["region"], "广东 深圳")
+        self.assertEqual(c["ai_summary"], patch14["ai_summary"])
+        self.assertEqual(c["summary"], patch14["ai_summary"])
+        self.assertEqual(c["summary_meta"]["source"], "workbuddy_ai")
+        self.assertEqual(c["summary_meta"]["basis"]["capture_ids"], [1, 3])
+
+        # Stale optimistic version rejected.
+        with self.assertRaises(ValueError):
+            friend_card.update_friend_card(self.db, card_id=cid, patch={"memo": "过期写入"},
+                                           expected_updated_at=ver, confirmed=True,
+                                           confirmation_text=friend_card.UPDATE_CONFIRM)
+        self.assertEqual(friend_card.get_friend_card(self.db, card_id=cid)["card"]["memo"], "年底回访")
+
+        # OCR re-import with no phone/tags/memo/relationship/ai_summary must preserve manual & AI fields.
+        r2 = friend_card.import_friend_card(
+            self.db, image_file=str(self.img), confirmed=True,
+            confirmation_text=friend_card.IMPORT_CONFIRM,
+            ocr_runner=lambda p: sample_obs(nickname="张三", region="上海", remark_val="添加备注名"))
+        c2 = r2["card"]
+        self.assertEqual(c2["relationship"], "合作伙伴")
+        self.assertEqual(c2["memo"], "年底回访")
+        self.assertEqual(c2["ai_summary"], patch14["ai_summary"])
+        self.assertEqual(c2["phone"], "13800000000")
+        self.assertEqual(c2["tags"], ["充电网络", "老朋友"])
+        self.assertEqual(c2["permission"], "仅聊天")
+        self.assertEqual(c2["region"], "上海")
+        self.assertEqual(c2["remark"], "")
+        self.assertTrue(c2["has_photo"], "avatar retained when crop unavailable")
+        hist = friend_card.get_friend_card(self.db, card_id=cid)["history"]
+        for h in hist:
+            self.assertIn(h["action"], ("create", "update"))
+            self.assertNotIn("photo_data_url", json.dumps(h, ensure_ascii=False))
+
+    def test_workbuddy_update_op_and_preview_sha(self):
+        from unittest.mock import patch
+        with patch("wsa.friend_card.parse_friend_profile_image") as m:
+            m.side_effect = lambda path, ocr_runner=None: dict(
+                friend_card.parse_friend_profile_observations(self.runner()(None)), _image_sha256="b" * 64, _image_name=Path(path).name)
+            prev = workbuddy.call(self.db, "preview_friend_card", {"image_file": str(self.img)})
+            self.assertEqual(prev["image_sha256"], "b" * 64)
+            self.assertNotIn("_avatar_geom", prev)
+
+        r = self.import_card(nickname="张三")
+        cid = r["card"]["card_id"]
+        with self.assertRaises(ValueError):
+            workbuddy.call(self.db, "update_friend_card", {"card_id": cid, "patch": {"memo": "x"}, "confirmed": True, "confirmation_text": "wrong"})
+        with self.assertRaises(ValueError):
+            workbuddy.call(self.db, "update_friend_card", {"card_id": cid, "patch": {"memo": "x", "confirmed": True, "confirmation_text": friend_card.UPDATE_CONFIRM, "db_path": "/tmp/x"}})
+        out = workbuddy.call(self.db, "update_friend_card", {
+            "card_id": cid, "patch": {"relationship": "供应商", "ai_summary": "张三为供应商对接人。"},
+            "summary_source": "workbuddy_ai", "summary_basis": {"message_count": 0, "note": "仅资料卡"},
+            "confirmed": True, "confirmation_text": friend_card.UPDATE_CONFIRM})
+        self.assertTrue(out["updated"])
+        self.assertEqual(out["card"]["relationship"], "供应商")
+        self.assertEqual(out["card"]["ai_summary"], "张三为供应商对接人。")
+
+        from pathlib import Path as _P
+        import importlib.util
+        bspec = importlib.util.spec_from_file_location("bridge_fc", _P(__file__).resolve().parents[1] / "agent/workbuddy/haina-wechat-social-expert/skills/wsa-runtime/scripts/bridge.py")
+        bmod = importlib.util.module_from_spec(bspec)
+        bspec.loader.exec_module(bmod)
+        self.assertIn("update_friend_card", bmod.WRITE)

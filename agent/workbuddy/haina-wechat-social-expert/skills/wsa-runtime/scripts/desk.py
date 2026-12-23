@@ -55,7 +55,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy",
                          f"default-src 'none'; script-src 'nonce-{self.server.key}'; style-src 'nonce-{self.server.key}'; "
-                         "connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+                         "connect-src 'self'; img-src data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(body)
 

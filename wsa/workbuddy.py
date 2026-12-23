@@ -17,7 +17,7 @@ OPERATIONS = (*SHARED, "query_crm", "get_contact_profile", "update_contact_profi
              "list_crm_suggestions", "preview_crm_changes", "apply_crm_changes", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
               "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
               "add_transcript", "feedback",
-              "preview_friend_card", "import_friend_card", "list_friend_cards", "get_friend_card")
+              "preview_friend_card", "import_friend_card", "list_friend_cards", "get_friend_card", "update_friend_card")
 WRITER = "workbuddy-writer"
 _PROCESS_SESSION_SCOPE = "process:" + secrets.token_hex(16)
 SESSION_SCOPE = ContextVar("workbuddy_session_scope", default=_PROCESS_SESSION_SCOPE)
@@ -184,16 +184,17 @@ def _dispatch(db, operation, args):
     if {"db_path","db","agent","agent_id","requester","url","command","path","session_scope"}.intersection(data):
         raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
     direct.guard(db, operation, data)
-    if operation in ("preview_friend_card", "import_friend_card", "list_friend_cards", "get_friend_card"):
+    if operation in ("preview_friend_card", "import_friend_card", "list_friend_cards", "get_friend_card", "update_friend_card"):
         from . import friend_card
         if operation == "preview_friend_card":
             if set(data) != {"image_file"}:
                 raise ValueError("资料卡预览只接受 image_file。")
             result = friend_card.parse_friend_profile_image(data["image_file"])
-            result.pop("_image_sha256", None)
+            image_sha = result.pop("_image_sha256", None)
             fname = result.pop("_image_name", "")
+            result.pop("_avatar_geom", None)
             result["source_image_name"] = fname
-            result["image_sha256"] = result.pop("_image_sha256", None)
+            result["image_sha256"] = image_sha
         elif operation == "import_friend_card":
             if set(data) != {"image_file", "confirmed", "confirmation_text"}:
                 raise ValueError("资料卡导入参数不正确。")
@@ -204,6 +205,17 @@ def _dispatch(db, operation, args):
             if set(data) - allowed_keys:
                 raise ValueError("资料卡列表筛选参数不正确。")
             result = friend_card.list_friend_cards(db, **data)
+        elif operation == "update_friend_card":
+            allowed_keys = {"card_id", "patch", "expected_updated_at", "summary_source", "summary_basis",
+                            "confirmed", "confirmation_text"}
+            if set(data) - allowed_keys or not {"card_id", "patch", "confirmed", "confirmation_text"} <= set(data):
+                raise ValueError("资料卡更新参数不正确。")
+            _confirm(data, friend_card.UPDATE_CONFIRM)
+            result = friend_card.update_friend_card(
+                db, card_id=data["card_id"], patch=data["patch"],
+                expected_updated_at=data.get("expected_updated_at"),
+                summary_source=data.get("summary_source"), summary_basis=data.get("summary_basis"),
+                confirmed=True, confirmation_text=friend_card.UPDATE_CONFIRM)
         else:
             allowed_keys = {"card_id", "wechat_id", "query", "with_history"}
             if set(data) - allowed_keys:

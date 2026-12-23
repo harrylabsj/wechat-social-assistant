@@ -31,6 +31,9 @@ nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
 #buckets{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
 #results{margin-top:5px}.entry{display:flex;width:100%;gap:12px;align-items:flex-start;text-align:left;padding:14px 6px;border:0;border-top:1px solid var(--edge);border-radius:0}
 .entry:hover,.entry.current{background:#f2f8f5}.entry.current{box-shadow:inset 3px 0 var(--teal)}
+.avatar-photo{object-fit:cover;border-radius:50%;flex-shrink:0;background:var(--tint)}
+.fc-hero{display:flex;gap:16px;align-items:center;margin:12px 0 14px}.fc-hero .avatar-photo,.fc-hero .fc-hero-empty{width:72px;height:72px;border-radius:16px;border:1px solid var(--edge)}
+.fc-hero-empty{display:grid;place-items:center;background:var(--tint);color:var(--teal);font-size:26px;font-weight:600}.fc-hero h3{margin:0 0 4px;font-size:17px}
 .avatar{display:grid;place-items:center;background:var(--tint);color:var(--teal);height:36px;width:36px;border-radius:50%;font-weight:600;flex-shrink:0}
 .copy{min-width:0;flex:1;display:grid;gap:6px}.copy b{font-size:15px}.preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--sub)}
 .arrow{color:var(--teal);font-size:20px}.empty{padding:30px 10px;text-align:center;color:var(--sub)}
@@ -142,15 +145,27 @@ function matchTask(t,q){
  return [t.name,t.title].join(" ").toLowerCase().includes(q)
 }
 function friendCards(){return (crm&&Array.isArray(crm.friend_cards))?crm.friend_cards:[]}
+function fcPhoto(c,size){
+ if(!c||typeof c.photo_data_url!=="string")return null;
+ if(!c.photo_data_url.startsWith("data:image/jpeg;base64,")&&!c.photo_data_url.startsWith("data:image/png;base64,"))return null;
+ const im=el("img");im.src=c.photo_data_url;im.alt=(c.name||c.nickname||"朋友")+" 照片";im.className="avatar-photo";
+ im.width=size;im.height=size;im.style.width=size+"px";im.style.height=size+"px";im.referrerPolicy="no-referrer";return im
+}
 function fcSummaryRows(c,full){
  const dl=el("dl");
  const add=(k,v)=>{if(v!=null&&v!=="")dl.append(el("dt",k),el("dd",String(v)))};
- add("昵称",c.nickname);add("显示名",c.display_name);
- add("微信号",c.wechat_id||"未识别");add("地区",c.region||"未填写");add("备注",c.remark||"未设置");
- add("电话",c.phone);add("个性签名",c.signature);add("标签",(c.tags||[]).length?(c.tags||[]).join("、"):"");
+ add("名字",c.name||c.nickname);add("备注名",c.remark||"未设置");add("电话",c.phone||"未填写");
+ add("关系",c.relationship||"未填写");add("标签",(c.tags||[]).length?(c.tags||[]).join("、"):"无");add("备忘",c.memo||"无");
+ add("照片",c.has_photo?"已收录":"未收录");add("权限",c.permission||"未设置");add("签名",c.signature||"未填写");
+ add("来源",c.source_info||"未记录");
  add("共同群聊",c.common_groups_count!=null?(c.common_groups_count+" 个"):(c.common_groups_text||"未记录"));
- add("添加时间",c.added_date||"未记录");add("朋友圈区域",c.moments_section?"页面显示":"未显示");
+ add("地区",c.region||"未填写");add("添加时间",c.added_date||"未记录");
+ add("摘要",c.ai_summary||"尚未生成：可在对话中让助手依据本地私聊记录生成画像摘要");
+ const sm=c.summary_meta||{};
+ if(sm.updated_at||sm.source){const srcNames={workbuddy_ai:"WorkBuddy 对话 AI",local_model:"本地模型",manual:"人工填写"};add("摘要来源/时间",(srcNames[sm.source]||sm.source||"未标注")+(sm.updated_at?(" · "+time(sm.updated_at)):""))}
  if(full){
+  add("微信号",c.wechat_id||"未识别");add("显示名",c.display_name);add("朋友圈区域",c.moments_section?"页面显示":"未显示");
+  if(sm.basis&&(sm.basis.message_count!=null||sm.basis.note))add("摘要依据","私聊消息 "+(sm.basis.message_count!=null?sm.basis.message_count:"—")+" 条"+(sm.basis.note?(" · "+sm.basis.note):""));
   add("来源截图",c.source&&c.source.image_name);add("首次导入",c.source&&c.source.first_imported_at);add("最近更新",c.source&&c.source.updated_at);
   if(c.extra&&Object.keys(c.extra).length)for(const [k,v] of Object.entries(c.extra))add(k,v);
   if(c.field_confidence){const cf=Object.entries(c.field_confidence).filter(([,v])=>typeof v==="number").map(([k,v])=>k+" "+Math.round(v*100)+"%").join(" · ");if(cf)add("OCR 置信参考",cf)}
@@ -158,20 +173,23 @@ function fcSummaryRows(c,full){
  return dl
 }
 function renderFriendCardList(root,q){
- const all=friendCards().filter(c=>!q||[c.nickname,c.display_name,c.wechat_id||"",c.region||"",c.remark||"",(c.tags||[]).join(" ")].join(" ").toLowerCase().includes(q));
+ const all=friendCards().filter(c=>!q||[c.name||"",c.nickname,c.display_name,c.wechat_id||"",c.region||"",c.remark||"",c.relationship||"",c.ai_summary||"",(c.tags||[]).join(" ")].join(" ").toLowerCase().includes(q));
  $("count").textContent="共 "+all.length+" 张资料卡";
  if(!all.length)root.append(empty(q?"无匹配：换个关键词试试":"尚无数据：在对话中提供朋友资料截图即可导入"));
  for(const c of all){
   const key="fc:"+c.card_id;
   const b=button("",()=>{savedTriggerName=key;savedScroll=window.scrollY;showFriendCard(c)}),info=el("span",null,"copy");
   b.className="entry"+(current===key?" current":"");entryButtons.set(key,b);
-  b.append(el("span",Array.from(c.display_name||c.nickname)[0],"avatar"));
+  const ph=fcPhoto(c,36);b.append(ph||el("span",Array.from(c.display_name||c.nickname)[0],"avatar"));
   info.append(el("b",c.display_name||c.nickname));
   const pills=el("span",null,"chips");pills.append(pill(c.region||"地区未知"));
-  if(c.wechat_id)pills.append(pill("微信："+c.wechat_id,"good"));
+  if(c.relationship)pills.append(pill(c.relationship,"good"));
+  if(c.wechat_id)pills.append(pill("微信："+c.wechat_id));
   if(c.common_groups_count!=null)pills.append(pill("共同群聊 "+c.common_groups_count+" 个"));
   if(c.added_date)pills.append(pill("添加于 "+c.added_date));
-  info.append(pills,el("small","更新 "+time(c.source&&c.source.updated_at)));
+  info.append(pills);
+  if(c.ai_summary)info.append(el("small",c.ai_summary.slice(0,64)+(c.ai_summary.length>64?"…":""),"preview"));
+  info.append(el("small","更新 "+time(c.source&&c.source.updated_at)));
   b.append(info,el("span","›","arrow"));root.append(b)
  }
 }
@@ -179,7 +197,13 @@ function showFriendCard(c){
  const job=++serial,key="fc:"+c.card_id;current=key;const root=$("detail");$("app").classList.add("focus");renderList();
  const head=el("div",null,"line");head.append(el("h2",c.display_name||c.nickname),button("返回列表",()=>closeDetail(true)));
  root.replaceChildren(head);root.scrollTop=0;if(innerWidth<=760)window.scrollTo(0,0);
- const sec=section("朋友资料卡（截图导入）");sec.append(el("small","仅解析截图右侧资料区；左栏联系人列表未导入。修改请回 WorkBuddy 对话。"),fcSummaryRows(c,true));
+ const sec=section("朋友资料卡（14 项档案字段）");
+ sec.append(el("small","照片、基础资料来自本机截图 OCR；关系、备忘、权限与 AI 摘要通过 WorkBuddy 对话更新。工作台只读。"));
+ const hero=el("div",null,"fc-hero"),ph=fcPhoto(c,72);
+ hero.append(ph||el("div",Array.from(c.name||c.nickname||"?")[0],"fc-hero-empty"));
+ const meta=el("div");meta.append(el("h3",c.name||c.nickname||""),el("small","微信号："+(c.wechat_id||"未识别")+(c.region?" · "+c.region:"")));
+ hero.append(meta);sec.append(hero);
+ sec.append(fcSummaryRows(c,true));
  root.append(sec)
 }
 function renderList(){
