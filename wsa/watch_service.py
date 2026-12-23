@@ -307,7 +307,7 @@ def _frame(db, session, policy, previous):
             return "filtered:" + reason, fingerprint if reason in ("group","system") else None
         if frontmost_window_id() != window or not _allowed(db, session, policy):
             return "cancelled", None
-        result = ingest_capture(db, raw_text=str(text), observations=getattr(text, "observations", None),
+        result = ingest_capture(db, raw_text=str(text), layout_frame=frame, observations=getattr(text, "observations", None),
                                 source="workbuddy-watch", interaction_at=None,
                                 perception_connector="macos-window-capture", capture_backend="auto")
         return ("inserted" if result.inserted else "duplicates"), fingerprint
@@ -362,8 +362,8 @@ def _recognize_saved(db, session, policy, saved):
         if repeated_capture(db, text, stamp):
             return "duplicates"
         try:
-            result = ingest_capture(db, raw_text=str(text), observations=getattr(text, "observations", None),
-                                    source="workbuddy-watch", captured_at=stamp, interaction_at=None,
+            result = ingest_capture(db, raw_text=str(text), layout_frame=frame, observations=getattr(text, "observations", None),
+                                    layout_crop=header[2:] if header else None, source="workbuddy-watch", captured_at=stamp, interaction_at=None,
                                     perception_connector="macos-window-capture", capture_backend="auto")
         except EmptyCaptureError:
             return "filtered:empty_body"

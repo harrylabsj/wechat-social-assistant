@@ -221,6 +221,7 @@ def connect(*args, **kwargs):
             "captures": "id in (select cid from allowed)",
             "library_documents": "capture_id in (select cid from allowed) and zone!='左栏'",
             "ocr_observations": "capture_id in (select cid from allowed)",
+            "capture_bubble_layouts": "capture_id in (select cid from allowed)",
             "commitment_sources": "capture_id in (select cid from allowed)",
             "commitments": "id in (select task_id from commitment_sources) and owner_id in (select owner from allowed)",
             "contact_memories": "owner_id in (select owner from allowed) and (capture_id is null or capture_id in (select cid from allowed))",

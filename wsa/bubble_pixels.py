@@ -7,13 +7,11 @@ Never mutates databases or original images.
 """
 from __future__ import annotations
 
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 import hashlib
 import json
 import os
-import pwd
 import re
 import shutil
 import struct
@@ -24,66 +22,72 @@ import zlib
 from .settings import secure_directory, secure_file
 
 _TS_RE = re.compile(r"(\d{8}-\d{6})")
-_DIR_INDEX: dict[str, dict[str, str]] = {}
+_DIR_INDEX: dict[str, tuple[int, dict[str, str | None]]] = {}
 _MEM_CACHE: dict[str, list[dict]] = {}
-
-
-def _real_home() -> Path:
-    try:
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
-    except (KeyError, OSError):
-        return Path.home()
 
 
 def _cache_dir() -> Path | None:
     try:
-        d = _real_home() / "Library/Caches/wechat-social-assistant" / "bubble-boxes-v1"
+        d = Path.home() / "Library/Caches/wechat-social-assistant" / "bubble-boxes-v4"
         secure_directory(d)
         return d
     except OSError:
         return None
 
 
-def _capture_dirs(db_path: Path | None = None) -> list[Path]:
-    dirs: list[Path] = []
-    if db_path is not None and db_path.parent.name.startswith("data"):
-        dirs.append(db_path.parent / "captures")
-    home = _real_home()
-    base = home / "Library/Application Support/wechat-social-assistant"
-    dirs.extend([base / "data-v18/captures", base / "data/captures"])
-    out: list[Path] = []
-    for d in dirs:
-        try:
-            if d.is_dir() and not d.is_symlink() and d not in out:
-                out.append(d)
-        except OSError:
-            continue
-    return out
-
-
 def find_image_for_timestamp(db_path: Path | None, stamp_iso: str) -> Path | None:
+    """Legacy frames only. Never guess across databases or ambiguous seconds."""
+    if db_path is None:
+        return None
+    folder = db_path.parent / "captures"
     try:
         key = datetime.fromisoformat(stamp_iso).strftime("%Y%m%d-%H%M%S")
-    except (ValueError, TypeError):
-        return None
-    for d in _capture_dirs(db_path):
-        key_d = str(d)
-        if key_d not in _DIR_INDEX:
-            idx: dict[str, str] = {}
-            try:
-                for entry in os.scandir(d):
-                    if not entry.name.endswith(".png"):
+        if folder.is_symlink():
+            return None
+        changed = folder.stat().st_mtime_ns
+        previous = _DIR_INDEX.get(str(folder))
+        if not previous or previous[0] != changed:
+            index = {}
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not entry.name.startswith("frame-") or not entry.name.endswith(".png"):
                         continue
-                    m = _TS_RE.search(entry.name)
-                    if m:
-                        idx.setdefault(m.group(1), entry.path)
-            except OSError:
-                pass
-            _DIR_INDEX[key_d] = idx
-        hit = _DIR_INDEX[key_d].get(key)
-        if hit and Path(hit).is_file():
+                    match = _TS_RE.search(entry.name)
+                    if match and entry.is_file(follow_symlinks=False):
+                        k = match.group(1)
+                        index[k] = None if k in index else entry.path
+            _DIR_INDEX[str(folder)] = changed, index
+        hit = _DIR_INDEX[str(folder)][1].get(key)
+        if hit and not Path(hit).is_symlink() and Path(hit).is_file():
             return Path(hit)
+    except (ValueError, TypeError, OSError):
+        pass
     return None
+
+
+def has_layouts(conn):
+    return bool(conn.execute("select 1 from sqlite_master where type='table' and name='capture_bubble_layouts'").fetchone())
+
+
+def save_layout(conn, cid, boxes):
+    """Persist geometry, direction and ink digests, never image pixels or text."""
+    if boxes:
+        conn.execute("insert or ignore into capture_bubble_layouts(capture_id, boxes) values (?,?)",
+                     (cid, json.dumps(boxes, separators=(",", ":"))))
+
+
+def backfill(conn, db_path):
+    from . import direct
+    # Only explicitly upgraded stores and approved scans call this writer.
+    allowed = {cid for cid, _, _ in direct.visible(conn)}
+    rows = conn.execute("""select id,captured_at from captures
+        where source in ('watch','workbuddy-watch') and corrected_text is null
+        and not exists(select 1 from capture_bubble_layouts where capture_id=captures.id)""")
+    for cid, stamp in rows.fetchall():
+        if cid in allowed:
+            image = find_image_for_timestamp(db_path, stamp)
+            if image:
+                save_layout(conn, cid, detect_bubble_boxes(image))
 
 
 def _bmp_planes(png_path: Path):
@@ -194,16 +198,16 @@ def _png_planes(png_path: Path):
     return W, H, planes
 
 
-def detect_bubble_boxes(png_path: Path | str) -> list[dict]:
+def detect_bubble_boxes(png_path: Path | str, *, transient=False, crop=None) -> list[dict]:
     p = Path(png_path)
     try:
         st = p.stat()
     except OSError:
         return []
-    key = hashlib.sha256(f"{p.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()[:24]
-    if key in _MEM_CACHE:
+    key = hashlib.sha256(f"4:{p.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()[:24]
+    if not transient and key in _MEM_CACHE:
         return _MEM_CACHE[key]
-    cdir = _cache_dir()
+    cdir = None if transient else _cache_dir()
     cfile = cdir / f"{key}.json" if cdir else None
     if cfile is not None and cfile.is_file():
         try:
@@ -221,7 +225,17 @@ def detect_bubble_boxes(png_path: Path | str) -> list[dict]:
     if info is None:
         boxes: list[dict] = []
     else:
-        boxes = _detect_from_planes(info[0], info[1], info[2])
+        boxes = _detect_from_planes(*info, cropped=crop is not None)
+        if crop is not None:
+            # recognize_crop maps OCR back to the original window coordinates.
+            left, scale = crop
+            for b in boxes:
+                for k in ("x0", "x1"):
+                    b[k] = left + b[k] * (1 - left)
+                for k in ("y0", "y1"):
+                    b[k] = .115 + b[k] * scale
+    if transient:
+        return boxes
 
     if cdir is not None and cfile is not None:
         try:
@@ -235,9 +249,9 @@ def detect_bubble_boxes(png_path: Path | str) -> list[dict]:
     return boxes
 
 
-def _detect_from_planes(W: int, H: int, planes) -> list[dict]:
-    gx0, gx1 = int(.30 * W), int(.97 * W)
-    gy0, gy1 = int(.09 * H), int(.77 * H)
+def _detect_from_planes(W: int, H: int, planes, *, cropped=False) -> list[dict]:
+    gx0, gx1 = int((.035 if cropped else .30) * W), int(.97 * W)
+    gy0, gy1 = (0, H) if cropped else (int(.09 * H), int(.77 * H))
     xs = list(range(gx0, gx1, 4))
     ys = list(range(gy0, gy1, 4))
     nx = len(xs)
@@ -257,6 +271,12 @@ def _detect_from_planes(W: int, H: int, planes) -> list[dict]:
                 grid[row_base + c] = 2
 
     out: list[dict] = []
+    # A non-reversible mask digest distinguishes OCR drift from actual edits.
+    # Use dark strokes rather than the fill (text selection changes its tint).
+    # Require both a dark red channel and a low green level. This retains
+    # stroke cores under selection tint without encoding the background.
+    dark_red = bytes(int(value < 28) for value in range(256))
+    dark_green = bytes(int(value < 80) for value in range(256))
     for target, side in ((1, "outgoing"), (2, "incoming")):
         visited = bytearray(nx * ny)
         for idx in range(nx * ny):
@@ -292,7 +312,7 @@ def _detect_from_planes(W: int, H: int, planes) -> list[dict]:
             xr = gx0 + (cmax + 1) * 4
             yt = gy0 + rmin * 4
             yb = gy0 + (rmax + 1) * 4
-            if (xr - xl) < .045 * W or (yb - yt) < .014 * H:
+            if (xr - xl) < .018 * W or (yb - yt) < .014 * H:
                 continue
             if (xr - xl) > .80 * W or (yb - yt) > .85 * H:
                 continue
@@ -300,6 +320,18 @@ def _detect_from_planes(W: int, H: int, planes) -> list[dict]:
             vy0, vy1 = 1 - yb / H, 1 - yt / H
             if target == 2 and vx0 > .45:
                 continue
-            out.append(dict(x0=round(vx0, 4), x1=round(vx1, 4), y0=round(vy0, 4), y1=round(vy1, 4), side=side))
+            box = dict(x0=round(vx0, 4), x1=round(vx1, 4),
+                       y0=round(vy0, 4), y1=round(vy1, 4), side=side)
+            digest = hashlib.sha256(struct.pack(">IIII", xl, xr, yt, yb))
+            count = 0
+            for row in planes[yt:yb]:
+                red = int.from_bytes(row[0][xl:xr].translate(dark_red), "little")
+                green = int.from_bytes(row[1][xl:xr].translate(dark_green), "little")
+                core = red & green
+                count += core.bit_count()
+                digest.update(core.to_bytes(xr - xl, "little"))
+            if count >= 64:
+                box["ink"] = digest.hexdigest()
+            out.append(box)
     out.sort(key=lambda b: -b["y1"])
     return out

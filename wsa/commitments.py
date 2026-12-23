@@ -188,7 +188,10 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
         if win and not win.history and direct.acceptable(win.title) and not rows[0][4]:
             try:
                 at = parse_datetime(cap_stamp)
-                batch = bubbles(win, at)
+                from . import bubble_pixels
+                saved = conn.execute("select boxes from capture_bubble_layouts where capture_id=?",
+                                     (capture_id,)).fetchone() if bubble_pixels.has_layouts(conn) else None
+                batch = bubbles(win, at, bboxes=json.loads(saved[0]) if saved else None)
                 bubble_units = []
                 for b in batch:
                     info = structuring.classify(b.body)

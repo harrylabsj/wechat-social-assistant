@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from difflib import SequenceMatcher
 from itertools import groupby
 from pathlib import Path
 import statistics
+import json
 import re
 import sqlite3
 from . import direct
@@ -71,6 +71,7 @@ class Bubble:
     slots: tuple[int, ...]
     anchor_raw: str | None = None
     kind: str = "text"
+    ink: str | None = None
 
 
 FILE_EXT = re.compile(r"\.[A-Za-z0-9]{2,4}$")
@@ -346,6 +347,24 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 if r.bbox_height >= .015:
                     in_box += 1
         if n_body_rows and in_box / n_body_rows >= .60:
+            # A small, isolated reply may have no connected fill after
+            # antialiasing. Preserve high-confidence text at a known edge.
+            occupied = {i for hits in assigned.values() for i, _ in hits}
+            bboxes = list(bboxes)
+            for i, r in text_rows:
+                if (i in occupied or i in file_consumed or i in img_consumed
+                        or (r.confidence or 0) < .90 or r.bbox_height < .015
+                        or r.bbox_width > .065 or not 1 <= len(r.text.strip()) <= 6
+                        or not re.search(r"[一-鿿a-zA-Z]", r.text)
+                        or FILE_BADGE.fullmatch(r.text.strip()) or r.text.strip() in ("发送", "表情", "语音输入")):
+                    continue
+                x, y, width, height = r.bbox
+                side = side_of(x, width)
+                if side == "unknown" or any(bb["y0"] <= y + height and y <= bb["y1"]
+                                            for bb in bboxes if bb["x1"] > .42):
+                    continue
+                assigned[len(bboxes)] = [(i, r)]
+                bboxes.append(dict(x0=x, x1=x+width, y0=y, y1=y+height, side=side))
             from .timeline import filter_file_fragment_lines as _ffl
             from . import structuring as _st
             clocks = sorted([r for _, r in all_rows
@@ -389,7 +408,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 bb = bboxes[bi]
                 slots = tuple(sorted(i for i, _ in rows_assigned))
                 mk, mraw = clock_assign.get(bi, (None, None))
-                px_out.append(Bubble(cleaned, bb["side"], "", mk, slots, mraw, "text"))
+                px_out.append(Bubble(cleaned, bb["side"], "", mk, slots, mraw, "text", bb.get("ink")))
             if px_out:
                 px_out.sort(key=lambda b: -max(layout.body[s].bbox_y for s in b.slots if s < len(layout.body)))
                 return px_out
@@ -564,21 +583,22 @@ def _calib_pair_from_cand(cand, C):
     return None
 
 
-def equivalent(a, b, *, context=False):
+def equivalent(a, b):
     if getattr(a, "kind", "text") != getattr(b, "kind", "text"):
         return False
     if a.direction != b.direction or (a.anchor and b.anchor and a.anchor[0] != b.anchor[0]):
         return False
     if a.speaker and b.speaker and normalized(a.speaker) != normalized(b.speaker):
-        if not context or SequenceMatcher(None, normalized(a.speaker), normalized(b.speaker)).ratio() < .80:
-            return False
+        return False
+    # Even one changed character can reverse a request. A similarity score
+    # alone must never delete an otherwise distinct message.
     x, y = normalized(a.body), normalized(b.body)
     if x == y:
         return True
-    # Never fuzzy-merge changed amounts or times.
-    return (12 <= min(len(x), len(y)) and max(len(x), len(y)) <= 500
-            and re.findall(r"\d+", x) == re.findall(r"\d+", y)
-            and SequenceMatcher(None, x, y, autojunk=False).ratio() >= .90)
+    if not a.ink or a.ink != b.ink or len(x) != len(y) or len(x) < 20:
+        return False
+    changes = [(u, v) for u, v in zip(x, y) if u != v]
+    return len(changes) == 1 and not re.search(r"[0-9不无勿未非别否莫]", "".join(changes[0]))
 
 
 def overlap(old, new):
@@ -588,7 +608,7 @@ def overlap(old, new):
         candidates = {}
         for j in range(max(0, -shift), min(len(new), len(old)-shift)):
             k = j + shift
-            if equivalent(old[k], new[j], context=True):
+            if equivalent(old[k], new[j]):
                 candidates[j] = k
         exact = [j for j, k in candidates.items()
                  if normalized(new[j].body) == normalized(old[k].body)]
@@ -597,9 +617,6 @@ def overlap(old, new):
         aligned = {}
         for j, k in candidates.items():
             neighbors = sum(t in candidates for t in (j-1, j+1))
-            # A weak OCR name requires independent aligned content on this screen.
-            if not equivalent(old[k], new[j]) and (len(exact) < 2 or len(candidates) < 4):
-                continue
             if neighbors or (j in exact and len(exact) >= 3 and len(normalized(new[j].body)) >= 10):
                 aligned[j] = k
         if len(aligned) >= 2 and len(aligned) > len(best):
@@ -612,12 +629,41 @@ class Stream:
     def __init__(self):
         self.previous = {}
 
+    def delta(self, owner, at, batch):
+        """Emit new bubbles; trim only a proven multi-line scroll boundary."""
+        previous_at, prior = self.previous.get(owner, (at, []))
+        reused = self.add(owner, at, batch)
+        for j, msg in enumerate(batch):
+            if j in reused:
+                continue
+            if (j == 0 and prior and msg.kind == prior[-1].kind == "text"
+                    and msg.direction == prior[-1].direction
+                    and msg.anchor == prior[-1].anchor and previous_at.date() == at.date()
+                    and 0 <= (at - previous_at).total_seconds() <= 120):
+                left = prior[-1].body.splitlines()
+                right = msg.body.splitlines()
+                for k in range(min(len(left), len(right)), 1, -1):
+                    tail = [normalized(x) for x in left[-k:]]
+                    if len(set(tail)) > 1 and tail == [normalized(x) for x in right[:k]]:
+                        msg = replace(msg, body="\n".join(right[k:]))
+                        break
+            if msg.body:
+                yield msg
+
     def add(self, owner, at, batch):
         old_at, old = self.previous.get(owner, (at, []))
         self.previous[owner] = at, batch
         seconds = (at-old_at).total_seconds()
         if not 0 <= seconds <= 48*3600:
             return {}
+        # Compare the entire preceding viewport, including previously suppressed
+        # bubbles. Match each occurrence at most once and keep a newly appended
+        # identical reply. A different time anchor always starts a new turn.
+        if seconds <= 900 and old_at.date() == at.date() and old and batch:
+            common = min(len(old), len(batch))
+            if all(equivalent(old[i], batch[i]) and old[i].anchor == batch[i].anchor
+                   for i in range(common)):
+                return {i: i for i in range(common)}
         matches = overlap(old, batch)
         if seconds > 900:
             # Redisplaying yesterday's viewport needs stronger evidence than a scroll.
@@ -661,6 +707,9 @@ def frames(conn, since=None, until=None, watch_only=False):
             if fname:
                 db_path = Path(fname)
             break
+    saved = {}
+    if _bp.has_layouts(conn):
+        saved = {r[0]: r[1] for r in conn.execute("select capture_id,boxes from capture_bubble_layouts")}
     image_paths = {}
     try:
         image_paths = {r[0]: r[1] for r in conn.execute("select id, image_path from captures").fetchall()}
@@ -710,19 +759,19 @@ def frames(conn, since=None, until=None, watch_only=False):
 
     for cid, owner, name, at, layout, tx, _, _, stamp_iso in prepared:
         geom = calib.get(tx)
-        img_p = image_paths.get(cid)
-        img_path = Path(img_p) if (img_p and Path(img_p).is_file()) else _bp.find_image_for_timestamp(db_path, stamp_iso)
-        bboxes = _bp.detect_bubble_boxes(img_path) if img_path is not None else None
+        if cid in saved:
+            bboxes = json.loads(saved[cid])
+        else:
+            img_p = image_paths.get(cid)
+            img_path = Path(img_p) if img_p and Path(img_p).is_file() else _bp.find_image_for_timestamp(db_path, stamp_iso)
+            bboxes = _bp.detect_bubble_boxes(img_path) if img_path is not None else None
         yield cid, (owner, layout.title), layout.title if name in UNASSIGNED else name, at, bubbles(layout, at, geom=geom, bboxes=bboxes)
 
 
 def reconstruct(conn, since=None, until=None, watch_only=False):
     stream = Stream()
     for cid, owner, name, at, batch in frames(conn, since, until, watch_only):
-        reused = stream.add(owner, at, batch)
-        for j, msg in enumerate(batch):
-            if j in reused:
-                continue
+        for msg in stream.delta(owner, at, batch):
             if is_file_bubble_body(msg.body, getattr(msg, "kind", "text")):
                 continue
             yield dict(capture_id=cid, captured_at=at.isoformat(), name=name, direction=msg.direction,

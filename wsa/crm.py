@@ -439,7 +439,7 @@ def _merge_duplicate_candidates(conn):
 def scan(db):
     """Add candidates from permitted evidence only. Preserve all past decisions."""
     from .contact_directory import _eligible, conversation_events
-    from . import commitments, crm22, local_extract
+    from . import commitments, crm22, local_extract, bubble_pixels
     if not db.is_file():
         raise ValueError("资料库尚未初始化。")
 
@@ -481,8 +481,10 @@ def scan(db):
         before_ids = {r[0] for r in conn.execute("select id from commitments")}
         has_crm = crm22.has_tables(conn)
         if has_crm:
-            marks = ",".join("?" for _ in ids) or "-1"
-            conn.execute(f"delete from crm22_sources where extractor='v2.2.0' and capture_id not in ({marks})", ids)
+            if bubble_pixels.has_layouts(conn):
+                bubble_pixels.backfill(conn, db)
+            # Rebuild ordinals together; ignore-on-conflict would retain stale IDs.
+            conn.execute("delete from crm22_sources where extractor='v2.2.0'")
 
         for cid in sorted(ids):
             commitments.sync(conn, cid, add_only=True, model_items=model_items_by_cid.get(cid))

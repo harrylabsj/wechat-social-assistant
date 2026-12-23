@@ -46,6 +46,10 @@ create index if not exists profile_events_by_name on contact_profile_events(pers
 """
 
 SCHEMA = """
+create table if not exists capture_bubble_layouts (
+    capture_id integer primary key references captures(id) on delete cascade,
+    boxes text not null
+);
 create table if not exists schema_migrations (
     version integer primary key,
     applied_at text not null
@@ -504,6 +508,9 @@ def init_db(db_path: Path | str, *, upgrade=False) -> None:
         conn.executescript(SCHEMA + PROFILE_SCHEMA)
         conn.execute("begin immediate")
         _apply_schema_migrations(conn)
+        if upgrade:
+            from . import bubble_pixels
+            bubble_pixels.backfill(conn, path)
         conn.commit()
     # SQLite derives -wal/-shm permissions from the database file, so tighten
     # the main file as soon as it exists.
@@ -529,6 +536,8 @@ def ingest_capture(
     perception_status: str = "completed",
     message_at: str | None = None,
     distinct: bool = False,
+    layout_frame: Path | None = None,
+    layout_crop: tuple[float, float] | None = None,
 ) -> IngestResult:
     init_db(db_path)
     captured_at = captured_at or now_iso()
@@ -556,6 +565,12 @@ def ingest_capture(
         source = "pending:" + source
     if not pending and not parsed.clean_text.strip():
         raise EmptyCaptureError("empty capture text after OCR cleanup")
+    from . import bubble_pixels
+    boxes = None
+    if layout and not layout.history and source in ("watch", "workbuddy-watch"):
+        frame = layout_frame or (Path(image_path) if image_path else None)
+        if frame is not None and frame.is_file() and not frame.is_symlink():
+            boxes = bubble_pixels.detect_bubble_boxes(frame, transient=True, crop=layout_crop)
     created_by_app = image_managed is True
     if image_managed is None:
         image_managed = _is_managed_capture_path(db_path, image_path)
@@ -607,6 +622,12 @@ def ingest_capture(
                     gap = float("inf")
                 if same_day and gap <= 120:
                     existing = latest
+                    if boxes:
+                        prior = conn.execute("select boxes from capture_bubble_layouts where capture_id=?",
+                                             (latest["id"],)).fetchone()
+                        if prior and json.loads(prior[0]) != boxes:
+                            # The same text can be a new reply from the other side.
+                            existing = None
         if distinct:
             existing = None
         text_hash = existing["text_hash"] if existing else digest
@@ -694,6 +715,7 @@ def ingest_capture(
                 error=None,
             )
             _ensure_group_speakers(conn, parsed.contact_name, parsed.lines, interaction_at, current_time)
+            bubble_pixels.save_layout(conn, existing["id"], boxes)
             messages.refresh(conn, existing["id"])
             conn.commit()
             return IngestResult(
@@ -749,6 +771,7 @@ def ingest_capture(
         )
         _touch_person_interaction(conn, person_id, interaction_at, current_time)
         _ensure_group_speakers(conn, parsed.contact_name, parsed.lines, interaction_at, current_time)
+        bubble_pixels.save_layout(conn, capture_id, boxes)
         messages.refresh(conn, capture_id, new=True)
         conn.commit()
 
@@ -1606,6 +1629,8 @@ def upgrade_copy(source: Path, directory: Path) -> Path:
                     new.execute("delete from screenshot_sweep")
     init_db(dest, upgrade=True)
     with connect(dest) as conn:
+        from . import bubble_pixels
+        bubble_pixels.backfill(conn, source)
         if conn.execute("pragma quick_check").fetchone()[0] != "ok" or conn.execute("pragma foreign_key_check").fetchone():
             raise ValueError("副本完整性检查失败，请勿使用。")
     return dest
