@@ -22,11 +22,11 @@
     "en": "Haina · Social Expert"
   },
   "profession": {
-    "zh": "微信人脉助手",
+    "zh": "社交人脉助手",
     "en": "Social Assistant"
   },
   "displayDescription": {
-    "zh": "在 WorkBuddy 右侧工作台查看微信私聊联系人、标签、分类和待办，在对话中维护档案与跟进。需要 Python 3.11+，仅 Mac 支持前台微信采集。",
+    "zh": "在 WorkBuddy 右侧工作台查看私聊联系人、标签、分类和待办，在对话中维护档案与跟进。需要 Python 3.11+，仅 Mac 支持前台聊天窗口采集。",
     "en": "Search locally captured chats, review priorities, manage commitments and approve drafts in WorkBuddy. No automatic sending."
   },
   "avatar": "avatars/wechat-social-assistant.png",

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>人脉工作台 · 微信人脉助手</title>
+<title>人脉工作台 · 社交人脉助手</title>
 <style nonce="__NONCE__">
 :root{color-scheme:light;--ink:#222c29;--sub:#626c68;--teal:#146c5a;--edge:#e0e6e2;--tint:#e4f3ed;--rust:#9b421a;--paper:#f6f8f6;font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper)}
 *{box-sizing:border-box}body,h1,h2,h3,p,ol,dl,dd{margin:0}button,input,select{font:inherit;color:inherit}
@@ -51,7 +51,7 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 @media(max-width:385px){#metrics{grid-template-columns:repeat(2,1fr)}}
 </style></head>
 <body><main id="app">
-<header><div><h1>人脉工作台</h1><small id="stamp">正在读取微信人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="clear-filters" type="button">清空筛选</button><button id="refresh" type="button">刷新</button></div></header>
+<header><div><h1>人脉工作台</h1><small id="stamp">正在读取社交人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="clear-filters" type="button">清空筛选</button><button id="refresh" type="button">刷新</button></div></header>
 <div class="subbar"><span id="scope">范围：有效私聊</span><span id="active-line">已确认活跃 — 人 · 时间未知 — 人</span><span>修改请返回对话</span></div>
 <p id="error" role="alert"></p>
 <p id="compat" hidden></p>
@@ -61,7 +61,7 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 <div id="buckets"></div>
 <div id="filters" class="tools"></div><small id="count" aria-live="polite"></small><div id="results"></div></section>
 <aside class="panel" id="detail" aria-label="联系人详情"></aside></div>
-<footer>仅展示有效私聊。两个工作台均只读；修改档案、确认或完成待办，请回到微信人脉助手对话。</footer>
+<footer>仅展示有效私聊。两个工作台均只读；修改档案、确认或完成待办，请回到社交人脉助手对话。</footer>
 </main>
 <script nonce="__NONCE__">
 "use strict";
@@ -243,7 +243,7 @@ async function refresh(){
  try{
   const data=await load("/directory");crm=data.crm;capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="微信人脉助手 · "+time(data.generated_at)+" 更新 · 范围：有效私聊";
+  $("error").textContent="";$("stamp").textContent="社交人脉助手 · "+time(data.generated_at)+" 更新 · 范围：有效私聊";
   if(data.state==="no_data"){$("compat").hidden=true}
   const compatMsg=!hasCap("crm22.task_meta")?"当前为旧版只读能力：部分新筛选暂不可用，可在对话中升级资料库。":(data.state==="no_data"?"尚无数据：暂未收录符合条件的私聊记录。":"");
   $("compat").textContent=compatMsg;$("compat").hidden=!compatMsg;

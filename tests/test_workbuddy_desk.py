@@ -31,7 +31,11 @@ class WorkbenchTests(unittest.TestCase):
                     self.assertEqual(z.read("skills/wsa-runtime/scripts/"+n),(BASE/n).read_bytes())
                 manifest=json.loads(z.read(".codebuddy-plugin/plugin.json"))
                 self.assertEqual(manifest["quickPrompts"][0]["zh"],"打开人脉工作台")
-                self.assertEqual(manifest["profession"]["zh"],"微信人脉助手")
+                self.assertEqual(manifest["profession"]["zh"],"社交人脉助手")
+                self.assertNotIn("微信", json.dumps(manifest, ensure_ascii=False))
+                agent = z.read(manifest["agents"][0].removeprefix("./")).decode()
+                self.assertIn("profession:\n  zh: 社交人脉助手", agent)
+                self.assertIn("人脉工作台 · 社交人脉助手", z.read("skills/wsa-runtime/scripts/desk.html").decode())
                 self.assertNotIn("http://localhost:3777", (BASE/"desk.html").read_text())
 
     def setUpServer(self):

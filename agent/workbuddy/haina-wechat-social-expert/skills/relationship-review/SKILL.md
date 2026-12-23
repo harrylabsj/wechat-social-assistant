@@ -1,6 +1,6 @@
 ---
 name: relationship-review
-description: 在当前 WorkBuddy 对话中查询今日优先事项、微信原话、未完成承诺、到期日和跟进反馈。
+description: 在当前 WorkBuddy 对话中查询今日优先事项、私聊原文、未完成承诺、到期日和跟进反馈。
 ---
 
 # 今日安排与承诺
