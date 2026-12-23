@@ -55,9 +55,10 @@ def _eligible(conn, path):
 
 
 def _message_text(body, title):
-    """Keep short replies and multi-line bubbles, but exclude interface text."""
+    """Keep short replies and multi-line bubbles, but exclude interface and file-card chrome text."""
+    from .timeline import filter_file_fragment_lines
     lines = []
-    for raw in body.splitlines():
+    for raw in filter_file_fragment_lines(body).splitlines():
         line = raw.strip()
         if (not line or line == title or _crm_content_noise(line) or CLOCK.fullmatch(normalized(line))
                 or re.search(r'^(?:我是|我通过|来自|通过|你通过|对方通过|你已添加).{0,15}群|群聊[“「【"]|群公告|群成员', line)
@@ -86,7 +87,7 @@ def _conversation(conn, groups):
         if not body:
             return
         info = structuring.classify(body)
-        if info["kind"] == "system":
+        if info["kind"] in ("system", "file"):
             return
         speaker = {"incoming": row["title"], "outgoing": "我", "unknown": "发送者待确认"}[direction]
         basis = anchor[1] if anchor else "unknown"
@@ -121,7 +122,8 @@ def _conversation(conn, groups):
             continue
         # No usable geometry (manual entries, reviewed text, legacy records).
         # Never infer authorship from a pronoun or the owner of a capture.
-        for line in row["body"].splitlines():
+        cleaned_body = _message_text(row["body"], row["title"])
+        for line in cleaned_body.splitlines():
             direction = "unknown"
             if row["source"] in ("manual", "dashboard-text"):
                 match = re.match(r"^\s*(我|" + re.escape(row["title"]) + r")\s*[:：]\s*(.+)$", line)

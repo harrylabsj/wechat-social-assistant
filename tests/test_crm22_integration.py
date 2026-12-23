@@ -49,15 +49,19 @@ class GeometryRegressionTests(unittest.TestCase):
         ])
         kinds = [m["kind"] for m in card["timeline"]]
         self.assertIn("voice", kinds)
-        self.assertIn("file", kinds)
         self.assertIn("image", kinds)
+        # File attachment bubbles are recognized as kind='file' in bubble grouping
+        # but filtered out of the workbench timeline (text-only view policy).
+        self.assertNotIn("file", kinds)
         text_summaries = [m["summary"] for m in card["timeline"] if m["kind"] == "text"]
         joined_text = " ".join(text_summaries)
         self.assertNotIn("转文字", joined_text)
         self.assertNotIn("内部说明", joined_text)
         self.assertNotIn("PDF", text_summaries)
+        self.assertNotIn("资料汇总表_V2.pdf", joined_text)
+        self.assertNotIn("2.4M", text_summaries)
         for m in card["timeline"]:
-            if m["kind"] in ("voice", "file", "image"):
+            if m["kind"] in ("voice", "image"):
                 self.assertFalse(m["extractable"])
         tasks = card["tasks"]
         self.assertTrue(any("合同清单" in t["title"] and t["suggested_actor"] == "me" for t in tasks))
