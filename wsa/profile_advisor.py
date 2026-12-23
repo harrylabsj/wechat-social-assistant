@@ -28,14 +28,19 @@ CONTROLLED_TAGS = (
 TOPIC_WORDS = ("发票", "会议", "报价", "合同", "电商", "融资", "投资", "人工智能")
 
 THIRD_PARTY_COOP = re.compile(r"我和另一家|我和其他|对方和|他与|她与|第三方|别的门店|另一家门店|别家公司|友商之间")
-DIRECT_COOP = re.compile(r"合作项目|合作协议|合作协议书|双方.{0,4}合作|与我们合作|与您合作|合作方案")
+DIRECT_COOP = re.compile(r"合作项目|合作协议|合作协议书|双方.{0,4}合作|与我们合作|与您合作|合作方案|战略合作|渠道合作|业务合作|合作对接")
+PRO_SERVICE = re.compile(r"律师事务所|会计师(?:事务所)?|税务师|审计师|专利代理|知识产权代理|法律顾问")
+PRO_MULTI_COOP = re.compile(r"合作")
+PRO_REFUND_EXCL = re.compile(r"扣费|退款|已退|无意合作|合作取消")
 LIFE_SERVICE = re.compile(r"物业|保险(?:顾问|经纪)?|场地维护|家政|维修服务|保洁服务|专属咨询|律师")
 SERVICE_ACTION = re.compile(r"负责.{0,10}(?:您|你)|维护|专员|服务|保养|理赔")
 BUSINESS_CLUE = re.compile(r"采购(?:订单|需求)?|下单|订购|客户订单")
 SUBTAG_RULES = (
     ("物业", re.compile(r"物业(?:专员|公司|管家)?")),
     ("保险", re.compile(r"保险(?:顾问|经纪|理赔)")),
-    ("供应商", re.compile(r"供应商|供货|厂家直供")),
+    ("供应商", re.compile(r"供应商|供货商|供货渠道|厂家直供")),
+    ("合作伙伴", re.compile(r"合作伙伴|合作方|渠道合作|战略合作")),
+    ("咨询", re.compile(r"咨询(?:服务|顾问)|顾问公司")),
 )
 
 
@@ -102,6 +107,8 @@ def suggest_contact(card: dict, fields: dict, tags: list[str], *,
         current_tags = {t.casefold() for t in tags}
         if field == "tag" and value.casefold() in current_tags:
             return
+        if any(s["field"] == field and s["proposed_value"] == value for s in out):
+            return
         key = (field, value, ev_version)
         if key in seen:
             return
@@ -139,6 +146,15 @@ def suggest_contact(card: dict, fields: dict, tags: list[str], *,
     if biz_events:
         emit("category", "商务关系", biz_events, "出现采购或订单业务往来证据", 0.72)
 
+    pro_events = [e for e in events if PRO_SERVICE.search(e["summary"])]
+    if pro_events:
+        emit("category", "专业服务", pro_events, "消息中出现明确的专业服务职业或机构角色", 0.80)
+
+    coop_multi = [e for e in events if PRO_MULTI_COOP.search(e["summary"])
+                  and not THIRD_PARTY_COOP.search(e["summary"]) and not PRO_REFUND_EXCL.search(e["summary"])]
+    if len(coop_multi) >= 2:
+        emit("category", "合作关系", coop_multi, "多次独立沟通提及合作事项且非第三方关系，建议核对为合作关系", 0.62)
+
     # 2. Recent topics: event-level themes, never auto-converted into tags.
     for word in TOPIC_WORDS:
         if word == "项目":
@@ -150,7 +166,8 @@ def suggest_contact(card: dict, fields: dict, tags: list[str], *,
 
     # 3. Long-term tags require repeated independent evidence across distinct dates/captures.
     for tag, pattern in SUBTAG_RULES:
-        matched = [e for e in events if pattern.search(e["summary"])]
+        matched = [e for e in events if pattern.search(e["summary"])
+                   and not (tag == "合作伙伴" and THIRD_PARTY_COOP.search(e["summary"]))]
         days = { (e.get("time_anchor") or e.get("captured_at") or "")[:10] for e in matched }
         captures = { e.get("captured_at") for e in matched }
         if len(matched) >= 2 and (len(days) >= 2 or len(captures) >= 2):
@@ -232,9 +249,22 @@ def directory_suggestions(db, *, name=None, conn=None, cards=None, provider=None
             if pname:
                 accepted.add((pname, field, val))
 
+        full_events_by_name = {}
+        if conn.execute("select 1 from sqlite_temp_master where name='allowed'").fetchone():
+            from .contact_directory import _eligible, _conversation
+            groups_all = {}
+            for row in _eligible(conn, Path(db).resolve()):
+                groups_all.setdefault(row["display_name"], []).append(row)
+            msgs_all = _conversation(conn, groups_all) if groups_all else {}
+            for nm, rlist in groups_all.items():
+                tl = [ev for row in reversed(rlist) for ev in msgs_all[row["cid"]]]
+                full_events_by_name[nm] = [dict(ev, summary=ev["summary"][:240]) for ev in tl]
+
         result = []
         for card in cards:
             cname = card["name"]
+            if full_events_by_name.get(cname) is not None:
+                card = dict(card, timeline=full_events_by_name[cname])
             ids = name_to_ids.get(cname, set())
             # Also count member owner ids whose primary display name is this card name.
             if ids and conn.execute("select 1 from contact_links where primary_id in (%s)" %

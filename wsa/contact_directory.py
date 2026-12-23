@@ -35,7 +35,8 @@ def _eligible(conn, path):
     noise = load_local_noise_terms(path)
     rows = conn.execute("""
         select a.cid,a.title,c.captured_at,c.source,d.body,p.name as owner,c.person_id as person_id,
-               coalesce(t.name,a.title) as display_name, coalesce(l.primary_id,c.person_id) as resolved_person_id, i.interaction_at
+               coalesce(t.name,a.title) as display_name, coalesce(l.primary_id,c.person_id) as resolved_person_id,
+               l.member_id as link_member_id, l.primary_id as link_primary_id, i.interaction_at
           from allowed a join captures c on c.id=a.cid
           join people p on p.id=c.person_id
           join library_documents d on d.capture_id=c.id and d.zone='正文'
@@ -124,25 +125,69 @@ def _conversation(conn, groups):
         # No usable geometry (manual entries, reviewed text, legacy records).
         # Never infer authorship from a pronoun or the owner of a capture.
         cleaned_body = _message_text(row["body"], row["title"])
-        for line in cleaned_body.splitlines():
-            direction = "unknown"
-            if row["source"] in ("manual", "dashboard-text"):
+        if row["source"] in ("manual", "dashboard-text"):
+            for line in cleaned_body.splitlines():
+                direction = "unknown"
                 match = re.match(r"^\s*(我|" + re.escape(row["title"]) + r")\s*[:：]\s*(.+)$", line)
                 if match:
                     direction = "outgoing" if match[1] == "我" else "incoming"
                     line = match[2]
-            append(row, line, direction, salt=row["captured_at"])
+                append(row, line, direction, salt=row["captured_at"])
+        else:
+            from .timeline import CLOCK as _CLOCK, normalized as _tnorm
+            blocks: list[str] = []
+            cur: list[str] = []
+            for ln in cleaned_body.splitlines():
+                t = ln.strip()
+                if not t:
+                    continue
+                m_sp = re.match(r"^\s*(我|" + re.escape(row["title"]) + r")\s*[:：]\s*(.+)$", t)
+                if m_sp or _CLOCK.fullmatch(_tnorm(t)):
+                    if cur:
+                        blocks.append("\n".join(cur))
+                        cur = []
+                    if m_sp:
+                        blocks.append(t)
+                    continue
+                cur.append(t)
+            if cur:
+                blocks.append("\n".join(cur))
+            for b in blocks:
+                direction = "unknown"
+                line = b
+                m_sp = re.match(r"^\s*(我|" + re.escape(row["title"]) + r")\s*[:：]\s*(.+)$", b)
+                if m_sp:
+                    direction = "outgoing" if m_sp.group(1) == "我" else "incoming"
+                    line = m_sp.group(2)
+                append(row, line, direction, salt=row["captured_at"])
     return messages
 
 
 def _directory(conn, path, now, requested):
-    groups = defaultdict(list)
+    groups_all = defaultdict(list)
     for row in _eligible(conn, path):
-        groups[row["display_name"]].append(row)
-    if requested is not None:
-        groups = {requested: groups[requested]} if requested in groups else {}
-    messages = _conversation(conn, groups) if groups else {}
+        groups_all[row["display_name"]].append(row)
+    confirmed_links = set()
+    if conn.execute("select 1 from sqlite_master where type='table' and name='contact_link_confirmations'").fetchone():
+        confirmed_links = {(r[0], r[1]) for r in conn.execute("select member_id,primary_id from contact_link_confirmations")}
     metadata = _crm_enrichment_map(conn)
+    from . import friend_card as _fc
+    friend_cards_all, _ = _fc.directory_friend_cards(conn)
+    cards_meta = []
+    for name, rows in groups_all.items():
+        fields = metadata.get(name, {})
+        cards_meta.append(dict(name=name, remark=fields.get("remark") or "",
+                              person_ids={r["person_id"] for r in rows},
+                              resolved_person_ids={(r["resolved_person_id"] if "resolved_person_id" in r.keys() else r["person_id"]) for r in rows}))
+    card_to_contact = _fc.match_friend_cards_to_contacts(friend_cards_all, cards_meta)
+    card_pub_by_id = {c["card_id"]: c for c in friend_cards_all}
+    contact_card_map = {}
+    for cid, cname in card_to_contact.items():
+        if cid in card_pub_by_id:
+            contact_card_map[cname] = card_pub_by_id[cid]
+
+    groups = groups_all if requested is None else ({requested: groups_all[requested]} if requested in groups_all else {})
+    messages = _conversation(conn, groups) if groups else {}
     tasks = crm.task_view(conn, groups, messages, now.date().isoformat())
     by_name = defaultdict(list)
     for task in tasks:
@@ -152,8 +197,6 @@ def _directory(conn, path, now, requested):
     actions = {r["name"]: r for r in proactive._brief(conn, now)["items"]}
     cards = []
     active = followups = count = 0
-    from . import friend_card as _fc
-    friend_cards_all, friend_cards_by_name = _fc.directory_friend_cards(conn)
     for name, rows in groups.items():
         ids = {r["cid"] for r in rows}
         count += len(ids)
@@ -174,9 +217,14 @@ def _directory(conn, path, now, requested):
             followups += 1
         fields = metadata.get(name, {})
         person_ids = {(r["resolved_person_id"] if "resolved_person_id" in r.keys() else r["person_id"]) for r in rows}
+        unconfirmed_link = any(
+            ("link_member_id" in r.keys()) and r["link_member_id"] is not None
+            and (r["link_member_id"], r["link_primary_id"]) not in confirmed_links
+            for r in rows)
+        identity_warn = bool(len(person_ids) > 1 or unconfirmed_link)
         linked_tasks = by_name[name]
         tag_list = crm.tags(fields.get("tags",""))
-        _fc_match = next((friend_cards_by_name[k] for k in (name, fields.get("remark") or "") if k in friend_cards_by_name), None)
+        _fc_match = contact_card_map.get(name)
         cards.append(dict(name=name, kind="direct", is_valid_contact=True,
                           tag_list=[redact_text(t) for t in tag_list], tasks=linked_tasks,
                           missing_fields=[k for k in ("category","tags","notes") if not fields.get(k,"").strip()],
@@ -184,7 +232,7 @@ def _directory(conn, path, now, requested):
                           candidate_count=sum(t["status"]=="candidate" for t in linked_tasks),
                           contact_status="manual_entry" if manual else "direct_evidence",
                           interaction_known=last is not None,
-                          identity_warning="同名显示名对应多个联系人记录，请核对" if len(person_ids) > 1 else "",
+                          identity_warning="同名显示名对应多个联系人记录，请核对" if identity_warn else "",
                           kind_label="手动录入" if manual else "私聊识别",
                           last_seen_at=rows[0]["captured_at"], last_interaction_at=last.isoformat() if last else None,
                           interaction_count=len(ids), summary=preview, timeline=timeline, message_count=total,

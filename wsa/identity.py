@@ -60,6 +60,13 @@ def _refresh_clock(conn: sqlite3.Connection, person_id: int) -> None:
     """, (now_iso(), person_id))
 
 
+def _ensure_link_confirm_table(conn) -> None:
+    conn.execute("""create table if not exists contact_link_confirmations(
+        member_id integer primary key references contact_links(member_id) on delete cascade,
+        primary_id integer not null,
+        confirmed_at text not null
+    )""")
+
 def change(db: Path, data: dict) -> dict:
     if data.get("confirmed") is not True or data.get("source") != 0:
         raise ValueError("只可确认修改主库，历史库保持只读。")
@@ -96,6 +103,9 @@ def change(db: Path, data: dict) -> dict:
                 raise ValueError("记录状态已变化，请刷新。")
             pending = True
         if action == "unlink":
+            if conn.execute("select 1 from sqlite_master where type='table' and name='contact_link_confirmations'").fetchone():
+                conn.execute("delete from contact_link_confirmations where member_id=? and primary_id=?",
+                             (owner, data.get("target_id")))
             if not conn.execute("delete from contact_links where member_id=? and primary_id=?",
                                 (owner, data.get("target_id"))).rowcount:
                 raise ValueError("合并状态已变化，请刷新。")
@@ -111,6 +121,10 @@ def change(db: Path, data: dict) -> dict:
                             (owner, dest[0], owner)).fetchone():
                 raise ValueError("暂不支持多层合并，请先撤销原合并。")
             conn.execute("insert into contact_links values(?,?)", (owner, dest[0]))
+            _ensure_link_confirm_table(conn)
+            conn.execute("""insert into contact_link_confirmations(member_id,primary_id,confirmed_at) values(?,?,?)
+                on conflict(member_id) do update set primary_id=excluded.primary_id, confirmed_at=excluded.confirmed_at""",
+                (owner, dest[0], now_iso()))
             return {"message": "已合并显示，原始记录及备注未改写。"}
         new_id = _ensure_person(conn, target, now_iso())
         if new_id == owner and not pending:
