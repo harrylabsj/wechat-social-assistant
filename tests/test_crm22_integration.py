@@ -2,6 +2,7 @@ import _env_guard  # noqa: F401
 
 import json
 import os
+from datetime import date
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -116,7 +117,14 @@ class LifecycleAndOralTests(unittest.TestCase):
         self.assertTrue(any(t["suggested_actor"] == "other" for t in oral_out["tasks"]))
 
     def test_joint_meeting_and_historical_review_flags(self):
+        clock = self.enterContext(patch("wsa.commitments.date", wraps=date))
+        clock.today.return_value = date(2026, 12, 22)
+        # The fixture was captured on Dec 22. Evaluate both sides of its due date.
         c1 = self.m("王五", "王五：明天九点在展馆见面。")
+        clock.today.return_value = date(2026, 12, 24)
+        past = self.m("示例乙", "示例乙：明天九点在展馆见面。")
+        self.assertTrue(any(t["joint"] and t["due"] == "2026-12-23" and t["historical_review"]
+                            for t in past["tasks"]))
         jt = [t for t in c1["tasks"] if t["joint"]]
         self.assertTrue(jt and jt[0]["due"] == "2026-12-23" and not jt[0]["historical_review"])
 

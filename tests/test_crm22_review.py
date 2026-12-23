@@ -228,7 +228,7 @@ class BridgeSubprocessCrm22Tests(unittest.TestCase):
                        contact_hint="张三", source="manual", message_at=REF)
 
         probe = req("probe")
-        self.assertEqual(probe["version"], "2.2.1")
+        self.assertEqual(probe["version"], "2.2.2")
         self.assertEqual(probe["schema"], 9)
         self.assertIn("crm22.preview", probe["capabilities"])
 
