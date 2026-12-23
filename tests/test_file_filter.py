@@ -104,6 +104,36 @@ class FileFragmentFilterTests(unittest.TestCase):
         read_directory(db, name="张三")
         self.assertEqual(db.read_bytes(), before)
 
+    def test_size_with_transfer_status_and_wrapped_filename_bubble(self):
+        text = "样例文档.docx\n90.7K 对方上传中"
+        self.assertEqual(timeline.filter_file_fragment_lines(text), "")
+        for fn_only in ("某主题资料汇总.docx", "第一章资料\n第二章资料定稿，docx", "样本备注v2.pdf"):
+            self.assertEqual(structuring.classify(fn_only)["kind"], "file")
+        # Normal prose with a file mention is not a pure filename bubble.
+        self.assertNotEqual(structuring.classify("方案.pdf已经发你邮箱了，请查收。")["kind"], "file")
+        self.assertNotEqual(structuring.classify("文件叫 方案.pdf 请查收一下")["kind"], "file")
+
+    def test_reconstruct_and_search_skip_file_bubbles(self):
+        from wsa import workbuddy, direct, timeline
+        from wsa.store import ingest_capture
+        db = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "social.db"
+        # Window-like OCR observations with a file card followed by real text
+        rows = [
+            OCRObservation("搜索", .99, .05, .96, .09, .02, source="vision-right-body"),
+            OCRObservation("张三", .99, .36, .96, .06, .02, source="vision-right-validated"),
+            OCRObservation("季度复盘材料.docx", .99, .43, .80, .12, .02, source="vision-right-body"),
+            OCRObservation("W", .99, .65, .79, .02, .02, source="vision-right-body"),
+            OCRObservation("18.2K", .99, .43, .76, .04, .02, source="vision-right-body"),
+            OCRObservation("这部分才是正文文字内容", .99, .43, .65, .20, .02, source="vision-right-body"),
+        ]
+        ingest_capture(db, raw_text="\n".join(r.text for r in rows), source="workbuddy-watch",
+                       observations=rows, interaction_at=None)
+        # Search for filename token must not surface the file bubble.
+        res = workbuddy.call(db, "search_messages", {"query": "季度复盘材料"})
+        self.assertEqual(res["total"], 0, res)
+        res2 = workbuddy.call(db, "search_messages", {"query": "正文文字内容"})
+        self.assertGreaterEqual(res2["total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

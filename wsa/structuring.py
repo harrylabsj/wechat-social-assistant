@@ -10,7 +10,7 @@ import json
 import re
 import unicodedata
 
-from .timeline import CLOCK, normalized, separator, FILE_SIZE
+from .timeline import CLOCK, normalized, separator, FILE_SIZE, is_pure_filename_bubble
 
 KINDS = ("text", "voice", "image", "file", "sticker", "quote", "system", "unknown")
 
@@ -51,6 +51,10 @@ def classify(text: str) -> dict:
         return result
 
     if FILE_SIZE.fullmatch(raw):
+        result.update(kind="file", summary="[文件]", body="", media_label="[文件]", extractable=False)
+        return result
+
+    if is_pure_filename_bubble(raw):
         result.update(kind="file", summary="[文件]", body="", media_label="[文件]", extractable=False)
         return result
 
