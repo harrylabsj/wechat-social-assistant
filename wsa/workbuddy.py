@@ -54,6 +54,11 @@ def _search(db, operation, payload):
         else:
             def add(item):
                 body = item.pop("body")
+                if zone == "消息":
+                    from .timeline import filter_file_fragment_lines, is_file_bubble_body
+                    body = filter_file_fragment_lines(body)
+                    if is_file_bubble_body(body):
+                        return
                 if not any(key in timeline.normalized(f) for f in (body,item["name"],item["speaker"])):
                     return
                 body = redact_text(body)

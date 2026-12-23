@@ -74,15 +74,33 @@ class Bubble:
 
 
 FILE_EXT = re.compile(r"\.[A-Za-z0-9]{2,4}$")
-FILE_SIZE = re.compile(r"^\d+(?:\.\d+)?\s*[KMGT]B?$", re.I)
+FILE_SIZE = re.compile(r"^\d+(?:\.\d+)?\s*[KMGT]B?(?:\s*(?:对方\s*)?(?:上传中|下载中|发送中|传输中|已过期|未下载))?$", re.I)
 FILE_BADGE = re.compile(r"^(?:PDF|DOCX?|XLSX?|PPTX?|ZIP|RAR|7Z)$", re.I)
 SYMBOL_ONLY = re.compile(r"^[■□●○▪▫◆◇]{1,4}$")
 ICON_LETTER = re.compile(r"^[Ww]{1,2}$")
-DOC_FILENAME_EXT = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|txt|pages|key|numbers)$", re.I)
+DOC_FILENAME_EXT = re.compile(r"[.,，。](?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|txt|pages|key|numbers)[\"'”’)\]]*$", re.I)
 FILE_CAPTION_RE = re.compile(r"微信电脑版|微信网页版")
 VOICE_OCR = re.compile(r"^[^\u4e00-\u9fff]{0,6}?(\d{1,3})\s*[\"″'’]+[^\u4e00-\u9fff]{0,6}$")
 CHROME_OCR = re.compile(r"^(?:[•*·\s]*转文字|[“\"‘']?微信电脑版|.*长按触控板.*|.*语音输入.*)$")
 
+
+def is_pure_filename_bubble(text: str) -> bool:
+    """True when a bubble contains only wrapped file-name line(s), no prose/colon."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not 1 <= len(lines) <= 4:
+        return False
+    joined = "\n".join(lines)
+    if len(joined) > 180 or any("：" in ln or ":" in ln for ln in lines):
+        return False
+    if any(ln.endswith(("。", "！", "？", "!", "?")) for ln in lines):
+        return False
+    return bool(DOC_FILENAME_EXT.search(lines[-1]))
+
+
+def is_file_bubble_body(text: str, kind: str = "") -> bool:
+    t = (text or "").strip()
+    return (kind == "file" or t.startswith("[文件") or FILE_SIZE.fullmatch(t) is not None
+            or is_pure_filename_bubble(t))
 
 def _is_doc_filename_line(text: str) -> bool:
     t = (text or "").strip().strip('“”"‘\'').strip()
@@ -520,6 +538,8 @@ def reconstruct(conn, since=None, until=None, watch_only=False):
         reused = stream.add(owner, at, batch)
         for j, msg in enumerate(batch):
             if j in reused:
+                continue
+            if is_file_bubble_body(msg.body, getattr(msg, "kind", "text")):
                 continue
             yield dict(capture_id=cid, captured_at=at.isoformat(), name=name, direction=msg.direction,
                        speaker=msg.speaker, message_at=None, time_anchor=msg.anchor[0] if msg.anchor else None,
