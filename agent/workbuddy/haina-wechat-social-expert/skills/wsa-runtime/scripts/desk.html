@@ -23,7 +23,7 @@ small,.muted,time{color:var(--sub);font-size:12px}.pill{padding:2px 8px;border-r
 #compat{margin-bottom:10px;padding:8px 12px;border-radius:8px;background:#fff0e5;color:var(--rust);font-size:12px}
 #panes{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(310px,1fr);gap:14px;align-items:start}
 .panel{background:white;border:1px solid var(--edge);border-radius:15px;min-width:0;overflow-wrap:anywhere}
-#browse{padding:0 16px 8px}nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border-bottom:1px solid var(--edge);gap:0}
+#browse{padding:0 16px 8px}nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-bottom:1px solid var(--edge);gap:0}
 nav button,nav button[aria-pressed=true]{border:0;border-radius:0;border-bottom:3px solid transparent;padding:13px 2px 10px;background:none;font-weight:600;font-size:13px;color:var(--sub)}
 nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
 #search{width:100%;background:var(--paper);padding:10px 12px;border-radius:9px;border:1px solid var(--edge);margin:12px 0 8px}
@@ -32,7 +32,7 @@ nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
 #results{margin-top:5px}.entry{display:flex;width:100%;gap:12px;align-items:flex-start;text-align:left;padding:14px 6px;border:0;border-top:1px solid var(--edge);border-radius:0}
 .entry:hover,.entry.current{background:#f2f8f5}.entry.current{box-shadow:inset 3px 0 var(--teal)}
 .avatar-photo{object-fit:cover;border-radius:50%;flex-shrink:0;background:var(--tint)}
-.fc-hero{display:flex;gap:16px;align-items:center;margin:12px 0 14px}.fc-hero .avatar-photo,.fc-hero .fc-hero-empty{width:72px;height:72px;border-radius:16px;border:1px solid var(--edge)}
+.fc-top-bar{margin:10px 0 8px;padding-top:8px;border-top:1px solid var(--edge)}.fc-expand-btn{font-size:12px;padding:3px 10px;color:var(--teal);background:var(--tint);border-color:#c6e3d6}.fc-hero{display:flex;gap:16px;align-items:center;margin:12px 0 14px}.fc-hero .avatar-photo,.fc-hero .fc-hero-empty{width:72px;height:72px;border-radius:16px;border:1px solid var(--edge)}
 .fc-hero-empty{display:grid;place-items:center;background:var(--tint);color:var(--teal);font-size:26px;font-weight:600}.fc-hero h3{margin:0 0 4px;font-size:17px}
 .avatar{display:grid;place-items:center;background:var(--tint);color:var(--teal);height:36px;width:36px;border-radius:50%;font-weight:600;flex-shrink:0}
 .copy{min-width:0;flex:1;display:grid;gap:6px}.copy b{font-size:15px}.preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--sub)}
@@ -69,7 +69,7 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 <script nonce="__NONCE__">
 "use strict";
 const nonce=document.currentScript.nonce, $=id=>document.getElementById(id);
-const views={contacts:"联系人",friend_cards:"资料卡",tags:"标签",categories:"分类",tasks:"待办"};
+const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办"};
 const states={all:"全部状态",candidate:"待确认",open:"待办进行中",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
 const actors={all:"全部参与人",me:"我来办",other:"等对方",unknown:"责任人待确认"};
 const buckets={pending:"待确认",mine:"待我处理",other:"等待对方",joint:"双方约定",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
@@ -106,8 +106,7 @@ function resetFilters(){
 function renderNav(){
  const tabs=$("tabs"),f=$("filters"),bk=$("buckets");tabs.replaceChildren();f.replaceChildren();bk.replaceChildren();
  for(const [k,v] of Object.entries(views)){const label=v;tabs.append(button(label,()=>{view=k;bucket=null;taskBucket=null;missing=false;actor=statusKey="all";$("search").value="";closeDetail(false);renderNav();renderList()},view===k))}
- if(view==="friend_cards"){bk.append(el("small","本机截图 OCR 导入 · 仅右侧资料区 · 来源可追溯"));$("search").placeholder="搜索昵称、微信号、地区或备注";return;}
- $("search").placeholder="搜索姓名、公司、已确认标签或摘要";
+ $("search").placeholder=view==="contacts"?"搜索姓名、微信号、地区、标签或资料卡摘要":"搜索姓名、公司、已确认标签或摘要";
  if(view==="contacts"){
   f.append(button("资料待补全",()=>{missing=!missing;renderNav();renderList()},missing));
   for(const cat of crm.categories.slice(0,8)){f.append(button(cat.label+"·"+cat.count,()=>{bucket=bucket===cat?null:cat;renderNav();renderList()},bucket===cat))}
@@ -151,6 +150,21 @@ function fcPhoto(c,size){
  const im=el("img");im.src=c.photo_data_url;im.alt=(c.name||c.nickname||"朋友")+" 照片";im.className="avatar-photo";
  im.width=size;im.height=size;im.style.width=size+"px";im.style.height=size+"px";im.referrerPolicy="no-referrer";return im
 }
+function fcMainRows(c){
+ const dl=el("dl");
+ const add=(k,v)=>{if(v!=null&&v!=="")dl.append(el("dt",k),el("dd",String(v)))};
+ add("名字",c.name||c.nickname);
+ if(c.remark)add("备注名",c.remark);
+ if(c.wechat_id)add("微信号",c.wechat_id);
+ if(c.phone)add("电话",c.phone);
+ if(c.region)add("地区",c.region);
+ if(c.relationship)add("关系",c.relationship);
+ if((c.tags||[]).length)add("标签",c.tags.join("、"));
+ if(c.common_groups_count!=null)add("共同群聊",c.common_groups_count+" 个");
+ if(c.added_date)add("添加时间",c.added_date);
+ add("摘要",c.ai_summary||"尚未生成：可在对话中让助手依据本地私聊记录生成画像摘要");
+ return dl
+}
 function fcSummaryRows(c,full){
  const dl=el("dl");
  const add=(k,v)=>{if(v!=null&&v!=="")dl.append(el("dt",k),el("dd",String(v)))};
@@ -172,66 +186,88 @@ function fcSummaryRows(c,full){
  }
  return dl
 }
-function renderFriendCardList(root,q){
- const all=friendCards().filter(c=>!q||[c.name||"",c.nickname,c.display_name,c.wechat_id||"",c.region||"",c.remark||"",c.relationship||"",c.ai_summary||"",(c.tags||[]).join(" ")].join(" ").toLowerCase().includes(q));
- $("count").textContent="共 "+all.length+" 张资料卡";
- if(!all.length)root.append(empty(q?"无匹配：换个关键词试试":"尚无数据：在对话中提供朋友资料截图即可导入"));
- for(const c of all){
-  const key="fc:"+c.card_id;
-  const b=button("",()=>{savedTriggerName=key;savedScroll=window.scrollY;showFriendCard(c)}),info=el("span",null,"copy");
-  b.className="entry"+(current===key?" current":"");entryButtons.set(key,b);
-  const ph=fcPhoto(c,36);b.append(ph||el("span",Array.from(c.display_name||c.nickname)[0],"avatar"));
-  info.append(el("b",c.display_name||c.nickname));
-  const pills=el("span",null,"chips");pills.append(pill(c.region||"地区未知"));
-  if(c.relationship)pills.append(pill(c.relationship,"good"));
-  if(c.wechat_id)pills.append(pill("微信："+c.wechat_id));
-  if(c.common_groups_count!=null)pills.append(pill("共同群聊 "+c.common_groups_count+" 个"));
-  if(c.added_date)pills.append(pill("添加于 "+c.added_date));
-  info.append(pills);
-  if(c.ai_summary)info.append(el("small",c.ai_summary.slice(0,64)+(c.ai_summary.length>64?"…":""),"preview"));
-  info.append(el("small","更新 "+time(c.source&&c.source.updated_at)));
-  b.append(info,el("span","›","arrow"));root.append(b)
- }
-}
-function showFriendCard(c){
- const job=++serial,key="fc:"+c.card_id;current=key;const root=$("detail");$("app").classList.add("focus");renderList();
- const head=el("div",null,"line");head.append(el("h2",c.display_name||c.nickname),button("返回列表",()=>closeDetail(true)));
- root.replaceChildren(head);root.scrollTop=0;if(innerWidth<=760)window.scrollTo(0,0);
- const sec=section("朋友资料卡（14 项档案字段）");
- sec.append(el("small","照片、基础资料来自本机截图 OCR；关系、备忘、权限与 AI 摘要通过 WorkBuddy 对话更新。工作台只读。"));
+function friendCardTopSection(c){
+ const sec=section("朋友资料卡");
+ sec.append(el("small","本机截图资料卡 · 默认展示主要信息，点右侧箭头展开全部 14 项字段与来源。"));
  const hero=el("div",null,"fc-hero"),ph=fcPhoto(c,72);
  hero.append(ph||el("div",Array.from(c.name||c.nickname||"?")[0],"fc-hero-empty"));
  const meta=el("div");meta.append(el("h3",c.name||c.nickname||""),el("small","微信号："+(c.wechat_id||"未识别")+(c.region?" · "+c.region:"")));
+ const cp=el("div",null,"chips");
+ if(c.relationship)cp.append(pill(c.relationship,"good"));
+ (c.tags||[]).slice(0,6).forEach(x=>cp.append(pill("#"+x)));
+ if(c.common_groups_count!=null)cp.append(pill("共同群聊 "+c.common_groups_count+" 个"));
+ if(cp.childNodes.length)meta.append(cp);
  hero.append(meta);sec.append(hero);
- sec.append(fcSummaryRows(c,true));
- root.append(sec)
+ const more=el("div");more.hidden=true;more.className="fc-expanded";more.append(fcSummaryRows(c,true));
+ const mainBox=el("div");mainBox.className="fc-main-box";mainBox.append(fcMainRows(c));
+ const toggle=button("展开全部 ▾",()=>{
+  more.hidden=!more.hidden;mainBox.hidden=!more.hidden;
+  toggle.textContent=more.hidden?"展开全部 ▾":"收起全部 ▴";
+  toggle.setAttribute("aria-expanded",String(!more.hidden));
+ });
+ toggle.className="fc-expand-btn";toggle.setAttribute("aria-expanded","false");
+ const bar=el("div",null,"line fc-top-bar");bar.append(el("small","主要信息"),toggle);
+ sec.append(bar,mainBox,more);
+ return sec
+}
+function cardText(c){return [c.name||"",c.nickname||"",c.display_name||"",c.wechat_id||"",c.region||"",c.remark||"",c.relationship||"",c.ai_summary||"",(c.tags||[]).join(" ")].join(" ").toLowerCase()}
+function unlinkedCards(){
+ const linked=new Set((crm.contacts||[]).map(r=>r.friend_card&&r.friend_card.card_id).filter(Boolean));
+ return friendCards().filter(fc=>!linked.has(fc.card_id))
+}
+function showCardOnlyDetail(c,key){
+ ++serial;current=key;savedTriggerName=key;
+ const root=$("detail");$("app").classList.add("focus");renderList();
+ const head=el("div",null,"line");head.append(el("h2",c.display_name||c.name||c.nickname),button("返回列表",()=>closeDetail(true)));
+ root.replaceChildren(head);root.scrollTop=0;if(innerWidth<=760)window.scrollTo(0,0);
+ root.append(friendCardTopSection(c));
+ const note=section("资料卡关联说明");
+ note.append(el("small","这张资料卡暂未与本地私聊联系人档案自动匹配（未找到唯一同名私聊），因此只展示资料卡内容，没有关联的私聊时间线。可在 WorkBuddy 对话中补充或核对资料。"));
+ root.append(note)
 }
 function renderList(){
  if(!crm)return;
  const root=$("results"),q=$("search").value.trim().toLowerCase(),tasks=view==="tasks";root.replaceChildren();entryButtons.clear();
- if(view==="friend_cards"){renderFriendCardList(root,q);return;}
  const matches=(tasks?crm.tasks:crm.contacts).filter(r=>{
   if(tasks)return matchTask(r,q);
-  const tagsText=(r.tag_list||[]).join(" ");
-  return (!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.company,tagsText,r.summary].join(" ").toLowerCase().includes(q)
+  const tagsText=(r.tag_list||[]).join(" "),fcText=r.friend_card?cardText(r.friend_card):"";
+  return (!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.company,tagsText,r.summary||"",fcText].join(" ").toLowerCase().includes(q)
  });
- $("count").textContent="共 "+matches.length+(tasks?" 项":" 位");
- if(!matches.length)root.append(empty(q?"无匹配：换个关键词试试":"尚无数据：当前条件下暂无记录"));
+ const extraCards=(view==="contacts"&&!bucket&&!missing)?unlinkedCards().filter(fc=>!q||cardText(fc).includes(q)):[];
+ $("count").textContent=tasks?("共 "+matches.length+" 项"):("共 "+(matches.length+extraCards.length)+" 位"+(extraCards.length?("（含 "+extraCards.length+" 张独立资料卡）"):""));
+ if(!matches.length&&!extraCards.length)root.append(empty(q?"无匹配：换个关键词试试":"尚无数据：当前条件下暂无记录"));
  for(const row of matches){
   const b=button("",()=>{savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name)}),info=el("span",null,"copy");
   b.className="entry"+(current===row.name?" current":"");
   entryButtons.set(row.name,b);
-  if(!tasks)b.append(el("span",Array.from(row.name)[0],"avatar"));
+  const rph=!tasks&&row.friend_card?fcPhoto(row.friend_card,36):null;
+  if(!tasks)b.append(rph||el("span",Array.from(row.name)[0],"avatar"));
   info.append(el("b",row.name));
   if(tasks){b.onclick=()=>{savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name,{locate:row})};info.append(taskInfo(row))}
   else{
    const pills=el("span",null,"chips");pills.append(pill(row.category||"未分类","good"));
+   if(row.friend_card)pills.append(pill("资料卡","good"));
    for(const t of row.tag_list)pills.append(pill("#"+t));
    if(row.priority)pills.append(pill(row.priority));
    if(row.candidate_count)pills.append(pill(row.candidate_count+" 项待确认","warn"));
    if(row.open_count)pills.append(pill(row.open_count+" 项进行中","good"));
    info.append(pills,el("span",row.summary,"preview"),el("small","最近互动 "+(row.last_interaction_at?time(row.last_interaction_at):"时间未知")));
   }
+  b.append(info,el("span","›","arrow"));root.append(b)
+ }
+ for(const fc of extraCards){
+  const key="card:"+fc.card_id,title=fc.display_name||fc.name||fc.nickname;
+  const b=button("",()=>{savedScroll=window.scrollY;showCardOnlyDetail(fc,key)}),info=el("span",null,"copy");
+  b.className="entry"+(current===key?" current":"");entryButtons.set(key,b);
+  b.append(fcPhoto(fc,36)||el("span",Array.from(title)[0],"avatar"));
+  info.append(el("b",title));
+  const pills=el("span",null,"chips");pills.append(pill("资料卡","good"));
+  if(fc.region)pills.append(pill(fc.region));
+  if(fc.relationship)pills.append(pill(fc.relationship));
+  if(fc.added_date)pills.append(pill("添加于 "+fc.added_date));
+  info.append(pills);
+  if(fc.ai_summary)info.append(el("span",fc.ai_summary.slice(0,56)+(fc.ai_summary.length>56?"…":""),"preview"));
+  info.append(el("small","来自截图资料卡 · 未关联私聊档案 · 更新 "+time(fc.source&&fc.source.updated_at)));
   b.append(info,el("span","›","arrow"));root.append(b)
  }
 }
@@ -254,6 +290,7 @@ async function detail(name,opt){
   if(!c||c.name!==name||c.is_valid_contact!==true)throw Error("no_match");
   root.replaceChildren(head);
   if(c.identity_warning)root.append(el("p",c.identity_warning,"pill warn"));
+  if(c.friend_card){const fc=(friendCards().find(x=>x.card_id===c.friend_card.card_id)||c.friend_card);root.append(friendCardTopSection(fc))}
   const profile=section("联系人档案"),dl=el("dl");
   dl.append(el("dt","主分类"),el("dd",c.category||"未分类"));
   const tagText=(c.tag_list||[]).join("、");
@@ -286,7 +323,6 @@ async function detail(name,opt){
   if(!c.tasks.length)tasks.append(el("small","暂无关联待办"));
   c.tasks.forEach(t=>tasks.append(taskInfo(t,locate)));
   root.append(tasks);
-  if(c.friend_card){const fs=section("朋友资料卡（截图导入）");fs.append(fcSummaryRows(c.friend_card,false));root.append(fs)}
   root.append(conv);
   if(opt&&opt.locate)locate(opt.locate)
  }catch(e){if(job===serial)root.replaceChildren(head,empty(e.code==="no_match"?"无匹配：该联系人已不可见。":"读取失败：档案读取失败，请刷新重试。"))}
@@ -318,15 +354,19 @@ async function refresh(){
   if(data.state==="no_data"){$("compat").hidden=true}
   const compatMsg=!hasCap("crm22.task_meta")?"当前为旧版只读能力：部分新筛选暂不可用，可在对话中升级资料库。":(data.state==="no_data"?"尚无数据：暂未收录符合条件的私聊记录。":"");
   $("compat").textContent=compatMsg;$("compat").hidden=!compatMsg;
-  view=prevView;taskBucket=prevTaskBucket;
+  view=prevView==="friend_cards"?"contacts":prevView;taskBucket=prevTaskBucket;
   bucket=prevBucket!==null&&(view==="tags"||view==="categories")?crm[view].find(r=>r.value===prevBucket)||null:null;
   renderMetrics(data);renderNav();renderList();
   if(current&&people.has(current))await detail(current);
+  else if(current&&current.indexOf("card:")===0){const fc=friendCards().find(x=>"card:"+x.card_id===current);if(fc)showCardOnlyDetail(fc,current);else closeDetail(false)}
  }catch(e){
   $("error").textContent=(e.code==="unbound"?"未绑定：":e.code==="version_too_old"?"版本过旧：":e.code==="forbidden"?"权限不足：":"读取失败：")+(e.message||"请在对话中重新打开工作台。");
   if(!crm)$("metrics").replaceChildren();
  }finally{$("refresh").disabled=false}
 }
-if(location.hash==="#friend_cards")view="friend_cards";
-$("search").oninput=renderList;$("refresh").onclick=refresh;$("clear-filters").onclick=resetFilters;refresh()
+const initialHash=location.hash;
+if(initialHash==="#friend_cards"){view="contacts";if(history.replaceState)history.replaceState(null,"","#contacts");}
+window.addEventListener("hashchange",()=>{if(location.hash==="#friend_cards"){view="contacts";bucket=null;missing=false;$("search").value="";renderNav();renderList();}});
+$("search").oninput=renderList;$("refresh").onclick=refresh;$("clear-filters").onclick=resetFilters;
+refresh().then(()=>{if(initialHash==="#friend_cards"&&crm){const row=(crm.contacts||[]).find(c=>c.friend_card);if(row)detail(row.name);else if(unlinkedCards().length){const fc=unlinkedCards()[0];showCardOnlyDetail(fc,"card:"+fc.card_id)}}})
 </script></body></html>

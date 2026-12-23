@@ -272,6 +272,40 @@ class DeskFriendCardHttpTests(unittest.TestCase):
         self.assertEqual(len(data["crm"]["friend_cards"]), 1)
         self.assertEqual(data["crm"]["friend_cards"][0]["wechat_id"], "wx_demo_1024")
         self.assertEqual(db.read_bytes(), before)
+        # Merged contact + card layout contract
+        self.assertNotIn('friend_cards:"资料卡"', page)
+        self.assertIn('const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办"}', page)
+        self.assertIn("friendCardTopSection", page)
+        self.assertIn("展开全部 ▾", page)
+        self.assertIn("收起全部 ▴", page)
+        self.assertIn("fcMainRows", page)
+        top_idx = page.index("if(c.friend_card){const fc=")
+        profile_idx = page.index('const profile=section("联系人档案")')
+        self.assertLess(top_idx, profile_idx, "friend card must render above contact profile section")
+        self.assertIn('if(initialHash==="#friend_cards")', page)
+
+    def test_desk_preferred_port_and_conflict_fallback(self):
+        import socket
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        db = root / "social.db"
+        store.ingest_capture(db, raw_text="张三：你好", contact_hint="张三", source="manual")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "desk_port", Path(__file__).resolve().parents[1] / "agent/workbuddy/haina-wechat-social-expert/skills/wsa-runtime/scripts/desk.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = s.getsockname()[1]
+        try:
+            srv1 = m.Desk(db, port=free_port)
+        except PermissionError:
+            self.skipTest("sandbox loopback")
+        self.addCleanup(srv1.server_close)
+        self.assertEqual(srv1.server_port, free_port)
+        srv2 = m.Desk(db, port=free_port)
+        self.addCleanup(srv2.server_close)
+        self.assertNotEqual(srv2.server_port, free_port, "occupied preferred port must fall back to an ephemeral port")
 
 
 if __name__ == "__main__":
