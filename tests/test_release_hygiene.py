@@ -57,6 +57,7 @@ ALLOWED_FIXTURE_NAMES = frozenset(
         "项目群（2）",
         "医疗AI路演群（6）",
         "增长交流群（3）",
+        "账号",
         "张三",
         "赵六",
     }

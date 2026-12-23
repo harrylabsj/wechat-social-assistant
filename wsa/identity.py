@@ -8,7 +8,7 @@ from .layout import UNASSIGNED, uncertain_window, split_window
 from .observations import OCRObservation
 from . import messages
 from .parser import extract_signals, is_noise_line
-from .store import connect, init_db, now_iso, _ensure_person, _hash_text, _insert_capture_signals
+from .store import connect, init_db, now_iso, _ensure_person, _hash_text, _insert_capture_signals, SCHEMA_VERSION
 
 
 def links(conn: sqlite3.Connection) -> dict[str, str]:
@@ -68,7 +68,15 @@ def change(db: Path, data: dict) -> dict:
     action = data.get("action")
     if action not in {"link", "unlink", "assign"}:
         raise ValueError("请选择合并、撤销合并或指定归属。")
-    init_db(db)
+    with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as chk:
+        has_mig = chk.execute("select 1 from sqlite_master where type='table' and name='schema_migrations'").fetchone()
+        ver_row = chk.execute("select max(version) from schema_migrations").fetchone() if has_mig else None
+        ver = int(ver_row[0] or 0) if ver_row else 0
+    if ver == 0 or ver >= SCHEMA_VERSION:
+        init_db(db)
+    with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as chk:
+        if not chk.execute("select 1 from sqlite_master where type='table' and name='contact_links'").fetchone():
+            raise ValueError("当前资料库结构不支持联系人合并，请先核对升级方式。")
     with connect(db) as conn:
         conn.execute("begin immediate")
         row = conn.execute(

@@ -89,7 +89,8 @@ def _conversation(conn, groups):
         info = structuring.classify(body)
         if info["kind"] in ("system", "file"):
             return
-        speaker = {"incoming": row["title"], "outgoing": "我", "unknown": "发送者待确认"}[direction]
+        sp_name = (row["display_name"] if "display_name" in row.keys() else row["title"]) or row["title"]
+        speaker = {"incoming": sp_name, "outgoing": "我", "unknown": "发送者待确认"}[direction]
         basis = anchor[1] if anchor else "unknown"
         quality = "clock_only" if basis == "inferred_day" else basis
         summary = redact_text(info["summary"])
