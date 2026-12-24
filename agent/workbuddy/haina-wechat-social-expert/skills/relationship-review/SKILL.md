@@ -5,6 +5,8 @@ description: 在当前 WorkBuddy 对话中查询今日优先事项、私聊原�
 
 # 今日安排与承诺
 
+同时要求今日简报和承诺时，依次执行 get_daily_brief 与 list_commitments，分别报告成功与失败。严格保留简报 items 的原顺序和本轮 key 映射，不按承诺排序。用户明确把首项延至明天时，只把本轮 items[0].key 传给 record_brief_feedback，action=tomorrow，核对返回的 key、action、resume_on。没有该项、引用过期或指代不清时不写入。推迟提醒不改承诺期限、不调用 update_commitment、不声称办完。
+
 仅处理一对一私聊。顶部标题含括号人数的窗口为群聊，群聊、系统页、未知页均跳过，不查群聊、不读左栏、不绕过过滤查看历史原文。截图时间不等于发言时间，误识别时请提醒用户核对。
 
 “过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查截图入库次数才用 recent_captures。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。

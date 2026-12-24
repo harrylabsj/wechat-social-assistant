@@ -138,11 +138,18 @@ def _write(db, key, data):
 
 @contextmanager
 def _control_lock(db):
-    import fcntl
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(_watch_file(db, "control"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    path = _watch_file(db, "control")
+    if path.is_symlink():
+        raise ValueError("服务锁文件不能为符号链接")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "r+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
@@ -160,6 +167,8 @@ def _policy(db):
 
 
 def _live(db):
+    if sys.platform == "win32":
+        return {}
     info = _read(db, "service")
     pid = info.get("pid")
     if type(pid) is int and pid > 1 and _registered(db, pid):
@@ -191,6 +200,19 @@ def _today(db):
         return None
 
 
+def _last_record(db):
+    """Timestamp of the last visible stored watch record, never a manual entry."""
+    if not db.is_file():
+        return None
+    from . import direct
+    with closing(direct.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+        conn.execute("pragma query_only=on")
+        row = conn.execute("""select captured_at from captures
+            where source in ('workbuddy-watch','verified:workbuddy-watch','watch')
+            order by julianday(captured_at) desc,id desc limit 1""").fetchone()
+        return row[0] if row else None
+
+
 def status(db):
     policy = _policy(db)
     info = _live(db)
@@ -199,14 +221,19 @@ def status(db):
     if info and policy.get("stop") == info["session"]:
         state = "stopping"
     until = policy.get("pause_until")
-    return {"state": state, "login_enabled": login_db() == db, "database": str(db), "today": _today(db),
+    supported = sys.platform == "darwin"
+    return {"state": state, "login_enabled": supported and login_db() == db,
+            "capture_supported": supported, "policy_supported": True,
+            "policy_only": not supported, "last_capture": info.get("last_capture"),
+            "last_result": info.get("last_result"), "last_stored_at": _last_record(db),
+            "database": str(db), "today": _today(db),
             "scope": "foreground_wechat_window", "captures_dir": str(db.parent / "captures"),
             "paused": phase == "paused",
             "resume_at": datetime.fromtimestamp(until).astimezone().isoformat() if until else None,
             **{k: policy[k] for k in OPTIONS},
             **{k: info[k] for k in ("pid", "started", "inserted", "duplicates", "unchanged", "filtered",
                                      "saved_frames", "last_saved_at", "ocr_pending",
-                                     "errors", "last_result", "last_capture", "last_filter_reason", "last_filter_at", "skip_reasons") if k in info}}
+                                     "errors", "last_filter_reason", "last_filter_at", "skip_reasons") if k in info}}
 
 
 def _start(db):

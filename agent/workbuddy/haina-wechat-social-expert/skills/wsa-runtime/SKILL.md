@@ -5,20 +5,37 @@ description: 供海纳在 WorkBuddy 内检查并调用本专家内置的人脉�
 
 # 本机服务
 
+## 运行入口与环境恢复
+
+先定位本专家内 wsa-runtime 的 scripts 目录。下列入口都调用随包 bridge.py，操作白名单、授权和资料库绑定完全相同。由专家执行，用户不需要敲命令。
+
+1. Windows 首选 WorkBuddy 托管的 Python 解释器，直接执行 `"<解释器绝对路径>" -I -B -S -X utf8 "<scripts绝对路径>/bridge.py" probe`。这是正式入口，不依赖 Bash 或 PowerShell 脚本。使用 PowerShell 交互命令时在带引号的解释器路径前添加调用运算符 &。系统允许时也可用 run.ps1。macOS 首选 `bash "<scripts绝对路径>/run.sh" probe`。
+2. 遇到 PYTHON_REQUIRED、缺少 Bash 或 PowerShell 执行策略限制，不修改执行策略。优先检查宿主提供的 Python 和当前虚拟环境，再查 PATH 中的 python3、python 或 Windows 的 py -3。对可信候选运行 `-I -B -S -X utf8 -c "import sys,sqlite3; print(sys.version_info[:2],sys.executable)"`。确认版本 ≥3.11 后使用返回的解释器绝对路径直接调用同包 bridge.py，或为当前进程设置 WSA_PYTHON 再启动包装脚本。不要运行工作区内来历不明的解释器。
+3. 没有合格解释器时说明缺失项并征得安装许可。优先用宿主的运行环境管理功能配置 Python 3.11+。若本机已有 uv，可在获准后执行 `uv python install 3.12` 与 `uv python find 3.12`，用找到的解释器重做探测。无需 pip 安装业务依赖。宿主不允许安装时如实说明，仍可整理用户提供的文本。禁止擅改系统安全设置或换库。
+4. 后续使用同一入口，将 probe 替换为操作名。带参数时在操作名后加独立参数 `-`，将 UTF-8 JSON 对象送入标准输入。建议用宿主进程工具的参数数组与 stdin，不拼接用户输入。写入回执不明确时先查状态，不重复执行。
+
+## 采集设置与结果核实
+
+- probe 确认绑定后查 watch_status。只有 macOS 支持实时前台截图。Windows 的 capture_supported=false、policy_only=true 表示可读取本机记录、保存本机策略，没有实时采集进程。不会同步或远程控制另一台 Mac。可用文字录入、查询本机既有记录，或在授权后预览资料卡截图。未运行的 OCR、权限检查、资料完整性检查只写“未验证”。
+- 先读后改，明确授权后才执行。更改保留期先调用 retention_preview。watch_config 只传用户指定的字段，watch_pause 的 minutes=120 表示暂停两小时，watch_resume 清除暂停策略。每次写入后再查 watch_status，分别报告时段 hours、间隔 interval_seconds（秒）、原图保留 retention_days（天，0 为关闭自动清理）、paused 和 resume_at（本地时间）。按“已核实、已保存、未执行或未知”分列。Windows 只能说策略已保存，不能声称已启动、暂停了真实进程或正在清理图片。
+- last_capture 是本次服务成功处理时间，last_stored_at 是当前库最近可见的采集入库时间，均非聊天发送时间。缺失、空值或失败就写“未知/无可核实记录”。需要内容时按授权查询 recent_captures 或 recent_messages，只有与目标时间匹配才引用。last_result 和 last_filter_reason 只能说明最近一次结果，不能用一小时零记录断定空库、授权失败或 OCR 故障。用户要求文件时按指定路径和格式写入并核对，未经允许不导出私人正文。
+
+同时要求今日简报和承诺时，依次执行 get_daily_brief 与 list_commitments，分别报告成功与失败。严格保留简报 items 的原顺序和本轮 key 映射，不按承诺排序。用户明确把首项延至明天时，只把本轮 items[0].key 传给 record_brief_feedback，action=tomorrow，核对返回的 key、action、resume_on。没有该项、引用过期或指代不清时不写入。推迟提醒不改承诺期限、不调用 update_commitment、不声称办完。
+
 仅处理一对一私聊。顶部标题含括号人数的窗口为群聊，群聊、系统页、未知页均跳过，不查群聊、不读左栏、不绕过过滤查看历史原文。截图时间不等于发言时间，误识别时请提醒用户核对。
 
 “过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查截图入库次数才用 recent_captures。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
 
 以下操作由专家内部执行，用户只在 WorkBuddy 中作决定。通过本技能目录定位 scripts，不依赖工作目录。先看 references/commands.md 的操作表。不要猜测 API。
 
-1. 已内置服务，无需安装其他技能。首次访问用本技能 scripts/run.sh probe。Windows 使用 scripts/run.ps1 加同样参数。需要 Python 3.11+，未检测到时说明前提，可先根据用户提供的文字在对话内整理。ready 可直接使用。needs_init 表示没有主库，说明将在本机创建私人资料库，用户明确同意后用 initialize。legacy 表示发现旧资料，说明将创建升级副本，保留原库且不会管理旧图，获得单独授权后才用 upgrade-copy。两种操作均需按调用表通过标准输入传确认参数，执行后重新探测。初始化不授权截图，也不设置提醒。固定提醒无需探测。
-2. 每次执行使用 `bash "<本技能目录>/scripts/run.sh" 操作名`。有参数时用空格分隔操作名和单独的 `-` 参数，例如 `bash scripts/run.sh search_messages -`，将规范 JSON 对象通过标准输入传入。不得把用户文字拼进 shell，禁止传数据库路径、程序、网址、Agent 身份或口令。按真实返回的 ok、data 和 error 处理。
+1. 已内置服务，无需安装其他技能。首次访问按上面的入口探测并恢复环境。ready 可直接使用。needs_init 表示没有主库，说明将在本机创建私人资料库，用户明确同意后用 initialize。legacy 表示发现旧资料，说明将创建升级副本，保留原库且不会管理旧图，获得单独授权后才用 upgrade-copy。两种操作均需按调用表通过标准输入传确认参数，执行后重新探测。初始化不授权截图，也不设置提醒。固定提醒无需探测。
+2. 每次执行使用已验证的同包入口。有参数时用空格分隔操作名和单独的 `-` 参数，例如 `bash scripts/run.sh search_messages -`，将规范 JSON 对象通过标准输入传入。不得把用户文字拼进 shell，禁止传数据库路径、程序、网址、Agent 身份或口令。按真实返回的 ok、data 和 error 处理。
 3. 已有绑定冲突或版本不匹配，保留现场，说明本机服务未连接并建议在对话中检查绑定。禁止自行降级、另起旧服务、切到独立空库、静默下载或导入数据。权限不足时只说明缺少的系统授权。
 4. 变更前核对目标和授权。由专家填入内部确认字段，成功后回读目标状态。版本冲突时刷新，不在新对象上自动重放。不要向用户回显后台标识、完整路径、原始日志或其他联系人资料。
 
 ## 调用示例和排错
 
-在本技能目录执行。过去一小时内容直接用 `bash scripts/run.sh recent_captures`。仅核对数量时用下面第一条。示例均为固定输入，实际参数须安全序列化后从标准输入传入。
+以下为 macOS 示例，Windows 按上文替换入口。过去一小时采集片段可用 `bash scripts/run.sh recent_captures`。仅核对数量时用下面第一条。示例均为固定输入，实际参数须安全序列化后从标准输入传入。
 
 ```bash
 printf '%s' '{"summary_only":true}' | bash scripts/run.sh recent_captures -
@@ -30,7 +47,7 @@ UNKNOWN_OPERATION 或 INVALID_ARGUMENT 先查命令与参数，只读查询可�
 
 ## 打开人脉工作台
 
-当用户说“打开人脉工作台”“人脉看板”“打开 CRM”时，优先在当前 WorkBuddy 会话右侧展示本机的只读工作台。通过本专家 wsa-runtime 技能目录的 `bash scripts/run.sh open_workbench` 无参调用。未就绪先按初始化约定处理。
+当用户说“打开人脉工作台”“人脉看板”“打开 CRM”时，优先在当前 WorkBuddy 会话右侧展示本机的只读工作台。按本机已验证的运行入口无参调用 open_workbench。未就绪先按初始化约定处理。
 
 成功后只使用本次 data.url（必须是 http://127.0.0.1:数字端口/contacts），使用 WorkBuddy 内置浏览器在右侧面板打开。不要用系统浏览器、shell open、外部网站或发布功能。不要把页面的联系人、聊天或待办抄进回复。看到加载结果才说已打开。若宿主未提供内置浏览器控制，给出可点击的本机链接“打开人脉工作台”，提醒在 WorkBuddy 右侧浏览器打开。不要在会话里替用户启用浏览器权限。
 

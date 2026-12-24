@@ -1,6 +1,28 @@
 # 统一服务操作表
 
-仅供专家内部调用。固定脚本为本技能目录的 scripts/run.sh。返回 ok=true 才能引用 data；出错说明未完成。所有编号均由工具返回并在对话内维护，用户不需要输入。仅提醒时用 get_reminder，不探测或读取资料。不要尝试改绑数据库、path、agent 或模型地址。
+仅供专家内部调用。正式入口为随包 scripts/bridge.py，run.sh 和 run.ps1 为可选包装。Windows 优先用宿主 Python 直接运行 bridge.py，不依赖脚本执行策略。返回 ok=true 才能引用 data；出错说明未完成。所有编号均由工具返回并在对话内维护，用户不需要输入。仅提醒时用 get_reminder，不探测或读取资料。不要尝试改绑数据库、path、agent 或模型地址。
+
+## 运行入口与环境恢复
+
+先定位本专家内 wsa-runtime 的 scripts 目录。下列入口都调用随包 bridge.py，操作白名单、授权和资料库绑定完全相同。由专家执行，用户不需要敲命令。
+
+1. Windows 首选 WorkBuddy 托管的 Python 解释器，直接执行 `"<解释器绝对路径>" -I -B -S -X utf8 "<scripts绝对路径>/bridge.py" probe`。这是正式入口，不依赖 Bash 或 PowerShell 脚本。使用 PowerShell 交互命令时在带引号的解释器路径前添加调用运算符 &。系统允许时也可用 run.ps1。macOS 首选 `bash "<scripts绝对路径>/run.sh" probe`。
+2. 遇到 PYTHON_REQUIRED、缺少 Bash 或 PowerShell 执行策略限制，不修改执行策略。优先检查宿主提供的 Python 和当前虚拟环境，再查 PATH 中的 python3、python 或 Windows 的 py -3。对可信候选运行 `-I -B -S -X utf8 -c "import sys,sqlite3; print(sys.version_info[:2],sys.executable)"`。确认版本 ≥3.11 后使用返回的解释器绝对路径直接调用同包 bridge.py，或为当前进程设置 WSA_PYTHON 再启动包装脚本。不要运行工作区内来历不明的解释器。
+3. 没有合格解释器时说明缺失项并征得安装许可。优先用宿主的运行环境管理功能配置 Python 3.11+。若本机已有 uv，可在获准后执行 `uv python install 3.12` 与 `uv python find 3.12`，用找到的解释器重做探测。无需 pip 安装业务依赖。宿主不允许安装时如实说明，仍可整理用户提供的文本。禁止擅改系统安全设置或换库。
+4. 后续使用同一入口，将 probe 替换为操作名。带参数时在操作名后加独立参数 `-`，将 UTF-8 JSON 对象送入标准输入。建议用宿主进程工具的参数数组与 stdin，不拼接用户输入。写入回执不明确时先查状态，不重复执行。
+
+## 采集设置与结果核实
+
+- probe 确认绑定后查 watch_status。只有 macOS 支持实时前台截图。Windows 的 capture_supported=false、policy_only=true 表示可读取本机记录、保存本机策略，没有实时采集进程。不会同步或远程控制另一台 Mac。可用文字录入、查询本机既有记录，或在授权后预览资料卡截图。未运行的 OCR、权限检查、资料完整性检查只写“未验证”。
+- 先读后改，明确授权后才执行。更改保留期先调用 retention_preview。watch_config 只传用户指定的字段，watch_pause 的 minutes=120 表示暂停两小时，watch_resume 清除暂停策略。每次写入后再查 watch_status，分别报告时段 hours、间隔 interval_seconds（秒）、原图保留 retention_days（天，0 为关闭自动清理）、paused 和 resume_at（本地时间）。按“已核实、已保存、未执行或未知”分列。Windows 只能说策略已保存，不能声称已启动、暂停了真实进程或正在清理图片。
+- last_capture 是本次服务成功处理时间，last_stored_at 是当前库最近可见的采集入库时间，均非聊天发送时间。缺失、空值或失败就写“未知/无可核实记录”。需要内容时按授权查询 recent_captures 或 recent_messages，只有与目标时间匹配才引用。last_result 和 last_filter_reason 只能说明最近一次结果，不能用一小时零记录断定空库、授权失败或 OCR 故障。用户要求文件时按指定路径和格式写入并核对，未经允许不导出私人正文。
+
+同时要求今日简报和承诺时，依次执行 get_daily_brief 与 list_commitments，分别报告成功与失败。严格保留简报 items 的原顺序和本轮 key 映射，不按承诺排序。用户明确把首项延至明天时，只把本轮 items[0].key 传给 record_brief_feedback，action=tomorrow，核对返回的 key、action、resume_on。没有该项、引用过期或指代不清时不写入。推迟提醒不改承诺期限、不调用 update_commitment、不声称办完。
+
+已获准设置时，分两次调用，下列 JSON 分别通过标准输入发送。每步单独回读，未获授权的步骤跳过。
+
+- watch_config - 传 `{"confirmed":true,"confirmation_text":"watch config","hours":"09:00-22:00","retention_days":14}`
+- watch_pause - 传 `{"confirmed":true,"confirmation_text":"watch pause","minutes":120}`
 
 ## 只读
 
@@ -48,7 +70,7 @@
 | update_handoff | change relationship handoff | job_id、revision、action 仅 return、accept 或 cancel。accept 只存入人工草稿箱 |
 | update_draft | update outreach draft | draft_id、action 为 edit、approve 或 dismiss，仅 edit 附加 draft_text。没有代发功能 |
 
-仅在用户已明确要求设置为 10 秒时，示例调用为
+仅在用户已明确要求设置为 10 秒时，macOS 包装脚本示例为
 ```bash
 printf '%s' '{"confirmed":true,"confirmation_text":"watch config","interval_seconds":10}' | bash scripts/run.sh watch_config -
 bash scripts/run.sh watch_status
@@ -82,7 +104,7 @@ bash scripts/run.sh watch_status
 
 ## 打开人脉工作台
 
-当用户说“打开人脉工作台”“人脉看板”“打开 CRM”时，优先在当前 WorkBuddy 会话右侧展示本机的只读工作台。通过本专家 wsa-runtime 技能目录的 `bash scripts/run.sh open_workbench` 无参调用。未就绪先按初始化约定处理。
+当用户说“打开人脉工作台”“人脉看板”“打开 CRM”时，优先在当前 WorkBuddy 会话右侧展示本机的只读工作台。按本机已验证的运行入口无参调用 open_workbench。未就绪先按初始化约定处理。
 
 成功后只使用本次 data.url（必须是 http://127.0.0.1:数字端口/contacts），使用 WorkBuddy 内置浏览器在右侧面板打开。不要用系统浏览器、shell open、外部网站或发布功能。不要把页面的联系人、聊天或待办抄进回复。看到加载结果才说已打开。若宿主未提供内置浏览器控制，给出可点击的本机链接“打开人脉工作台”，提醒在 WorkBuddy 右侧浏览器打开。不要在会话里替用户启用浏览器权限。
 

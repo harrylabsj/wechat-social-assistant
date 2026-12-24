@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 READ = {
     "open_workbench",
     "query_crm", "get_contact_profile", "list_crm_suggestions", "preview_crm_changes",
@@ -185,7 +185,8 @@ def handle(argv):
                 caps = _crm22.capabilities(c)
         return {"install_state":state,"version":VERSION,"schema":schema,
                 "capabilities":caps,"channel":"workbuddy","shared_database":state=="ready" and db.parent.name!="workbuddy",
-                "capture_supported":sys.platform=="darwin"}
+                "capture_supported":sys.platform=="darwin",
+                "policy_supported":True, "platform":sys.platform}
     if state != "ready":
         raise BindingError("尚未初始化，请先检查资料状态。")
     if name == "open_workbench":
@@ -193,8 +194,14 @@ def handle(argv):
             raise ValueError("工作台按本机绑定打开，不接收参数。")
         import desk
         return desk.launch(db)
-    if sys.platform != "darwin" and (name.startswith("watch_") or name=="retention_preview"):
-        raise ValueError("本平台仅支持文字资料整理。")
+    if sys.platform != "darwin" and name == "retention_preview":
+        if data:
+            raise ValueError("仅允许预览当前清理策略。")
+        return {"days": workbuddy.call(db, "watch_status", {})["retention_days"],
+                "policy_only": True, "eligible": None, "bytes": None, "removed": 0,
+                "note": "本机不运行自动截图清理，无法核实待清理数量。"}
+    if sys.platform != "darwin" and name in ("watch_start", "watch_stop"):
+        raise UnsupportedOperation("本机不支持前台采集进程。可查 watch_status、保存本机策略或整理用户提供的文字。")
     if name == "update_handoff":
         visible = handle(["list_handoffs"])["items"]
         if not any(job["id"] == data.get("job_id") for job in visible):
@@ -242,6 +249,11 @@ def respond(argv):
 
 
 if __name__ == "__main__":
+    # The direct host-Python entry and the shell wrappers use the same protocol.
+    os.environ["WSA_INTERACTION_MODE"] = "workbuddy"
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     runtime = Path(__file__).resolve().parent / "runtime"
     if sys.version_info < (3, 11) or not (runtime/"wsa/__init__.py").is_file():
         response = {"ok": False, "code": "RUNTIME_MISSING", "error": "请检查 Python 3.11+ 和专家包完整性。"}
