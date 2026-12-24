@@ -10,8 +10,12 @@ from unittest.mock import patch
 from wsa.connectors import TextCapture
 from wsa.observations import OCRObservation
 from wsa.ocr import (
+    CaptureError,
     CropRegion,
     FrontmostAppStatus,
+    NoVisibleWindowError,
+    ScreenPermissionError,
+    WindowSwitchedError,
     capture_screenshot,
     frontmost_app_name,
     frontmost_app_status,
@@ -180,6 +184,49 @@ class FrontmostAppTests(unittest.TestCase):
         region = resolve_crop_region(Path("/tmp/example.png"), crop_preset="wechat-chat")
 
         self.assertEqual(CropRegion(x=540, y=70, width=2460, height=1770), region)
+
+
+    @patch("wsa.ocr.platform.system", return_value="Darwin")
+    @patch("wsa.ocr.ensure_frontmost_window_helper", return_value=Path("/tmp/frontmost_window"))
+    @patch("wsa.ocr.subprocess.run")
+    def test_frontmost_window_id_classifies_no_visible_window_and_switch(self, run, helper, system):
+        run.return_value = subprocess.CompletedProcess(
+            ["/tmp/frontmost_window"], 2, "", "frontmost application has no visible window\n"
+        )
+        with self.assertRaises(NoVisibleWindowError) as ctx:
+            frontmost_window_id()
+        self.assertEqual(ctx.exception.stage, "window_lookup")
+        self.assertEqual(ctx.exception.code, "no_visible_window")
+
+        run.return_value = subprocess.CompletedProcess(
+            ["/tmp/frontmost_window"], 3, "", "请切换到微信聊天窗口，再开始采集。\n"
+        )
+        with self.assertRaises(WindowSwitchedError) as ctx:
+            frontmost_window_id()
+        self.assertEqual(ctx.exception.stage, "window_lookup")
+        self.assertEqual(ctx.exception.code, "window_switched")
+
+    @patch("wsa.ocr.frontmost_window_id")
+    @patch("wsa.connectors.capture_connector")
+    def test_capture_screenshot_distinguishes_mid_capture_window_loss_from_real_error(self, connector_fn, window_id):
+        connector = connector_fn.return_value
+        connector.capture.side_effect = CaptureError("screencapture failed", stage="capture", code="screencapture_failed")
+        window_id.side_effect = [42, NoVisibleWindowError()]
+        with self.assertRaises(NoVisibleWindowError):
+            capture_screenshot(Path("/tmp/out.png"), mode="window", window_id=42)
+
+        window_id.side_effect = [42, 42]
+        with self.assertRaises(CaptureError) as ctx:
+            capture_screenshot(Path("/tmp/out.png"), mode="window", window_id=42)
+        self.assertNotIsInstance(ctx.exception, (NoVisibleWindowError, WindowSwitchedError))
+        self.assertEqual(ctx.exception.stage, "capture")
+
+        connector.capture.side_effect = ScreenPermissionError()
+        window_id.side_effect = [42]
+        with self.assertRaises(ScreenPermissionError) as ctx:
+            capture_screenshot(Path("/tmp/out.png"), mode="window", window_id=42)
+        self.assertEqual(ctx.exception.stage, "permission")
+        self.assertEqual(ctx.exception.code, "screen_permission_denied")
 
 
 if __name__ == "__main__":

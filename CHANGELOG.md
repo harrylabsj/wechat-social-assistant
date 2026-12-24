@@ -2,6 +2,14 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## v2.2.4 - 2026-12-24
+
+- 修复微信在前台但无可见窗口（关闭或最小化主窗口）以及采集中途窗口切换被误报为 `CaptureError` 的问题：改为记录 `no_visible_window` / `window_switched` 正常跳过，无可见窗口时暂停截图并在窗口恢复后自动继续。
+- 细化采集异常分类（`NoVisibleWindowError`、`WindowSwitchedError`、`ScreenPermissionError`），将正常跳过与真实采集/权限/OCR 异常分开统计。
+- 在服务状态与日志中记录真实异常的失败阶段（`last_error_stage`）、脱敏原因（`last_error_reason`）、发生时间（`last_error_at`）、连续异常次数（`consecutive_errors`）、退避截止时间（`backoff_until`）与恢复时间（`recovered_at`）。
+- 连续真实异常启用指数退避重试（上限 300 秒），并在恢复或配置变更后自动重置。
+- 后台服务与 WorkBuddy 社交人脉助手统一升至 2.2.4，继续使用 schema 9。
+
 ## v2.2.2 - 2026-12-24
 
 - 优化长时间静止窗口、短暂漏识别和滚动时的消息去重，保留同屏的多次真实发言。

@@ -22,7 +22,17 @@ from threading import Thread
 from . import proactive, retention, frame_archive
 from .watch_menu import WatchMenu
 from .autostart import LABEL, _job, _read_job
-from .ocr import CaptureError, capture_screenshot, frontmost_app_status, frontmost_window_id, recognize_crop, direct_ocr as ocr_image
+from .ocr import (
+    CaptureError,
+    NoVisibleWindowError,
+    ScreenPermissionError,
+    WindowSwitchedError,
+    capture_screenshot,
+    frontmost_app_status,
+    frontmost_window_id,
+    recognize_crop,
+    direct_ocr as ocr_image,
+)
 from .settings import MIN_WATCH_INTERVAL_SECONDS, load_settings
 from .status import _registered, _watch_file
 from .store import EmptyCaptureError, ingest_capture, now_iso
@@ -46,6 +56,57 @@ OPTIONS = {
 }
 
 WECHAT_APPS = ("WeChat", "微信")
+MAX_ERROR_BACKOFF_SECONDS = 300
+
+
+def _sanitize_token(value: str | None, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (value or "").strip()).strip("_")
+    return cleaned[:64] or fallback
+
+
+def _classify_error(exc: BaseException, *, default_stage: str = "capture") -> tuple[str, str]:
+    if isinstance(exc, CaptureError):
+        stage = _sanitize_token(exc.stage, default_stage)
+        reason = _sanitize_token(exc.code, type(exc).__name__)
+        return stage, reason
+    if isinstance(exc, sqlite3.Error):
+        return "storage", _sanitize_token(type(exc).__name__, "sqlite_error")
+    if isinstance(exc, EmptyCaptureError):
+        return "ocr", "empty_capture"
+    return _sanitize_token(default_stage, "capture"), _sanitize_token(type(exc).__name__, "error")
+
+
+def _error_backoff_seconds(interval_seconds: int, consecutive_errors: int) -> int:
+    base = max(int(interval_seconds), 5)
+    shift = min(max(int(consecutive_errors) - 1, 0), 6)
+    return min(MAX_ERROR_BACKOFF_SECONDS, base * (2 ** shift))
+
+
+def _record_error(db, info, log, exc, *, stage: str, log_action: str = "error", backoff_seconds: int | None = None):
+    err_stage, err_reason = _classify_error(exc, default_stage=stage)
+    info["errors"] += 1
+    info["consecutive_errors"] = int(info.get("consecutive_errors", 0)) + 1
+    info["last_result"] = type(exc).__name__
+    info["last_error_stage"] = err_stage
+    info["last_error_reason"] = err_reason
+    info["last_error_at"] = now_iso()
+    if backoff_seconds is not None:
+        info["backoff_until"] = datetime.fromtimestamp(time.time() + backoff_seconds).astimezone().isoformat(timespec="seconds")
+    _write(db, "service", info)
+    extra = f" backoff={backoff_seconds}s" if backoff_seconds is not None else ""
+    log(log_action, f"{type(exc).__name__} stage={err_stage} reason={err_reason} consecutive={info['consecutive_errors']}{extra}")
+
+
+def _mark_recovered(db, info, log):
+    prev_errors = int(info.get("consecutive_errors", 0))
+    if prev_errors <= 0:
+        return
+    prev_stage = info.get("last_error_stage") or "unknown"
+    info["consecutive_errors"] = 0
+    info["backoff_until"] = None
+    info["recovered_at"] = now_iso()
+    _write(db, "service", info)
+    log("recovered", f"after={prev_errors} stage={prev_stage}")
 
 
 def frame_decision(*, app_name="WeChat", is_locked=False, keep_images=True,
@@ -233,7 +294,9 @@ def status(db):
             **{k: policy[k] for k in OPTIONS},
             **{k: info[k] for k in ("pid", "started", "inserted", "duplicates", "unchanged", "filtered",
                                      "saved_frames", "last_saved_at", "ocr_pending",
-                                     "errors", "last_filter_reason", "last_filter_at", "skip_reasons") if k in info}}
+                                     "errors", "consecutive_errors", "last_error_stage", "last_error_reason",
+                                     "last_error_at", "recovered_at", "backoff_until",
+                                     "last_filter_reason", "last_filter_at", "skip_reasons") if k in info}}
 
 
 def _start(db):
@@ -314,12 +377,22 @@ def _frame(db, session, policy, previous):
     """Text-only processing does not persist even a transient PNG."""
     if policy["keep_images"]:
         raise ValueError("留图模式应先保存再识别")
-    window = frontmost_window_id()
+    try:
+        window = frontmost_window_id()
+    except NoVisibleWindowError:
+        return "filtered:no_visible_window", None
+    except WindowSwitchedError:
+        return "filtered:window_switched", None
     if not _allowed(db, session, policy):
         return "cancelled", None
     with tempfile.TemporaryDirectory(prefix="wsa-frame-") as folder:
         frame = Path(folder) / "frame.png"
-        capture_screenshot(frame, mode="window", backend="auto", window_id=window)
+        try:
+            capture_screenshot(frame, mode="window", backend="auto", window_id=window)
+        except NoVisibleWindowError:
+            return "filtered:no_visible_window", None
+        except WindowSwitchedError:
+            return "filtered:window_switched", None
         with frame.open("rb") as handle:
             fingerprint = (window, hashlib.file_digest(handle, "sha256").digest())
         if fingerprint == previous:
@@ -332,7 +405,11 @@ def _frame(db, session, policy, previous):
             reason = reasons[0] if reasons else "unknown"
             # Retry unreadable screens on the next tick, even if the PNG is unchanged.
             return "filtered:" + reason, fingerprint if reason in ("group","system") else None
-        if frontmost_window_id() != window or not _allowed(db, session, policy):
+        try:
+            same_window = frontmost_window_id() == window
+        except (NoVisibleWindowError, WindowSwitchedError):
+            same_window = False
+        if not same_window or not _allowed(db, session, policy):
             return "cancelled", None
         result = ingest_capture(db, raw_text=str(text), layout_frame=frame, observations=getattr(text, "observations", None),
                                 source="workbuddy-watch", interaction_at=None,
@@ -344,12 +421,28 @@ def _save_window(db, session, policy):
     """Archive every authorized foreground sample, independently of the OCR queue."""
     if not policy["keep_images"] or not _allowed(db, session, policy):
         return None
-    window = frontmost_window_id()
+    try:
+        window = frontmost_window_id()
+    except NoVisibleWindowError:
+        return "filtered:no_visible_window"
+    except WindowSwitchedError:
+        return "filtered:window_switched"
     with tempfile.TemporaryDirectory(prefix="wsa-frame-") as folder:
         frame = Path(folder) / "frame.png"
         at = datetime.now().astimezone()
-        capture_screenshot(frame, mode="window", backend="auto", window_id=window)
-        if frontmost_window_id() != window or not _allowed(db, session, policy):
+        try:
+            capture_screenshot(frame, mode="window", backend="auto", window_id=window)
+        except NoVisibleWindowError:
+            return "filtered:no_visible_window"
+        except WindowSwitchedError:
+            return "filtered:window_switched"
+        if not _allowed(db, session, policy):
+            return None
+        try:
+            current_window = frontmost_window_id()
+        except (NoVisibleWindowError, WindowSwitchedError):
+            return None
+        if current_window != window:
             return None
         header = None
         if not policy["save_full_window"]:
@@ -418,11 +511,12 @@ def run(db, log):
     """Caller owns the same exclusive watch_registration as the interactive CLI."""
     db = Path(db).resolve()
     info = dict(pid=os.getpid(), session=secrets.token_hex(16), started=now_iso(),
-                saved_frames=0, ocr_pending=0, inserted=0, duplicates=0, unchanged=0, filtered=0, errors=0,
-                skip_reasons={}, last_result="starting")
+                saved_frames=0, ocr_pending=0, inserted=0, duplicates=0, unchanged=0, filtered=0,
+                errors=0, consecutive_errors=0, skip_reasons={}, last_result="starting")
     previous = None
     last_skip_report = 0.0
     last_check = last_frame = float("-inf")
+    backoff_until = 0.0
     policy = _policy(db)
 
     in_workbuddy = os.environ.get("WSA_INTERACTION_MODE","workbuddy") == "workbuddy"
@@ -454,12 +548,12 @@ def run(db, log):
                 job = jobs.popleft()
                 info["ocr_pending"] = len(jobs)
                 try:
-                    _report(db, info, log, job.result())
+                    outcome = job.result()
+                    if info.get("last_error_stage") == "ocr":
+                        _mark_recovered(db, info, log)
+                    _report(db, info, log, outcome)
                 except Exception as exc:
-                    info["errors"] += 1
-                    info["last_result"] = type(exc).__name__
-                    _write(db, "service", info)
-                    log("ocr_error", type(exc).__name__)
+                    _record_error(db, info, log, exc, stage="ocr", log_action="ocr_error")
             cleanup.tick()
             phase = _phase(current, datetime.now())
             if reminder is not None:
@@ -470,10 +564,14 @@ def run(db, log):
             if _capture_changed(current, policy) or phase != "running":
                 previous = None
                 last_check = last_frame = float("-inf")
+                backoff_until = 0.0
+                if info.get("backoff_until") is not None:
+                    info["backoff_until"] = None
+                    _write(db, "service", info)
             policy = current
             due = now - last_frame >= policy["interval_seconds"]
             deadline_reached = due and last_frame + policy["interval_seconds"] > last_check
-            if phase == "running" and (now - last_check >= 3 or deadline_reached):
+            if phase == "running" and now >= backoff_until and (now - last_check >= 3 or deadline_reached):
                 last_check = now
                 try:
                     app_name = frontmost_app_status().name
@@ -488,8 +586,11 @@ def run(db, log):
                         if policy["keep_images"]:
                             saved = _save_window(db, info["session"], policy)
                             if isinstance(saved, str):
+                                if saved not in {"filtered:no_visible_window", "filtered:window_switched"}:
+                                    _mark_recovered(db, info, log)
                                 _report(db, info, log, saved)
                             elif saved:
+                                _mark_recovered(db, info, log)
                                 info["saved_frames"] += 1
                                 info["last_saved_at"] = saved[2]
                                 jobs.append(pool.submit(_recognize_saved, db, info["session"], policy, saved))
@@ -498,14 +599,17 @@ def run(db, log):
                                 log("snapshot", "saved")
                         else:
                             result, previous = _frame(db, info["session"], policy, previous)
+                            if result not in {"filtered:no_visible_window", "filtered:window_switched", "cancelled"}:
+                                _mark_recovered(db, info, log)
                             _report(db, info, log, result)
                 except (CaptureError, EmptyCaptureError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                     previous = None
-                    info["errors"] += 1
-                    info["last_result"] = type(exc).__name__
-                    _write(db, "service", info)
-                    log("error", type(exc).__name__)
-            delay = last_frame + policy["interval_seconds"] - time.monotonic()
+                    consecutive = int(info.get("consecutive_errors", 0)) + 1
+                    backoff = _error_backoff_seconds(policy["interval_seconds"], consecutive)
+                    backoff_until = now + backoff
+                    _record_error(db, info, log, exc, stage="capture", backoff_seconds=backoff)
+            next_wake = max(last_frame + policy["interval_seconds"], backoff_until)
+            delay = next_wake - time.monotonic()
             time.sleep(min(.5, delay) if delay > 0 else .5)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)

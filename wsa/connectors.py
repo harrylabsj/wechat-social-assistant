@@ -124,16 +124,18 @@ class MacOSWindowCaptureConnector:
     name = "macos-window-capture"
 
     def capture(self, request: CaptureRequest) -> Path:
+        from .ocr import ScreenPermissionError, _capture_screenshot_legacy
+
         if request.backend in {"auto", "screencapturekit"}:
             kit = MacOSScreenCaptureKitConnector()
             if request.backend == "screencapturekit" or kit.status().available:
                 try:
                     return kit.capture(request)
+                except ScreenPermissionError:
+                    raise
                 except RuntimeError:
                     if request.backend == "screencapturekit":
                         raise
-
-        from .ocr import _capture_screenshot_legacy
 
         return _capture_screenshot_legacy(
             request.output_path,
@@ -179,7 +181,11 @@ class MacOSScreenCaptureKitConnector:
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"ScreenCaptureKit unavailable: {exc}") from exc
         if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or "ScreenCaptureKit capture failed")
+            detail = result.stderr.strip() or "ScreenCaptureKit capture failed"
+            if result.returncode == 2 or "permission" in detail.lower():
+                from .ocr import ScreenPermissionError
+                raise ScreenPermissionError(detail, stage="permission")
+            raise RuntimeError(detail)
         path = secure_file(Path(request.output_path))
         if not path.exists() or path.stat().st_size == 0:
             raise RuntimeError("ScreenCaptureKit returned no image")

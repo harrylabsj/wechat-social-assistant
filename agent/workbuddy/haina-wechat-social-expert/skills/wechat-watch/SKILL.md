@@ -28,7 +28,7 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 
 ### 采集诊断
 
-用 watch_status 查看 last_result、last_filter_reason 与 last_filter_at。group 表示明确群聊，system 表示系统界面。empty_header（未定位右侧会话区或标题为空）、missing_divider、missing_title、weak_title、missing_search、ambiguous_title、ambiguous_marker、no_wide_match、conflicting_title 为标题证据不足，empty_body 为正文识别为空。证据不足会在下一个采集周期重试。原因仅对应最后一次过滤，结合时间报告。unchanged 仅表示画面相同，不能当成已入库。不得推测缺少权限、关闭群聊过滤或直接读取原图。
+用 watch_status 查看 last_result、last_filter_reason 与 last_filter_at。background_app（微信不在前台）、screen_locked（系统锁屏）、no_visible_window（微信在前台但无可见窗口，窗口恢复后自动继续）与 window_switched（采集期间窗口切换）均属于正常跳过，不计入 errors。group 表示明确群聊，system 表示系统界面。empty_header（未定位右侧会话区或标题为空）、missing_divider、missing_title、weak_title、missing_search、ambiguous_title、ambiguous_marker、no_wide_match、conflicting_title 为标题证据不足，empty_body 为正文识别为空。证据不足会在下一个采集周期重试。真实异常会记录 last_error_stage、last_error_reason、last_error_at、consecutive_errors、backoff_until 与恢复时间 recovered_at，并对连续真实异常自动退避重试。原因仅对应最后一次过滤，结合时间报告。unchanged 仅表示画面相同，不能当成已入库。不得推测缺少权限、关闭群聊过滤或直接读取原图。
 
 ### 完整窗口定时存档
 

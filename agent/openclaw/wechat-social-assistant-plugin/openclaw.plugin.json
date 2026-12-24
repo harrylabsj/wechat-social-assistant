@@ -1,7 +1,7 @@
 {
   "id": "wechat-social-assistant",
   "name": "WeChat Social Assistant",
-  "version": "2.2.2",
+  "version": "2.2.4",
   "description": "OpenClaw native bridge to the local-first WeChat Social Assistant MCP server.",
   "skills": [
     "./skills"

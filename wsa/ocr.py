@@ -53,7 +53,25 @@ SWIFT_COMPILE_TIMEOUT_SECONDS = 120
 
 
 class CaptureError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, stage: str | None = None, code: str | None = None):
+        super().__init__(message)
+        self.stage = stage
+        self.code = code
+
+
+class NoVisibleWindowError(CaptureError):
+    def __init__(self, message: str = "frontmost application has no visible window", *, stage: str = "window_lookup"):
+        super().__init__(message, stage=stage, code="no_visible_window")
+
+
+class WindowSwitchedError(CaptureError):
+    def __init__(self, message: str = "目标窗口已切换，已停止采集。", *, stage: str = "capture"):
+        super().__init__(message, stage=stage, code="window_switched")
+
+
+class ScreenPermissionError(CaptureError):
+    def __init__(self, message: str = "Screen Recording permission not granted", *, stage: str = "permission"):
+        super().__init__(message, stage=stage, code="screen_permission_denied")
 
 
 def _run(args: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
@@ -66,7 +84,7 @@ def _run(args: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(args, text=True, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise CaptureError(f"{' '.join(args[:2])} timed out after {timeout}s") from exc
+        raise CaptureError(f"{' '.join(args[:2])} timed out after {timeout}s", stage="helper", code="timeout") from exc
 
 
 class OCRText(str):
@@ -110,22 +128,41 @@ def capture_screenshot(
     if mode == "window":
         current = frontmost_window_id(allowed_apps)
         if window_id is not None and current != window_id:
-            raise CaptureError("目标窗口已切换，已停止采集。")
+            raise WindowSwitchedError("目标窗口已切换，已停止采集。", stage="capture")
         window_id = current
-    captured = capture_connector(mode).capture(
-        CaptureRequest(
-            output_path=Path(output_path),
-            mode=mode,
-            crop=crop,
-            crop_preset=crop_preset,
-            backend=backend,
-            window_id=window_id,
+    try:
+        captured = capture_connector(mode).capture(
+            CaptureRequest(
+                output_path=Path(output_path),
+                mode=mode,
+                crop=crop,
+                crop_preset=crop_preset,
+                backend=backend,
+                window_id=window_id,
+            )
         )
-    )
+    except (NoVisibleWindowError, WindowSwitchedError, ScreenPermissionError):
+        raise
+    except RuntimeError as exc:
+        if mode == "window":
+            try:
+                after = frontmost_window_id(allowed_apps)
+            except (NoVisibleWindowError, WindowSwitchedError):
+                raise
+            except CaptureError:
+                pass
+            else:
+                if window_id is not None and after != window_id:
+                    raise WindowSwitchedError("窗口已切换，已停止采集。", stage="capture") from exc
+        if isinstance(exc, CaptureError):
+            if exc.stage is None:
+                exc.stage = "capture"
+            raise
+        raise CaptureError(str(exc), stage="capture", code="capture_failed") from exc
     if mode == "window":
         try:
             if frontmost_window_id(allowed_apps) != window_id:
-                raise CaptureError("窗口已切换，已丢弃此次采集。")
+                raise WindowSwitchedError("窗口已切换，已丢弃此次采集。", stage="capture")
         except CaptureError:
             captured.unlink(missing_ok=True)
             raise
@@ -187,7 +224,11 @@ def _capture_screenshot_legacy(
     args.append(str(path))
     result = _run(args, timeout=SCREENSHOT_TIMEOUT_SECONDS)
     if result.returncode != 0:
-        raise CaptureError(result.stderr.strip() or "screencapture failed")
+        detail = result.stderr.strip() or "screencapture failed"
+        lowered = detail.lower()
+        if "permission" in lowered or "not authorized" in lowered or "denied" in lowered:
+            raise ScreenPermissionError(detail, stage="permission")
+        raise CaptureError(detail, stage="capture", code="screencapture_failed")
     region = resolve_crop_region(path, crop=crop, crop_preset=crop_preset)
     if region:
         crop_image(path, region)
@@ -306,20 +347,26 @@ def _compile_swift(source: Path, binary: Path) -> Path:
 
 def frontmost_window_id(allowed_apps: tuple[str, ...] = ()) -> int:
     if platform.system() != "Darwin":
-        raise CaptureError("window capture currently supports macOS only.")
+        raise CaptureError("window capture currently supports macOS only.", stage="window_lookup", code="unsupported_platform")
     try:
         binary = ensure_frontmost_window_helper()
     except Exception as exc:
-        raise CaptureError(f"frontmost window helper unavailable: {exc}") from exc
+        raise CaptureError(f"frontmost window helper unavailable: {exc}", stage="window_lookup", code="helper_unavailable") from exc
     result = _run([str(binary), *allowed_apps], timeout=HELPER_TIMEOUT_SECONDS)
     if result.returncode != 0:
-        raise CaptureError(result.stderr.strip() or "frontmost window lookup failed")
+        detail = result.stderr.strip() or "frontmost window lookup failed"
+        lowered = detail.lower()
+        if result.returncode == 2 or "no visible window" in lowered:
+            raise NoVisibleWindowError(detail, stage="window_lookup")
+        if result.returncode == 3 or "请切换到微信" in detail:
+            raise WindowSwitchedError(detail, stage="window_lookup")
+        raise CaptureError(detail, stage="window_lookup", code="window_lookup_failed")
     try:
         window_id = int(result.stdout.strip())
     except ValueError as exc:
-        raise CaptureError("frontmost window helper returned an invalid window id") from exc
+        raise CaptureError("frontmost window helper returned an invalid window id", stage="window_lookup", code="invalid_window_id") from exc
     if window_id <= 0:
-        raise CaptureError("frontmost window helper returned an invalid window id")
+        raise CaptureError("frontmost window helper returned an invalid window id", stage="window_lookup", code="invalid_window_id")
     return window_id
 
 
@@ -493,7 +540,7 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
     def scan(*args):
         result = _run([str(binary), str(image_path), *args], timeout=OCR_TIMEOUT_SECONDS)
         if result.returncode:
-            raise CaptureError("私聊区域识别失败")
+            raise CaptureError("私聊区域识别失败", stage="ocr", code="ocr_failed")
         return _parse_ocr_output(result.stdout)
 
     from dataclasses import replace
@@ -515,7 +562,7 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
         with Path(image_path).open("rb") as handle:
             width, height = struct.unpack(">II", handle.read(24)[16:])
         if abs(width-old_width*(1-x))>2 or not .68 <= height/old_height <= .87:
-            raise CaptureError("私聊截图裁剪尺寸异常")
+            raise CaptureError("私聊截图裁剪尺寸异常", stage="ocr", code="crop_mismatch")
         return title, search, x, height/old_height
     body = scan("body", str(x), "retain" if retain else "discard")
     visible = tuple(replace(r, source="vision-right-body") if panel else r for r in body

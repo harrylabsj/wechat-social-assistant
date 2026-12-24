@@ -44,6 +44,8 @@ from .enrichment import (
 from .feedback import FEEDBACK_ACTIONS, list_feedback, record_feedback, render_feedback_markdown
 from .ocr import (
     CaptureError,
+    NoVisibleWindowError,
+    WindowSwitchedError,
     accessibility_text_capture,
     capture_screenshot,
     frontmost_app_status,
@@ -3016,6 +3018,8 @@ def _run_watch(args: argparse.Namespace) -> int:
                     app_name=app_name,
                     state=log_state,
                 )
+            except (NoVisibleWindowError, WindowSwitchedError) as exc:
+                _safe_log_watch(args, "skip", f"{exc.code or 'window_unavailable'} via {status.method}", app_name=app_name, state=log_state)
             except (CaptureError, EmptyCaptureError) as exc:
                 _safe_log_watch(args, "error", str(exc), app_name=app_name, state=log_state)
             except Exception as exc:  # noqa: BLE001 - a watcher must outlive one bad cycle

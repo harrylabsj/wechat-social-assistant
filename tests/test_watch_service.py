@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch, Mock
 
 from wsa import cli, mcp_server, watch_service as service
+from wsa.ocr import CaptureError, NoVisibleWindowError, ScreenPermissionError, WindowSwitchedError
 from wsa.settings import save_watch_interval
 from wsa.store import connect
 
@@ -215,3 +216,103 @@ sys.exit(cli.main())
             finally:
                 self.call("watch_stop")
         self.assertFalse(self.db.exists())
+
+    def test_no_visible_window_and_window_switched_skip_without_errors(self):
+        self.call("watch_config", keep_images=True)
+        policy = service._policy(self.db)
+        with patch.object(service, "frontmost_window_id", side_effect=NoVisibleWindowError()), \
+                patch.object(service, "capture_screenshot") as cap:
+            self.assertEqual(service._save_window(self.db, "test", policy), "filtered:no_visible_window")
+            cap.assert_not_called()
+
+        with patch.object(service, "frontmost_window_id", side_effect=WindowSwitchedError()), \
+                patch.object(service, "capture_screenshot") as cap:
+            self.assertEqual(service._save_window(self.db, "test", policy), "filtered:window_switched")
+            cap.assert_not_called()
+
+        self.call("watch_config", keep_images=False)
+        policy = service._policy(self.db)
+        with patch.object(service, "frontmost_window_id", side_effect=NoVisibleWindowError()), \
+                patch.object(service, "capture_screenshot") as cap:
+            self.assertEqual(service._frame(self.db, "test", policy, None), ("filtered:no_visible_window", None))
+            cap.assert_not_called()
+
+    def test_run_pauses_capture_on_no_visible_window_and_resumes_when_visible(self):
+        self.call("watch_config", interval_seconds=5, keep_images=True)
+        log = Mock()
+        menu = Mock()
+        clock = {"t": 0.0}
+        saves = iter(["filtered:no_visible_window", (self.root / "f.png", None, "2026-12-24T18:00:00+08:00", None)])
+
+        def fake_sleep(_delay):
+            clock["t"] += 6.0
+            if clock["t"] >= 12.0:
+                raise KeyboardInterrupt
+
+        front = Mock()
+        front.name = "WeChat"
+        with patch.object(service, "WatchMenu", return_value=menu), \
+                patch.object(service, "frontmost_app_status", return_value=front), \
+                patch.object(service, "_save_window", side_effect=lambda *a: next(saves)), \
+                patch.object(service.time, "monotonic", side_effect=lambda: clock["t"]), \
+                patch.object(service.time, "sleep", side_effect=fake_sleep), \
+                patch.object(service, "_write") as write_mock:
+            with self.assertRaises(KeyboardInterrupt):
+                service.run(self.db, log)
+
+        snapshots = [call.args[2] for call in write_mock.call_args_list if call.args[1] == "service"]
+        final = snapshots[-1]
+        self.assertEqual(final["errors"], 0)
+        self.assertEqual(final["skip_reasons"].get("no_visible_window"), 1)
+        self.assertEqual(final["saved_frames"], 1)
+        self.assertNotIn(("error",), [c.args for c in menu.update.call_args_list])
+
+    def test_real_capture_error_backs_off_logs_stage_and_records_recovery(self):
+        self.call("watch_config", interval_seconds=5, keep_images=False)
+        log = Mock()
+        menu = Mock()
+        # Tick 1 (t=0): real error -> backoff=5s (backoff_until=5.0)
+        # Tick 2 (t=2): inside backoff -> _frame NOT called
+        # Tick 3 (t=6): after backoff -> _frame succeeds -> recovered_at recorded
+        clock = {"t": 0.0, "step": 0}
+        frame_calls = []
+
+        def fake_frame(*args):
+            frame_calls.append(len(frame_calls))
+            if len(frame_calls) == 1:
+                raise ScreenPermissionError("Screen Recording permission not granted")
+            return "inserted", ("win", b"hash")
+
+        def fake_sleep(_delay):
+            clock["step"] += 1
+            if clock["step"] == 1:
+                clock["t"] = 2.0
+            elif clock["step"] == 2:
+                clock["t"] = 6.0
+            else:
+                raise KeyboardInterrupt
+
+        front = Mock()
+        front.name = "WeChat"
+        with patch.object(service, "WatchMenu", return_value=menu), \
+                patch.object(service, "frontmost_app_status", return_value=front), \
+                patch.object(service, "_frame", side_effect=fake_frame), \
+                patch.object(service.time, "monotonic", side_effect=lambda: clock["t"]), \
+                patch.object(service.time, "sleep", side_effect=fake_sleep), \
+                patch.object(service, "_write") as write_mock:
+            with self.assertRaises(KeyboardInterrupt):
+                service.run(self.db, log)
+
+        self.assertEqual(len(frame_calls), 2)
+        snapshots = [call.args[2].copy() for call in write_mock.call_args_list if call.args[1] == "service"]
+        final = snapshots[-1]
+        self.assertEqual(final["errors"], 1)
+        self.assertEqual(final["consecutive_errors"], 0)
+        self.assertEqual(final["last_error_stage"], "permission")
+        self.assertEqual(final["last_error_reason"], "screen_permission_denied")
+        self.assertTrue(final["last_error_at"])
+        self.assertTrue(final["recovered_at"])
+        self.assertIsNone(final["backoff_until"])
+        log_events = [(c.args[0], c.args[1]) for c in log.call_args_list]
+        self.assertTrue(any(act == "error" and "stage=permission" in msg and "reason=screen_permission_denied" in msg and "backoff=5s" in msg for act, msg in log_events))
+        self.assertTrue(any(act == "recovered" and "after=1" in msg for act, msg in log_events))
