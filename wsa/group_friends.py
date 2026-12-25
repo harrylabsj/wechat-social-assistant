@@ -273,32 +273,32 @@ def extract_group_friend_messages(
             gap = (last_y - (r.bbox_y + r.bbox_height)) if last_y is not None else 0.0
             prev_row = active_rows[-1] if active_rows else None
             if prev_row is None:
-                max_gap = 0.032
-            else:
-                ref_h = min(prev_row.bbox_height, r.bbox_height)
-                max_gap = max(0.024, ref_h * 1.15)
-            if gap > max_gap:
-                flush()
-                continue
-            nxt_row = rows[idx_r + 1] if idx_r + 1 < len(rows) else None
-            looks_unknown_sender = (
-                prev_row is not None
-                and nxt_row is not None
-                and rel_x <= 0.35
-                and len(text) <= 16
-                and not re.search(r"[。！？!?，,；;：:]", text)
-                and r.bbox_height <= prev_row.bbox_height * 0.90
-                and ((nxt_row.bbox_x - pane_left) / pane_w) <= 0.35
-            )
-            if looks_unknown_sender:
-                flush()
-                continue
-            # Must align roughly with the left bubble column.
-            if abs(r.bbox_x - active_sender_x) <= 0.08 or rel_x <= 0.35:
+                # First body line directly under the known friend's sender label.
+                if gap > 0.032 or not (abs(r.bbox_x - active_sender_x) <= 0.08 or rel_x <= 0.35):
+                    flush()
+                    continue
                 active_rows.append(r)
                 last_y = r.bbox_y
             else:
-                flush()
+                # Fail-closed continuation rule: only append to the active bubble when there is
+                # positive geometric evidence that r is a wrapped continuation of prev_row:
+                # 1) Same left column alignment;
+                # 2) Same font/box height (|dh| <= 0.0012);
+                # 3) Intra-bubble vertical gap (<= max(0.020, ref_h * 0.95));
+                # 4) Previous line was wide enough to soft-wrap (>= 36% of pane width) OR
+                #    tightly coupled (gap <= 0.010) and did not look like a finished short reply.
+                ref_h = min(prev_row.bbox_height, r.bbox_height)
+                same_col = abs(r.bbox_x - active_rows[0].bbox_x) <= 0.025
+                same_height = abs(r.bbox_height - prev_row.bbox_height) <= 0.0012
+                within_gap = 0.0 <= gap <= max(0.020, ref_h * 0.95)
+                prev_wide = (prev_row.bbox_width / pane_w) >= 0.36
+                if same_col and same_height and within_gap and prev_wide:
+                    active_rows.append(r)
+                    last_y = r.bbox_y
+                else:
+                    # Unknown member or new separate block -> flush and ignore until next known friend.
+                    flush()
+                    continue
 
     flush()
     return messages
@@ -309,17 +309,29 @@ def _is_recent_group_duplicate(
     person_name: str,
     group_name: str,
     raw_text: str,
+    body: str,
+    time_anchor_raw: str | None,
     stamp: str,
-    *,
-    window_hours: int = 24,
 ) -> bool:
-    """Deduplicate identical group-friend messages over a 24h window regardless of 120s manual window."""
+    """Deduplicate repeated screenshots of the same group message without dropping new short replies.
+
+    - With an explicit time anchor (e.g. '10:30'), same person + group + anchored text within 24h is a duplicate.
+    - Without a time anchor:
+      * Short acknowledgments (len < 8, e.g. '收到') only dedupe within 120s so genuine new replies survive.
+      * Longer messages (len >= 8) dedupe within 30 minutes to avoid repeated frame ingestion while idle.
+    """
     if not db_path.is_file():
         return False
-    from datetime import datetime, timedelta
+    from datetime import datetime
     target_norm = normalized(raw_text)
     if not target_norm:
         return False
+    if time_anchor_raw:
+        window_seconds = 24 * 3600
+    elif len((body or "").strip()) < 8:
+        window_seconds = 120
+    else:
+        window_seconds = 30 * 60
     try:
         now_dt = datetime.fromisoformat(stamp)
     except ValueError:
@@ -345,7 +357,7 @@ def _is_recent_group_duplicate(
         if now_dt is not None and prev_at:
             try:
                 prev_dt = datetime.fromisoformat(prev_at)
-                if abs((now_dt - prev_dt).total_seconds()) > window_hours * 3600:
+                if abs((now_dt - prev_dt).total_seconds()) > window_seconds:
                     continue
             except ValueError:
                 pass
@@ -378,7 +390,7 @@ def ingest_group_friend_messages(
             raw_text = f"{msg.time_anchor_raw}\n{raw_line}"
         else:
             raw_text = raw_line
-        if _is_recent_group_duplicate(db_path, msg.person_name, msg.group_name, raw_text, stamp):
+        if _is_recent_group_duplicate(db_path, msg.person_name, msg.group_name, raw_text, msg.body, msg.time_anchor_raw, stamp):
             duplicates += 1
             continue
         res = ingest_capture(

@@ -49,7 +49,7 @@ OPTIONS = {
     "interval_seconds": {"type": "integer", "minimum": MIN_WATCH_INTERVAL_SECONDS, "maximum": 86400},
     "keep_images": {"type": "boolean"},
     "save_full_window": {"type": "boolean", "description": "仅在明确同意保存群聊、登录页和侧栏后启用完整前台微信窗口留图。"},
-    "capture_group_friends": {"type": "boolean", "description": "群聊中是否采集本地已有联系人的发言并标记来源群聊（默认开启）。"},
+    "capture_group_friends": {"type": "boolean", "description": "群聊中是否采集本地已有联系人的发言并标记来源群聊（默认开启，可随时关闭）。"},
     "retention_days": {"type":"integer", "minimum":0, "maximum":retention.MAX_DAYS,
                        "description":"原图保留天数，默认 7，0 关闭定期清理。保留文字及待办。"},
     "brief_at": {"type":"string","description":"每日菜单栏简报提示，本地 HH:MM，默认 09:00，off 关闭。"},

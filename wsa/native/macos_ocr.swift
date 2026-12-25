@@ -77,20 +77,30 @@ func chatInputTop(_ image: CGImage, left: Int, header: Int) -> Int {
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
     guard let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
     let step = ctx.bytesPerRow
-    let xs = stride(from: left + 8, to: w - w / 50, by: max(1, w / 300))
-    let minimum = Array(xs).count * 3 / 4
-    let lo = max(header + 40, h * 45 / 100)
+    let xs = Array(stride(from: left + 8, to: w - w / 50, by: max(1, w / 300)))
+    guard !xs.isEmpty else { return fallback }
+    let minimum = xs.count * 4 / 5
+    let lo = max(header + 40, h * 72 / 100)
     let hi = min(h - 20, h * 92 / 100)
     guard lo < hi else { return fallback }
     var clusterStart = 0
     var lastHit = 0
     for y in lo..<hi {
+        var rowGrays: [Int] = []
+        rowGrays.reserveCapacity(xs.count)
         var hits = 0
         for x in xs {
             let p = y * step + x
-            if abs(Int(data[p]) - Int(data[p - step])) >= 4 { hits += 1 }
+            let g = Int(data[p])
+            rowGrays.append(g)
+            if abs(g - Int(data[p - step])) >= 4 { hits += 1 }
         }
         if hits >= minimum {
+            let sorted = rowGrays.sorted()
+            let med = sorted[sorted.count / 2]
+            var uniform = 0
+            for g in rowGrays where abs(g - med) <= 6 { uniform += 1 }
+            if uniform < minimum { continue }
             if lastHit == 0 || y - lastHit > 6 {
                 clusterStart = y
             }

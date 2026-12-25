@@ -640,7 +640,7 @@ def _possible_emoji_edge_drift(x, y):
     """Same bubble whose leading/trailing emoji icons were misread differently across frames.
 
     Never collapses semantic changes such as Chinese numerals, weekdays, lettered plans
-    (e.g. 方案A vs 方案B), or negations.
+    (e.g. 方案A vs 方案B), or negations in either prefix or suffix branches.
     """
     if not x or not y or abs(len(x) - len(y)) > 2:
         return False
@@ -651,7 +651,6 @@ def _possible_emoji_edge_drift(x, y):
     if suf >= 4:
         dx, dy = x[: len(x) - suf], y[: len(y) - suf]
         if 1 <= max(len(dx), len(dy)) <= 4 and not _SEMANTIC_GUARD_RE.search(dx + dy):
-            # Require either non-alphanumeric symbol/emoji drift OR multi-char (2..4) leading garbage.
             if _NON_CJK_EMOJI_NOISE_RE.search(dx + dy) or (len(dx) >= 2 and len(dy) >= 2):
                 return True
     # Common prefix (e.g. "我现在也退休了③" vs "我现在也退休了o")
@@ -661,7 +660,11 @@ def _possible_emoji_edge_drift(x, y):
     if pre >= 4:
         dx, dy = x[pre:], y[pre:]
         if 1 <= max(len(dx), len(dy)) <= 4 and _NON_CJK_EMOJI_NOISE_RE.search(dx + dy):
-            if not re.search(r"[0-9不无勿未非别否莫]", dx + dy):
+            # Allow a single trailing symbol/emoji misread as a single letter (e.g. "③" vs "o"),
+            # while rejecting any semantic guard match when non-symbol text differs.
+            if max(len(dx), len(dy)) == 1 and not re.search(r"[0-9零一二三四五六七八九十不无勿未非别否莫]", dx + dy):
+                return True
+            if not _SEMANTIC_GUARD_RE.search(dx + dy):
                 return True
     return False
 

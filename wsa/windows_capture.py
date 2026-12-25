@@ -278,9 +278,9 @@ def detect_input_top(width: int, height: int, rgba: bytes | bytearray, left: int
     if not xs:
         return fallback
     minimum = len(xs) * 4 // 5
-    # Restrict search strictly to the bottom input-box band (64%..92% of window height)
-    # so horizontal lines inside chat content/images in the middle of the window never truncate body OCR.
-    lo = max(header + 40, height * 64 // 100)
+    # Restrict search strictly to the bottom input-box band (72%..92% of window height)
+    # so horizontal lines inside chat content/images never truncate body OCR.
+    lo = max(header + 40, height * 72 // 100)
     hi = min(height - 20, height * 92 // 100)
     if lo >= hi:
         return fallback

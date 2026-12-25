@@ -50,9 +50,10 @@ class OcrUnwrapAndInputBoxTests(unittest.TestCase):
         b = timeline.Bubble("哈的吃太幸福了", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
         self.assertTrue(timeline.equivalent(a, b))
 
-        # Semantic changes (Chinese numerals, weekdays, lettered plans) must NEVER collapse.
+        # Semantic changes (Chinese numerals, weekdays, lettered plans, punctuated variants) must NEVER collapse.
         for t1, t2 in (
             ("明天上午九点开会", "明天上午十点开会"),
+            ("明天上午九点见！", "明天上午十点见！"),
             ("周三下午三点开会", "周五下午三点开会"),
             ("方案A我来准备", "方案B我来准备"),
         ):
@@ -69,12 +70,15 @@ class OcrUnwrapAndInputBoxTests(unittest.TestCase):
         rgba = bytearray([245] * (w * h * 4))
         for i in range(3, len(rgba), 4):
             rgba[i] = 255
-        # Put a wide horizontal line in the middle of the chat area (y=300, 50% height)
-        for x in range(250, w - 10):
-            idx = (300 * w + x) * 4
-            rgba[idx] = rgba[idx + 1] = rgba[idx + 2] = 180
-        # Must NOT truncate at y=300; should fall back to floor(600 * 0.885) = 531.
-        self.assertEqual(windows_capture.detect_input_top(w, h, rgba, left=240, header=60), 531)
+        # Put a wide horizontal line at y=300 (50%) and y=400 (66.7%) -> must NOT truncate.
+        for line_y in (300, 400):
+            rgba = bytearray([245] * (w * h * 4))
+            for i in range(3, len(rgba), 4):
+                rgba[i] = 255
+            for x in range(250, w - 10):
+                idx = (line_y * w + x) * 4
+                rgba[idx] = rgba[idx + 1] = rgba[idx + 2] = 180
+            self.assertEqual(windows_capture.detect_input_top(w, h, rgba, left=240, header=60), 531, line_y)
         d = timeline.Bubble("转你500元吧", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
         e = timeline.Bubble("转你800元吧", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
         self.assertFalse(timeline.equivalent(d, e))

@@ -112,38 +112,48 @@ class GroupFriendsTests(unittest.TestCase):
     def test_watch_service_try_ingest_group_friends_fallback(self):
         frame = Path(self.folder.name) / "group.png"
         frame.write_bytes(b"fake-png")
-        policy = watch_service._policy(self.db)
+        default_policy = watch_service._policy(self.db)
+        self.assertTrue(default_policy["capture_group_friends"])
+        disabled_policy = dict(default_policy, capture_group_friends=False)
         body_obs = (
             OCRObservation("张三", 0.99, 0.34, 0.83, 0.05, 0.018, source="vision-right-body"),
             OCRObservation("群里同步一个重要进展", 0.99, 0.34, 0.79, 0.22, 0.022, source="vision-right-body"),
         )
         with patch.object(watch_service, "_allowed", return_value=True), \
                 patch("wsa.ocr.ocr_group_window", return_value=("产品共创群", 0.28, body_obs)):
-            outcome = watch_service._try_ingest_group_friends(self.db, "sess", policy, frame, now_iso())
+            self.assertIsNone(watch_service._try_ingest_group_friends(self.db, "sess", disabled_policy, frame, now_iso()))
+            outcome = watch_service._try_ingest_group_friends(self.db, "sess", default_policy, frame, now_iso())
         self.assertEqual(outcome, "inserted")
         zs_detail = read_directory(self.db, name="张三")["contact"]
         self.assertTrue(any(e.get("group_name") == "产品共创群" for e in zs_detail["timeline"]))
 
     def test_tightly_spaced_unknown_member_never_merges_into_previous_friend(self):
         known = group_friends.load_known_friends(self.db)
-        # Tightly spaced unknown member (gap = 0.010) right below 张三's message.
-        body_obs = [
-            OCRObservation("张三", 0.99, 0.34, 0.83, 0.05, 0.018, source="vision-right-body"),
-            OCRObservation("大家下午三点开个短会", 0.99, 0.34, 0.79, 0.25, 0.022, source="vision-right-body"),
-            OCRObservation("陌生路人甲", 0.99, 0.34, 0.762, 0.08, 0.018, source="vision-right-body"),
-            OCRObservation("好的收到，我准时参加", 0.99, 0.34, 0.73, 0.22, 0.022, source="vision-right-body"),
-        ]
-        msgs = group_friends.extract_group_friend_messages(body_obs, "AI蓝军", known, pane_left=0.28)
-        self.assertEqual(len(msgs), 1)
-        self.assertEqual(msgs[0].person_name, "张三")
-        self.assertEqual(msgs[0].body, "大家下午三点开个短会")
-        self.assertNotIn("陌生路人甲", msgs[0].body)
-        self.assertNotIn("准时参加", msgs[0].body)
+        # Test punctuated nickname, near-equal height (0.0205 vs 0.022), and 17-char nickname.
+        for label, h in (
+            ("陌生路人甲", 0.018),
+            ("陌生路人甲：李明", 0.018),
+            ("陌生路人乙", 0.0205),
+            ("十七个字的超长陌生群成员昵称测试啊", 0.018),
+        ):
+            body_obs = [
+                OCRObservation("张三", 0.99, 0.34, 0.83, 0.05, 0.018, source="vision-right-body"),
+                OCRObservation("大家下午三点开个短会", 0.99, 0.34, 0.79, 0.25, 0.022, source="vision-right-body"),
+                OCRObservation(label, 0.99, 0.34, 0.762, 0.12, h, source="vision-right-body"),
+                OCRObservation("好的收到，我准时参加", 0.99, 0.34, 0.73, 0.22, 0.022, source="vision-right-body"),
+            ]
+            msgs = group_friends.extract_group_friend_messages(body_obs, "AI蓝军", known, pane_left=0.28)
+            self.assertEqual(len(msgs), 1, label)
+            self.assertEqual(msgs[0].person_name, "张三")
+            self.assertEqual(msgs[0].body, "大家下午三点开个短会", label)
+            self.assertNotIn(label, msgs[0].body)
+            self.assertNotIn("准时参加", msgs[0].body)
 
     def test_group_dedupe_beyond_two_minutes_multiline_and_task_group_tag(self):
         known = group_friends.load_known_friends(self.db)
         # 1. Multiline speech with 0.018 vertical gap (e.g. ~14px on 800px tall window) must NOT truncate.
         body_obs = [
+            OCRObservation("10:30", 0.99, 0.58, 0.89, 0.06, 0.018, source="vision-right-body"),
             OCRObservation("张三", 0.99, 0.34, 0.85, 0.05, 0.018, source="vision-right-body"),
             OCRObservation("第一行说方案的整体框架和思路", 0.99, 0.34, 0.81, 0.36, 0.022, source="vision-right-body"),
             OCRObservation("第二行补充具体排期和里程碑", 0.99, 0.34, 0.77, 0.36, 0.022, source="vision-right-body"),
@@ -155,12 +165,19 @@ class GroupFriendsTests(unittest.TestCase):
         self.assertIn("第二行补充具体排期", msgs[0].body)
         self.assertIn("报价单发给你", msgs[0].body)
 
-        # 2. Re-ingesting the same group message 5 minutes later (>120s) must deduplicate.
+        # 2. Re-ingesting the same anchored group message 5 minutes later (>120s) must deduplicate.
         r1 = group_friends.ingest_group_friend_messages(self.db, msgs, captured_at="2026-12-25T10:35:00+08:00")
         self.assertEqual(r1["inserted"], 1)
         r2 = group_friends.ingest_group_friend_messages(self.db, msgs, captured_at="2026-12-25T10:40:00+08:00")
         self.assertEqual(r2["inserted"], 0)
         self.assertEqual(r2["duplicates"], 1)
+
+        # 2b. Genuine new unanchored short reply ("收到") 5 minutes later must NOT be dropped.
+        short_msg = [group_friends.GroupFriendMessage("张三", "张三", "收到", "项目推进群", None)]
+        s1 = group_friends.ingest_group_friend_messages(self.db, short_msg, captured_at="2026-12-25T10:35:00+08:00")
+        self.assertEqual(s1["inserted"], 1)
+        s2 = group_friends.ingest_group_friend_messages(self.db, short_msg, captured_at="2026-12-25T10:40:00+08:00")
+        self.assertEqual(s2["inserted"], 1)
 
         # 3. Any task extracted from a group message carries group_name.
         tasks = workbuddy.call(self.db, "query_crm", {"view": "tasks"})["items"]
