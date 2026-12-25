@@ -634,38 +634,43 @@ _SEMANTIC_GUARD_RE = re.compile(
     r"[0-9A-Za-z零一二三四五六七八九十百千万两半几不无勿未非别否莫没]|明天|昨天|今天|前天|后天|周[一二三四五六日天]|星期|礼拜|上午|下午|晚上|早上|取消|延期"
 )
 _NON_CJK_EMOJI_NOISE_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]")
+_CJK_OR_DIGIT_RE = re.compile(r"[\u4e00-\u9fff0-9]")
 
 
 def _possible_emoji_edge_drift(x, y):
     """Same bubble whose leading/trailing emoji icons were misread differently across frames.
 
-    Never collapses semantic changes such as Chinese numerals, weekdays, lettered plans
-    (e.g. 方案A vs 方案B), or negations in either prefix or suffix branches.
+    Never collapses any CJK/numeric semantic change (e.g. 我/她, 九/十, 周三/周五, 方案A/B).
     """
     if not x or not y or abs(len(x) - len(y)) > 2:
         return False
-    # Common suffix (e.g. "昨老的太幸福了" vs "哈的吃太幸福了" where leading emoji icons were misread)
+    # Common suffix: only allow pure non-CJK symbol/emoji drift, OR multi-char (>=2)
+    # leading OCR garbage where the very first character differs and >=2 positions differ.
     suf = 0
     while suf < min(len(x), len(y)) and x[-1 - suf] == y[-1 - suf]:
         suf += 1
     if suf >= 4:
         dx, dy = x[: len(x) - suf], y[: len(y) - suf]
         if 1 <= max(len(dx), len(dy)) <= 4 and not _SEMANTIC_GUARD_RE.search(dx + dy):
-            if _NON_CJK_EMOJI_NOISE_RE.search(dx + dy) or (len(dx) >= 2 and len(dy) >= 2):
+            if not _CJK_OR_DIGIT_RE.search(dx + dy) and _NON_CJK_EMOJI_NOISE_RE.search(dx + dy):
                 return True
-    # Common prefix (e.g. "我现在也退休了③" vs "我现在也退休了o")
+            if len(dx) >= 2 and len(dy) >= 2 and dx[0] != dy[0]:
+                diffs = sum(1 for a, b in zip(dx, dy) if a != b) + abs(len(dx) - len(dy))
+                if diffs >= 2:
+                    return True
+    # Common prefix: strictly reject ANY CJK character or digit in the differing tail.
+    # Only pure symbol / emoji / single-letter glyph drift (e.g. "③" vs "o") may match.
     pre = 0
     while pre < min(len(x), len(y)) and x[pre] == y[pre]:
         pre += 1
     if pre >= 4:
         dx, dy = x[pre:], y[pre:]
-        if 1 <= max(len(dx), len(dy)) <= 4 and _NON_CJK_EMOJI_NOISE_RE.search(dx + dy):
-            # Allow a single trailing symbol/emoji misread as a single letter (e.g. "③" vs "o"),
-            # while rejecting any semantic guard match when non-symbol text differs.
-            if max(len(dx), len(dy)) == 1 and not re.search(r"[0-9零一二三四五六七八九十不无勿未非别否莫]", dx + dy):
-                return True
-            if not _SEMANTIC_GUARD_RE.search(dx + dy):
-                return True
+        if (
+            1 <= max(len(dx), len(dy)) <= 4
+            and not _CJK_OR_DIGIT_RE.search(dx + dy)
+            and _NON_CJK_EMOJI_NOISE_RE.search(dx + dy)
+        ):
+            return True
     return False
 
 

@@ -50,10 +50,12 @@ class OcrUnwrapAndInputBoxTests(unittest.TestCase):
         b = timeline.Bubble("哈的吃太幸福了", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
         self.assertTrue(timeline.equivalent(a, b))
 
-        # Semantic changes (Chinese numerals, weekdays, lettered plans, punctuated variants) must NEVER collapse.
+        # Semantic changes (Chinese numerals, pronouns, weekdays, lettered plans, punctuated variants) must NEVER collapse.
         for t1, t2 in (
             ("明天上午九点开会", "明天上午十点开会"),
             ("明天上午九点见！", "明天上午十点见！"),
+            ("今天上午我请假！", "今天上午她请假！"),
+            ("我今天上午请假！", "她今天上午请假！"),
             ("周三下午三点开会", "周五下午三点开会"),
             ("方案A我来准备", "方案B我来准备"),
         ):
