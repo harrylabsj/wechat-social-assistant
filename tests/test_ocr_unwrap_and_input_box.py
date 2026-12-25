@@ -46,12 +46,19 @@ class OcrUnwrapAndInputBoxTests(unittest.TestCase):
         self.assertIn(detected, (450, 451))
 
     def test_emoji_edge_drift_deduplicates_same_anchor_without_merging_negations(self):
-        a = timeline.Bubble("昨老的太幸福了", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
-        b = timeline.Bubble("哈的吃太幸福了", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
+        # CJK leading-edge emoji jitter only deduplicates when pixel ink matches (same unchanged bubble).
+        a = timeline.Bubble("昨老的太幸福了", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36", ink="ink-1")
+        b = timeline.Bubble("哈的吃太幸福了", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36", ink="ink-1")
         self.assertTrue(timeline.equivalent(a, b))
 
-        # Semantic changes (Chinese numerals, pronouns, weekdays, lettered plans, punctuated variants) must NEVER collapse.
+        # Pure non-CJK symbol/emoji tail drift deduplicates on same anchor.
+        s1 = timeline.Bubble("我现在也退休了😊", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
+        s2 = timeline.Bubble("我现在也退休了o", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
+        self.assertTrue(timeline.equivalent(s1, s2))
+
+        # Semantic changes (names, numerals, pronouns, weekdays, lettered plans) must NEVER collapse without matching ink.
         for t1, t2 in (
+            ("王芳明天去开会", "李明明天去开会"),
             ("明天上午九点开会", "明天上午十点开会"),
             ("明天上午九点见！", "明天上午十点见！"),
             ("今天上午我请假！", "今天上午她请假！"),

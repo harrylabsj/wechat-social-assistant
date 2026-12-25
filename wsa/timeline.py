@@ -637,15 +637,16 @@ _NON_CJK_EMOJI_NOISE_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]")
 _CJK_OR_DIGIT_RE = re.compile(r"[\u4e00-\u9fff0-9]")
 
 
-def _possible_emoji_edge_drift(x, y):
+def _possible_emoji_edge_drift(x, y, *, same_ink: bool = False):
     """Same bubble whose leading/trailing emoji icons were misread differently across frames.
 
-    Never collapses any CJK/numeric semantic change (e.g. 我/她, 九/十, 周三/周五, 方案A/B).
+    Without matching pixel ink evidence, NEVER collapses any CJK or numeric difference
+    (e.g. 王芳 vs 李明, 我 vs 她, 九 vs 十, 方案A vs 方案B). CJK leading-edge OCR jitter
+    is only permitted when ``same_ink=True`` proves the bubble pixels did not change.
     """
     if not x or not y or abs(len(x) - len(y)) > 2:
         return False
-    # Common suffix: only allow pure non-CJK symbol/emoji drift, OR multi-char (>=2)
-    # leading OCR garbage where the very first character differs and >=2 positions differ.
+    # Common suffix
     suf = 0
     while suf < min(len(x), len(y)) and x[-1 - suf] == y[-1 - suf]:
         suf += 1
@@ -654,12 +655,11 @@ def _possible_emoji_edge_drift(x, y):
         if 1 <= max(len(dx), len(dy)) <= 4 and not _SEMANTIC_GUARD_RE.search(dx + dy):
             if not _CJK_OR_DIGIT_RE.search(dx + dy) and _NON_CJK_EMOJI_NOISE_RE.search(dx + dy):
                 return True
-            if len(dx) >= 2 and len(dy) >= 2 and dx[0] != dy[0]:
+            if same_ink and len(dx) >= 2 and len(dy) >= 2 and dx[0] != dy[0]:
                 diffs = sum(1 for a, b in zip(dx, dy) if a != b) + abs(len(dx) - len(dy))
                 if diffs >= 2:
                     return True
     # Common prefix: strictly reject ANY CJK character or digit in the differing tail.
-    # Only pure symbol / emoji / single-letter glyph drift (e.g. "③" vs "o") may match.
     pre = 0
     while pre < min(len(x), len(y)) and x[pre] == y[pre]:
         pre += 1
@@ -686,9 +686,9 @@ def equivalent(a, b):
     x, y = normalized(a.body), normalized(b.body)
     if x == y:
         return True
-    if a.ink and a.ink == b.ink and (_possible_glyph_drift(x, y) or _possible_emoji_edge_drift(x, y)):
+    if a.ink and a.ink == b.ink and (_possible_glyph_drift(x, y) or _possible_emoji_edge_drift(x, y, same_ink=True)):
         return True
-    if a.anchor and b.anchor and a.anchor[0] == b.anchor[0] and _possible_emoji_edge_drift(x, y):
+    if a.anchor and b.anchor and a.anchor[0] == b.anchor[0] and _possible_emoji_edge_drift(x, y, same_ink=False):
         return True
     return False
 
