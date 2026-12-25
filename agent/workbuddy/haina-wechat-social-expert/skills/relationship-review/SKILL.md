@@ -13,7 +13,7 @@ description: 在当前 WorkBuddy 对话中查询今日优先事项、私聊原�
 
 按 wsa-runtime 的调用表执行。定时触发只提醒时，使用 get_reminder 或固定通用提示，不查询私人数据。定时任务由 WorkBuddy 管理，调整前先查重，不能同时创建本机第二个提醒。没有调度回执时不说已设置。
 
-用户主动查看时用 get_daily_brief，按 items 原顺序只列最多三人，说明依据、时间和建议动作。区分今天到期、逾期、等待对方、可能需要回复。待核对数量单列，不把候选当确认事项。无建议时不凑数。按本轮顺序保留 key；稍后提醒和语气反馈用 record_brief_feedback，不改变任务状态。
+用户主动问“今天有哪些需要跟进”时，优先调用 `daily_followup_digest` 获取近期所有活跃私聊上下文与跟进信号，按「最急/刚答应的高热事项 → 对方来信/邀请未回 → 沉默卡点需换打法 → 待办进展与风险提示」给出有洞察的行动建议与可复制草稿（绝不自动发送）。用户问“哪些人脉需要今天维护”时，调用 `maintenance_due` 查看达到或超过维护周期（默认核心 7 天、重要 14 天、普通 30 天，或个人自定义 `cadence_days`）的联系人，结合其近期话题给出有由头的轻触达话术；如需修改某人的维护周期，通过 `update_contact_profiles` 更新 `cadence_days`。用户明确查看每日简报时用 `get_daily_brief`，按 items 原顺序只列最多三人，保留 key 以接受 `record_brief_feedback`。
 
 用 list_commitments 查看待办，必要时按联系人和状态筛选。确认承诺前问清责任人，消息中的“我”可能是对方。相对日期以可靠消息时间为准；日期不清可暂不设置。完成线索只提示核对。使用 update_commitment 变更状态或进展（action=progress 支持更新 progress_status 为 not_started/in_progress/waiting/blocked/done/cancelled 及 progress_note 进展备注），反馈最新状态与进展。禁止自动结单、擅自改日期或发送催促。
 

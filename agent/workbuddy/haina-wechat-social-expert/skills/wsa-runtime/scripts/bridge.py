@@ -8,10 +8,11 @@ import re
 import sqlite3
 import sys
 
-VERSION = "2.2.7"
+VERSION = "2.2.8"
 READ = {
     "open_workbench",
     "query_crm", "get_contact_profile", "list_hidden_contacts", "list_contact_links", "list_crm_suggestions", "preview_crm_changes",
+    "daily_followup_digest", "maintenance_due",
     "preview_friend_card", "list_friend_cards", "get_friend_card",
     "watch_status", "get_daily_brief", "get_memory_card", "list_commitments",
     "prepare_followup", "local_model_status", "list_handoffs", "list_drafts",
@@ -44,7 +45,7 @@ def locate():
         app = home / ".local/share/wechat-social-assistant"
     scripts = home / ".workbuddy/skills/wechat-watch/scripts"
     pointer = scripts / "database"
-    db = watch_service.login_db() if sys.platform == "darwin" else None
+    db = watch_service.login_db() if sys.platform in ("darwin", "win32") else None
     if pointer.exists() or pointer.is_symlink() or (scripts / "checkout").exists():
         if pointer.is_symlink() or not pointer.is_file():
             raise BindingError("已有技能绑定不完整。")
@@ -185,7 +186,7 @@ def handle(argv):
                 caps = _crm22.capabilities(c)
         return {"install_state":state,"version":VERSION,"schema":schema,
                 "capabilities":caps,"channel":"workbuddy","shared_database":state=="ready" and db.parent.name!="workbuddy",
-                "capture_supported":sys.platform=="darwin",
+                "capture_supported":sys.platform in ("darwin", "win32"),
                 "policy_supported":True, "platform":sys.platform}
     if state != "ready":
         raise BindingError("尚未初始化，请先检查资料状态。")
@@ -194,13 +195,13 @@ def handle(argv):
             raise ValueError("工作台按本机绑定打开，不接收参数。")
         import desk
         return desk.launch(db)
-    if sys.platform != "darwin" and name == "retention_preview":
+    if sys.platform not in ("darwin", "win32") and name == "retention_preview":
         if data:
             raise ValueError("仅允许预览当前清理策略。")
         return {"days": workbuddy.call(db, "watch_status", {})["retention_days"],
                 "policy_only": True, "eligible": None, "bytes": None, "removed": 0,
                 "note": "本机不运行自动截图清理，无法核实待清理数量。"}
-    if sys.platform != "darwin" and name in ("watch_start", "watch_stop"):
+    if sys.platform not in ("darwin", "win32") and name in ("watch_start", "watch_stop"):
         raise UnsupportedOperation("本机不支持前台采集进程。可查 watch_status、保存本机策略或整理用户提供的文字。")
     if name == "update_handoff":
         visible = handle(["list_handoffs"])["items"]

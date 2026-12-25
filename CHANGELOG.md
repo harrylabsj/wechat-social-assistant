@@ -2,6 +2,14 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## v2.2.8 - 2026-12-25
+
+- 补齐 Windows 前台微信窗口采集全链路，与 macOS 能力对齐：
+  - 新增 `wsa/windows_capture.py`（零第三方依赖），通过 Win32 API 实现锁屏检测、前台微信进程识别（兼容 `WeChat.exe` 与 `Weixin.exe`）、可见窗口句柄校验、`PrintWindow`/`BitBlt` 定向窗口截图、纯 Python PNG 编解码/裁剪、像素级左右分栏检测，以及与 macOS `direct_ocr` 对齐的私聊标题多通道校验与群聊过滤（复用系统内置 `Windows.Media.Ocr`）。
+  - 打通 Windows 后台采集服务（`watch_start`/`watch_stop`/`watch_status`/`retention_preview`）、`msvcrt` 进程锁与当前用户注册表登录自启（`HKCU\...\Run`）。
+- 恢复专家中文简介为原线上版本并拓展人脉管理说明；将「专家帮你做」三个快捷场景更新为「打开人脉工作台」「今天有哪些需要跟进」「哪些人脉需要今天维护」。
+- 新增深度跟进分析引擎 `daily_followup_digest` 与基于邓巴圈层+关系衰减模型的人脉定期维护引擎 `maintenance_due`（支持按联系人自定义 `cadence_days` 维护周期，如 3/7/14/30/60 天或 0 免维护）。
+
 ## v2.2.7 - 2026-12-25
 
 - 适配 WorkBuddy 开放平台审核规范，版本号递增至 2.2.7，服务类目调整为「工具 > 办公」，移除自然语言鉴权引导文案并重新提审。

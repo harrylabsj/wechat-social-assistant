@@ -38,19 +38,18 @@ class PortableTests(unittest.TestCase):
     def init(self):
         self.call("initialize", confirmed=True, confirmation_text="initialize local storage")
 
-    def test_policy_persists_without_capture(self):
-        self.assertFalse(self.call("probe")["capture_supported"])
+    def test_windows_capture_supported_and_linux_policy_only(self):
+        # Windows now supports foreground capture & retention preview just like macOS.
+        self.assertTrue(self.call("probe")["capture_supported"])
         self.assertFalse(self.db.exists())
         self.init()
         initial = self.call("watch_status")
-        self.assertTrue(initial["policy_only"])
+        self.assertTrue(initial["capture_supported"])
+        self.assertFalse(initial["policy_only"])
         self.assertIsNone(initial["last_capture"])
         self.assertIsNone(initial["last_stored_at"])
-        self.assertIsNone(self.call("retention_preview")["eligible"])
         with self.assertRaises(ValueError):
             self.call("watch_config", retention_days=14)
-        with self.assertRaises(ValueError):
-            self.call("watch_start", confirmed=True, confirmation_text="watch start")
         with self.assertRaises(ValueError):
             self.call("watch_config", confirmed=True, confirmation_text="watch config", hours="25:00-22:00")
         self.assertFalse(watch_service._file(self.db, "policy").exists())
@@ -64,12 +63,22 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(result["interval_seconds"], initial["interval_seconds"])
         self.assertTrue(result["paused"])
         self.assertEqual(result["state"], "stopped")
-        self.assertFalse(result["capture_supported"])
+        self.assertTrue(result["capture_supported"])
         self.assertNotIn("database", result)
         delta = datetime.fromisoformat(result["resume_at"]) - datetime.now().astimezone()
         self.assertAlmostEqual(delta.total_seconds(),7200,delta=10)
         self.call("watch_resume",confirmed=True,confirmation_text="watch resume")
         self.assertFalse(self.call("watch_status")["paused"])
+
+        # Linux remains policy-only.
+        with patch.object(sys, "platform", "linux"):
+            self.assertFalse(self.call("probe")["capture_supported"])
+            self.init()
+            linux_status = self.call("watch_status")
+            self.assertTrue(linux_status["policy_only"])
+            self.assertIsNone(self.call("retention_preview")["eligible"])
+            with self.assertRaises(ValueError):
+                self.call("watch_start", confirmed=True, confirmation_text="watch start")
 
     def test_last_visible_watch_record_excludes_manual(self):
         self.init()
@@ -113,7 +122,7 @@ class EntryTests(unittest.TestCase):
             py=[sys.executable,"-I","-B","-S","-X","utf8",str(scripts/"bridge.py")]
             def run(cmd):
                 return json.loads(subprocess.check_output(cmd,cwd=root,env=env))["data"]
-            self.assertEqual(run(py+["probe"])["version"],"2.2.7")
+            self.assertEqual(run(py+["probe"])["version"],"2.2.8")
             if os.name!="nt":
                 self.assertEqual(run(["bash",str(scripts/"run.sh"),"probe"]),run(py+["probe"]))
 

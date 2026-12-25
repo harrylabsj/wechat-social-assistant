@@ -13,8 +13,8 @@
 
 ## 采集设置与结果核实
 
-- probe 确认绑定后查 watch_status。只有 macOS 支持实时前台截图。Windows 的 capture_supported=false、policy_only=true 表示可读取本机记录、保存本机策略，没有实时采集进程。不会同步或远程控制另一台 Mac。可用文字录入、查询本机既有记录，或在授权后预览资料卡截图。未运行的 OCR、权限检查、资料完整性检查只写“未验证”。
-- 先读后改，明确授权后才执行。更改保留期先调用 retention_preview。watch_config 只传用户指定的字段，watch_pause 的 minutes=120 表示暂停两小时，watch_resume 清除暂停策略。每次写入后再查 watch_status，分别报告时段 hours、间隔 interval_seconds（秒）、原图保留 retention_days（天，0 为关闭自动清理）、paused 和 resume_at（本地时间）。按“已核实、已保存、未执行或未知”分列。Windows 只能说策略已保存，不能声称已启动、暂停了真实进程或正在清理图片。
+- probe 确认绑定后查 watch_status。macOS 与 Windows 均支持实时前台微信窗口采集与本机离线 OCR（Linux 仅支持 policy_only 策略保存与资料整理）。不会同步或远程控制其他设备。可用文字录入、查询本机既有记录，或预览资料卡截图。未运行的 OCR 或资料完整性检查只写“未验证”。
+- 先读后改，明确确认后才执行。更改保留期先调用 retention_preview。watch_config 只传用户指定的字段，watch_pause 的 minutes=120 表示暂停两小时，watch_resume 清除暂停策略。每次写入后再查 watch_status，分别报告时段 hours、间隔 interval_seconds（秒）、原图保留 retention_days（天，0 为关闭自动清理）、paused 和 resume_at（本地时间）。按“已核实、已保存、未执行或未知”分列。若 capture_supported=false（如 Linux），只能说策略已保存，不能声称已启动、暂停了真实进程或正在清理图片。
 - last_capture 是本次服务成功处理时间，last_stored_at 是当前库最近可见的采集入库时间，均非聊天发送时间。缺失、空值或失败就写“未知/无可核实记录”。需要内容时按授权查询 recent_captures 或 recent_messages，只有与目标时间匹配才引用。last_result 和 last_filter_reason 只能说明最近一次结果，不能用一小时零记录断定空库、授权失败或 OCR 故障。用户要求文件时按指定路径和格式写入并核对，未经允许不导出私人正文。
 
 同时要求今日简报和承诺时，依次执行 get_daily_brief 与 list_commitments，分别报告成功与失败。严格保留简报 items 的原顺序和本轮 key 映射，不按承诺排序。用户明确把首项延至明天时，只把本轮 items[0].key 传给 record_brief_feedback，action=tomorrow，核对返回的 key、action、resume_on。没有该项、引用过期或指代不清时不写入。推迟提醒不改承诺期限、不调用 update_commitment、不声称办完。
@@ -32,6 +32,8 @@
 | watch_status | 无参。state 为 running、paused、scheduled、stopping、stopped；last_capture 指本次进程最后一次成功处理时间。today.fragments 为当天已归属的新增片段数，非完整消息数 |
 | get_reminder | 无参。只返回通用提示句 |
 | get_daily_brief | 无参。最多三人，按 items 顺序展示。保留 key 以接受追问 |
+| daily_followup_digest | 可选 days（1–90，默认 14）、limit（1–30，默认 15）。只读聚合近期所有有效私聊上下文，按刚答应/高热待闭环（hot_unfulfilled）、对方来信/邀请未回（unreplied_incoming）、我方发起但沉默卡点（stalled_outgoing）、未完成待办（open_commitments）与近期活跃会话原文脉络（recent_active_threads）返回，支撑深度跟进分析与草稿生成 |
+| maintenance_due | 可选 limit（1–30，默认 8）、include_soon（布尔，默认 true）、category、priority。只读按邓巴圈层默认周期（核心 7 天、重要 14 天、普通 30 天）或个人自定义维护周期 `cadence_days`（0 表示免维护）计算保鲜度逾期比（距上次互动天数 ÷ 周期），返回今日需维护（due）、关系转冷预警（cooling）与即将到期（due_soon）联系人及近期话题 |
 | recent_messages | 过去一小时一对一私聊文字气泡，按采集时间倒序，每页 10 条。page 从 1 开始，summary_only=true 仅返回统计。unknown_time 统计无时间标签的气泡。|
 | recent_captures | 过去 60 分钟后台入库记录，默认每页 5 条，page 从 1 开始。summary_only=true 时只返回起止时间与数量。total 总数，available 可读正文数，pending 待确认数，other 其余不可展示数。more 表示还有下一页。 |
 | search_contacts、search_messages、search_transcripts | query 必填，page 从 1 开始，每页 5 条。分别为会话线索、私聊气泡和带时间消息和正文。不要把左栏标题当好友身份 |
@@ -95,7 +97,7 @@ bash scripts/run.sh watch_status
 使用本技能脚本，操作名后空格与独立的 `-`，标准输入为 JSON 对象。以下示例只演示字段，真实联系人和版本取自刚刚核对的结果。
 
 - query_crm 只读。view 为 contacts、tags、categories、tasks，page 从 1 开始。可选 category、tag（空串表示未分类或无标签）、name_query、incomplete（缺少分类、标签或备注之一）。tasks 可加 status（all、candidate、open、overdue、today、done、ignored）和 actor（all、me、other、unknown）。
-- get_contact_profile 只读。name 必填，suggest=true 查询有证据的标签和分类建议，history=true 查最近 20 次变更。fields 下的 category、company、role、context、priority、next_followup、notes 分别是分类、公司、职务、认识渠道、重要程度、下次跟进计划、备注。tags 是独立数组。next_followup 是文字计划，不会自动设置提醒。
+- get_contact_profile 只读。name 必填，suggest=true 查询有证据的标签和分类建议，history=true 查最近 20 次变更。fields 下的 category、company、role、context、priority、next_followup、notes、cadence_days 分别是分类、公司、职务、认识渠道、重要程度、下次跟进计划、备注、维护周期（天，0 表示免维护）。tags 是独立数组。next_followup 是文字计划，不会自动设置提醒。
 - update_contact_profiles 写入。传 confirmed=true、confirmation_text="update contact profiles" 和 changes 数组，每项必填 name 与 version，另附实际要更改的字段。最多 30 位，任意一项冲突整批不写。priority 为核心、重要、普通。用 add_tags 或 remove_tags 增删，tags 表示替换全部，不能混用。append_notes 与 notes 二选一。清空文字用空串，清空标签用空数组，必须明确获准。
 - scan_crm_tasks 补扫有效私聊。仅传 confirmed=true 和 confirmation_text="extract private tasks"。无新增要如实反馈。候选状态管理沿用 update_commitment 的 task_id 和 revision。
 

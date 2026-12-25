@@ -21,7 +21,7 @@ from threading import Thread
 
 from . import proactive, retention, frame_archive
 from .watch_menu import WatchMenu
-from .autostart import LABEL, _job, _read_job
+from .autostart import LABEL, _job, _read_job, windows_login_db
 from .ocr import (
     CaptureError,
     NoVisibleWindowError,
@@ -228,8 +228,6 @@ def _policy(db):
 
 
 def _live(db):
-    if sys.platform == "win32":
-        return {}
     info = _read(db, "service")
     pid = info.get("pid")
     if type(pid) is int and pid > 1 and _registered(db, pid):
@@ -238,6 +236,8 @@ def _live(db):
 
 
 def login_db():
+    if sys.platform == "win32":
+        return windows_login_db()
     job = _read_job(Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist")
     return Path(job["ProgramArguments"][5]) if job else None
 
@@ -282,7 +282,7 @@ def status(db):
     if info and policy.get("stop") == info["session"]:
         state = "stopping"
     until = policy.get("pause_until")
-    supported = sys.platform == "darwin"
+    supported = sys.platform in ("darwin", "win32")
     return {"state": state, "login_enabled": supported and login_db() == db,
             "capture_supported": supported, "policy_supported": True,
             "policy_only": not supported, "last_capture": info.get("last_capture"),
@@ -300,14 +300,29 @@ def status(db):
 
 
 def _start(db):
-    if sys.platform != "darwin":
-        raise ValueError("后台采集需要 macOS")
+    if sys.platform not in ("darwin", "win32"):
+        raise ValueError("后台采集需要 macOS 或 Windows")
     job = _job(db)
-    env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "PATH") if k in os.environ}
-    env["WSA_INTERACTION_MODE"] = os.environ.get("WSA_INTERACTION_MODE", "workbuddy")
-    child = subprocess.Popen(job["ProgramArguments"] + ["--service"], cwd=job["WorkingDirectory"], env=env,
-                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, umask=0o077)
+    cmd = job["ProgramArguments"] + ["--service"]
+    if sys.platform == "win32":
+        keep = ("SYSTEMROOT", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                "TEMP", "TMP", "PATH", "HOME", "USERNAME", "WSA_OCR_LANGUAGE")
+        env = {k: os.environ[k] for k in keep if k in os.environ}
+        env["WSA_INTERACTION_MODE"] = os.environ.get("WSA_INTERACTION_MODE", "workbuddy")
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        child = subprocess.Popen(cmd, cwd=job["WorkingDirectory"], env=env,
+                                 creationflags=flags, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "PATH") if k in os.environ}
+        env["WSA_INTERACTION_MODE"] = os.environ.get("WSA_INTERACTION_MODE", "workbuddy")
+        child = subprocess.Popen(cmd, cwd=job["WorkingDirectory"], env=env,
+                                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, umask=0o077)
     for _ in range(100):
         if _live(db).get("pid") == child.pid:
             Thread(target=child.wait, daemon=True).start()
@@ -411,9 +426,10 @@ def _frame(db, session, policy, previous):
             same_window = False
         if not same_window or not _allowed(db, session, policy):
             return "cancelled", None
+        connector = "windows-window-capture" if sys.platform == "win32" else "macos-window-capture"
         result = ingest_capture(db, raw_text=str(text), layout_frame=frame, observations=getattr(text, "observations", None),
                                 source="workbuddy-watch", interaction_at=None,
-                                perception_connector="macos-window-capture", capture_backend="auto")
+                                perception_connector=connector, capture_backend="auto")
         return ("inserted" if result.inserted else "duplicates"), fingerprint
 
 
@@ -463,7 +479,13 @@ def _recognize_saved(db, session, policy, saved):
         return "cancelled"
     with tempfile.TemporaryDirectory(prefix="wsa-ocr-") as folder:
         frame = Path(folder) / "frame.png"
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        with os.fdopen(os.open(path, open_flags), "rb") as src:
             meta = os.fstat(src.fileno())
             if (meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_size) != receipt:
                 return "cancelled"
@@ -482,9 +504,10 @@ def _recognize_saved(db, session, policy, saved):
         if repeated_capture(db, text, stamp):
             return "duplicates"
         try:
+            connector = "windows-window-capture" if sys.platform == "win32" else "macos-window-capture"
             result = ingest_capture(db, raw_text=str(text), layout_frame=frame, observations=getattr(text, "observations", None),
                                     layout_crop=header[2:] if header else None, source="workbuddy-watch", captured_at=stamp, interaction_at=None,
-                                    perception_connector="macos-window-capture", capture_backend="auto")
+                                    perception_connector=connector, capture_backend="auto")
         except EmptyCaptureError:
             return "filtered:empty_body"
         return "inserted" if result.inserted else "duplicates"

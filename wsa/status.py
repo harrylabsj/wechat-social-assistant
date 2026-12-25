@@ -220,14 +220,49 @@ class WatchAlreadyRunning(RuntimeError):
 @contextmanager
 def watch_registration(db):
     """Hold an owner-only lock for the lifetime of this particular watcher."""
-    import fcntl
-
     path = _watch_file(db, os.getpid())
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # All entry points share a stable per-database lock. Never unlink its
     # inode while a competing process may be opening it. PID files still
     # identify individual processes for status and stop-watch.
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    if os.name == "nt":
+        import msvcrt
+
+        gate_fd = os.open(_watch_file(db, "active"), flags, 0o600)
+        with os.fdopen(gate_fd, "r+b") as gate:
+            gate.seek(0)
+            try:
+                msvcrt.locking(gate.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise WatchAlreadyRunning("此资料库已有采集任务，请用 status 查看。") from exc
+            try:
+                pid_fd = os.open(path, flags, 0o600)
+                with os.fdopen(pid_fd, "r+b") as handle:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    try:
+                        yield
+                    finally:
+                        try:
+                            handle.seek(0)
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+            finally:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                try:
+                    gate.seek(0)
+                    msvcrt.locking(gate.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        return
+
+    import fcntl
+
     with os.fdopen(os.open(_watch_file(db, "active"), flags, 0o600), "r+b") as gate:
         try:
             fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -242,10 +277,33 @@ def watch_registration(db):
 
 
 def _registered(db, pid):
+    lock_path = _watch_file(db, pid)
+    if os.name == "nt":
+        import msvcrt
+
+        if not lock_path.exists():
+            return False
+        try:
+            fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r+b") as handle:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        except OSError:
+            return False
+        return False
+
     import fcntl
 
     try:
-        fd = os.open(_watch_file(db, pid), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)

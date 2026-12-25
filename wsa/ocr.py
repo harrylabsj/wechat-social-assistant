@@ -346,8 +346,12 @@ def _compile_swift(source: Path, binary: Path) -> Path:
 
 
 def frontmost_window_id(allowed_apps: tuple[str, ...] = ()) -> int:
-    if platform.system() != "Darwin":
-        raise CaptureError("window capture currently supports macOS only.", stage="window_lookup", code="unsupported_platform")
+    system = platform.system()
+    if system == "Windows":
+        from . import windows_capture
+        return windows_capture.frontmost_window_id(allowed_apps)
+    if system != "Darwin":
+        raise CaptureError("window capture supports macOS and Windows only.", stage="window_lookup", code="unsupported_platform")
     try:
         binary = ensure_frontmost_window_helper()
     except Exception as exc:
@@ -390,6 +394,12 @@ def parse_crop_spec(spec: str) -> CropRegion:
 
 
 def image_size(image_path: Path | str) -> tuple[int, int]:
+    if platform.system() == "Windows":
+        from . import windows_capture
+        try:
+            return windows_capture.png_image_size(image_path)
+        except (OSError, ValueError) as exc:
+            raise CaptureError(str(exc), stage="capture", code="image_size_failed") from exc
     result = _run(
         ["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(image_path)],
         timeout=SIPS_TIMEOUT_SECONDS,
@@ -434,6 +444,13 @@ def resolve_crop_region(
 
 def crop_image(image_path: Path | str, region: CropRegion) -> None:
     path = Path(image_path)
+    if platform.system() == "Windows":
+        from . import windows_capture
+        try:
+            windows_capture.crop_png_file(path, region.x, region.y, region.width, region.height)
+            return
+        except (OSError, ValueError) as exc:
+            raise CaptureError(str(exc), stage="capture", code="crop_failed") from exc
     temp_path = path.with_name(f"{path.stem}.crop{path.suffix}")
     result = _run(
         [
@@ -460,6 +477,9 @@ def frontmost_app_name() -> str | None:
 
 
 def frontmost_app_status() -> FrontmostAppStatus:
+    if platform.system() == "Windows":
+        from . import windows_capture
+        return windows_capture.frontmost_app_status()
     swift_status = _frontmost_app_from_swift()
     if swift_status.name:
         return swift_status
@@ -534,6 +554,9 @@ def _needs_build(source: Path, binary: Path) -> bool:
 
 def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
     """Inspect the same immutable snapshot twice. Only OCR the chat if the header passes."""
+    if platform.system() == "Windows":
+        from . import windows_capture
+        return windows_capture.direct_ocr_windows(image_path, retain=retain, on_skip=on_skip, crop_only=crop_only)
     from .direct import body_looks_like_group, resolve_header, search_anchor
     binary = ensure_ocr_helper()
 

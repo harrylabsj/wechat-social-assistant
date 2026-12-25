@@ -1,7 +1,7 @@
 {
   "name": "haina-wechat-social-expert",
-  "version": "2.2.7",
-  "description": "WorkBuddy relationship assistant with bundled wechat-watch, local search, commitments and reviewed drafts. Python 3.11+ required. Foreground capture on macOS only.",
+  "version": "2.2.8",
+  "description": "WorkBuddy relationship assistant with bundled wechat-watch, local search, commitments and reviewed drafts. Python 3.11+ required. Foreground capture on macOS and Windows.",
   "author": {
     "name": "HaiDong Jiang"
   },
@@ -26,7 +26,7 @@
     "en": "Social Assistant"
   },
   "displayDescription": {
-    "zh": "在 WorkBuddy 管理人脉档案、简报和待办。需 Python 3.11+。仅 Mac 支持前台窗口采集，Windows 可整理资料、查看记录和保存本机策略。",
+    "zh": "基于本地可见微信聊天记录，整理联系人背景与待办，识别值得跟进的人，扩大人脉管理范围，并生成需要你审核的沟通草稿。",
     "en": "Search locally captured chats, review priorities, manage commitments and approve drafts in WorkBuddy. No automatic sending."
   },
   "avatar": "avatars/wechat-social-assistant.png",
@@ -56,12 +56,12 @@
       "en": "Open my contact workspace"
     },
     {
-      "zh": "哪些联系人还没有分类或标签？先给我建议",
-      "en": "Suggest categories and tags for incomplete contacts"
+      "zh": "今天有哪些需要跟进",
+      "en": "Who and what needs follow-up today?"
     },
     {
-      "zh": "看看私聊里有哪些待确认的待办",
-      "en": "Review tasks extracted from private chats"
+      "zh": "哪些人脉需要今天维护",
+      "en": "Which relationships need maintenance today?"
     }
   ],
   "dependencies": {}

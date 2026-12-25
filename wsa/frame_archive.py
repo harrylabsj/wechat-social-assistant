@@ -34,7 +34,7 @@ def _open(db, write):
     if ledger.is_symlink():
         raise ValueError("截图登记文件不能为符号链接")
     if write:
-        fd = os.open(ledger, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        fd = os.open(ledger, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
         os.close(fd)
     conn = sqlite3.connect(ledger.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=2)
     conn.execute("pragma trusted_schema=off")

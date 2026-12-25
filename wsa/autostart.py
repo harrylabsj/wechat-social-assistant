@@ -1,15 +1,97 @@
-"""Opt-in macOS login item for the current user's foreground WeChat watcher."""
+"""Opt-in macOS / Windows login item for the current user's foreground WeChat watcher."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import subprocess
 import sys
 import tempfile
 
 LABEL = "com.harrylabsj.wechat-social-assistant.watch"
+WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WIN_RUN_NAME = "WeChatSocialAssistantWatch"
+
+
+def _windows_python() -> str:
+    exe = Path(sys.executable)
+    if exe.name.lower() == "python.exe":
+        pythonw = exe.with_name("pythonw.exe")
+        if pythonw.is_file():
+            return str(pythonw)
+    return str(exe)
+
+
+def _windows_command(db: Path) -> str:
+    args = [
+        _windows_python(), "-E", "-m", "wsa.cli", "--db", str(db),
+        "watch", "--mode", "window", "--captures-dir", str(db.parent / "captures"), "--service",
+    ]
+    return subprocess.list2cmdline(args)
+
+
+def _read_windows_run() -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, WIN_RUN_NAME)
+            return str(value) if value else None
+    except FileNotFoundError:
+        return None
+
+
+def windows_login_db() -> Path | None:
+    cmd = _read_windows_run()
+    if not cmd:
+        return None
+    try:
+        tokens = shlex.split(cmd, posix=False)
+    except ValueError:
+        return None
+    cleaned = [t.strip('"') for t in tokens]
+    for idx, token in enumerate(cleaned):
+        if token == "--db" and idx + 1 < len(cleaned):
+            return Path(cleaned[idx + 1])
+    return None
+
+
+def _manage_windows(db: Path, action: str) -> str:
+    import winreg
+
+    existing = _read_windows_run()
+    existing_db = windows_login_db()
+    if action == "status":
+        if existing is None:
+            return "登录自启未配置。"
+        return (f"登录自启已配置（Windows 当前用户启动项）。运行状态请用 status 查看。"
+                f"\n数据库：{existing_db or '未知'}\n截图目录：{(existing_db.parent / 'captures') if existing_db else '未知'}")
+    if existing_db and existing_db.resolve() != db:
+        raise ValueError("登录项属于其他资料库，请用 autostart status 查看后指定原库。")
+    if action == "disable":
+        if existing is None:
+            return "登录自启未配置。"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            try:
+                winreg.DeleteValue(key, WIN_RUN_NAME)
+            except FileNotFoundError:
+                pass
+        return "已关闭 Windows 登录自启，手动启动的 watch 不受影响。"
+    if action != "enable":
+        raise ValueError("未知的自启操作。")
+    cmd = _windows_command(db)
+    if existing == cmd:
+        return "登录自启已配置，未重复启动。"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY) as key:
+        winreg.SetValueEx(key, WIN_RUN_NAME, 0, winreg.REG_SZ, cmd)
+    return (f"已配置下次登录 Windows 时自动采集前台微信窗口，本次不启动。\n数据库：{db}"
+            f"\n截图目录：{db.parent / 'captures'}")
 
 
 def _job(db: Path) -> dict:
@@ -59,10 +141,12 @@ def _read_job(path: Path) -> dict | None:
 
 
 def manage(db_path: Path, action: str) -> str:
-    if sys.platform != "darwin":
-        raise ValueError("登录自启仅支持 macOS。")
-    path = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
     db = db_path.expanduser().resolve()
+    if sys.platform == "win32":
+        return _manage_windows(db, action)
+    if sys.platform != "darwin":
+        raise ValueError("登录自启仅支持 macOS 与 Windows。")
+    path = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
     existing = _read_job(path)
     if action == "status":
         if existing is None:

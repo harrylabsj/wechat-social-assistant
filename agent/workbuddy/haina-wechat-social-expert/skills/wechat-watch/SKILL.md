@@ -7,11 +7,11 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 
 ## 采集设置与结果核实
 
-- probe 确认绑定后查 watch_status。只有 macOS 支持实时前台截图。Windows 的 capture_supported=false、policy_only=true 表示可读取本机记录、保存本机策略，没有实时采集进程。不会同步或远程控制另一台 Mac。可用文字录入、查询本机既有记录，或在授权后预览资料卡截图。未运行的 OCR、权限检查、资料完整性检查只写“未验证”。
-- 先读后改，明确授权后才执行。更改保留期先调用 retention_preview。watch_config 只传用户指定的字段，watch_pause 的 minutes=120 表示暂停两小时，watch_resume 清除暂停策略。每次写入后再查 watch_status，分别报告时段 hours、间隔 interval_seconds（秒）、原图保留 retention_days（天，0 为关闭自动清理）、paused 和 resume_at（本地时间）。按“已核实、已保存、未执行或未知”分列。Windows 只能说策略已保存，不能声称已启动、暂停了真实进程或正在清理图片。
+- probe 确认绑定后查 watch_status。macOS 与 Windows 均支持实时前台微信窗口采集与本机离线 OCR（Linux 仅支持 policy_only 策略保存与资料整理）。不会同步或远程控制其他设备。可用文字录入、查询本机既有记录，或预览资料卡截图。未运行的 OCR 或资料完整性检查只写“未验证”。
+- 先读后改，明确确认后才执行。更改保留期先调用 retention_preview。watch_config 只传用户指定的字段，watch_pause 的 minutes=120 表示暂停两小时，watch_resume 清除暂停策略。每次写入后再查 watch_status，分别报告时段 hours、间隔 interval_seconds（秒）、原图保留 retention_days（天，0 为关闭自动清理）、paused 和 resume_at（本地时间）。按“已核实、已保存、未执行或未知”分列。若 capture_supported=false（如 Linux），只能说策略已保存，不能声称已启动、暂停了真实进程或正在清理图片。
 - last_capture 是本次服务成功处理时间，last_stored_at 是当前库最近可见的采集入库时间，均非聊天发送时间。缺失、空值或失败就写“未知/无可核实记录”。需要内容时按授权查询 recent_captures 或 recent_messages，只有与目标时间匹配才引用。last_result 和 last_filter_reason 只能说明最近一次结果，不能用一小时零记录断定空库、授权失败或 OCR 故障。用户要求文件时按指定路径和格式写入并核对，未经允许不导出私人正文。
 
-以下关于前台、进程启动和实际截屏的说明仅适用于 macOS。
+以下关于前台、进程启动和实际截屏的说明适用于 macOS 与 Windows。
 
 仅处理一对一私聊。顶部标题含括号人数的窗口为群聊，群聊、系统页、未知页均跳过，不查群聊、不读左栏、不绕过过滤查看历史原文。截图时间不等于发言时间，误识别时请提醒用户核对。
 
@@ -20,7 +20,7 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 只通过本专家的 wsa-runtime 和它的调用表操作。不要寻找同名全局技能。用户只在当前对话里选择和确认。不要将脚本、路径、确认词或记录编号交给用户操作。
 
 - 问“现在会截屏吗”先看 watch_status。依次核对 state、hours、paused、last_capture、last_result 和 errors。没有 last_capture 时说明本进程暂无成功记录。即使运行中也只处理前台可见的微信窗口。今天新增的片段不代表完整聊天。
-- 开启前按 consented-capture 说明采集范围和保留规则。仅在 macOS 获用户确认后使用 watch_start，随后回读。本专家不修改系统设置或登录项，也不为排查问题启动第二个进程。
+- 开启前按 consented-capture 说明采集范围和保留规则。仅在 macOS 或 Windows 获用户确认后使用 watch_start，随后回读。本专家不修改系统设置或登录项，也不为排查问题启动第二个进程。
 - “暂停两小时”使用 watch_pause 和 minutes=120。恢复用 watch_resume，停止用 watch_stop。工作时段或间隔用 watch_config，保留其他设置。变更后回读，报告生效时段与剩余限制。
 - 调整原图清理前先看 retention_preview，天数默认 7 天。不要把定时提醒写进采集服务。用户要求安排每日提醒时在 WorkBuddy 查询是否已有同一任务，确认时间后只设置通用提示，查看内容须用户主动发起。
 

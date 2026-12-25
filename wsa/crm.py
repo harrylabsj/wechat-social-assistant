@@ -17,7 +17,7 @@ from .store import PROFILE_SCHEMA, connect, now_iso
 
 CONFIRM = "update contact profiles"
 VISIBILITY_CONFIRM = "update contact visibility"
-FIELDS = {"category":40, "notes":2000, "company":100, "role":80, "context":160, "priority":8, "next_followup":160}
+FIELDS = {"category":40, "notes":2000, "company":100, "role":80, "context":160, "priority":8, "next_followup":160, "cadence_days":4}
 HIDDEN_KEYS = ("hidden", "hidden_at", "hidden_reason")
 PRIORITIES = ("核心", "重要", "普通")
 MANUAL = ("manual", "dashboard-text")
@@ -65,6 +65,9 @@ def _patch(old, change):
         value = _text(change[field],limit,multiline=field=="notes")
         if field=="priority" and value and value not in PRIORITIES:
             raise ValueError("重要程度须为核心、重要或普通。")
+        if field=="cadence_days" and value:
+            from .maintenance import parse_cadence_days
+            value = str(parse_cadence_days(value))
         if field=="category" and re.search(r"[,，、;；]",value):
             raise ValueError("每位联系人仅可设置一个分类。")
         if value:

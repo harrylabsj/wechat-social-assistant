@@ -33,7 +33,7 @@ class WorkbenchTests(unittest.TestCase):
                 self.assertEqual(manifest["quickPrompts"][0]["zh"],"打开人脉工作台")
                 self.assertEqual(manifest["profession"]["zh"],"社交人脉助手")
                 self.assertEqual([tag["zh"] for tag in manifest["tags"]], ["人脉档案", "同步微信", "智能助手"])
-                self.assertNotIn("微信", json.dumps({k: v for k, v in manifest.items() if k != "tags"}, ensure_ascii=False))
+                self.assertNotIn("微信", json.dumps({k: v for k, v in manifest.items() if k not in ("tags", "displayDescription")}, ensure_ascii=False))
                 agent = z.read(manifest["agents"][0].removeprefix("./")).decode()
                 self.assertIn("profession:\n  zh: 社交人脉助手", agent)
                 self.assertIn("人脉工作台 · 社交人脉助手", z.read("skills/wsa-runtime/scripts/desk.html").decode())

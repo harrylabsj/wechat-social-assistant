@@ -265,7 +265,58 @@ class MacOSAccessibilityConnector:
         return ConnectorStatus(self.name, trusted, detail, can_read_text=trusted)
 
 
+class WindowsWindowCaptureConnector:
+    name = "windows-window-capture"
+
+    def capture(self, request: CaptureRequest) -> Path:
+        from . import windows_capture
+        from .ocr import crop_image, frontmost_window_id, resolve_crop_region
+
+        wid = request.window_id or frontmost_window_id()
+        path = windows_capture.capture_window_png(request.output_path, wid)
+        region = resolve_crop_region(path, crop=request.crop, crop_preset=request.crop_preset)
+        if region:
+            crop_image(path, region)
+        return path
+
+    def status(self) -> ConnectorStatus:
+        available = platform.system() == "Windows"
+        detail = "window capture uses the foreground Win32 window handle" if available else "requires Windows"
+        return ConnectorStatus(self.name, available, detail, can_capture=available)
+
+    def read_text(self) -> TextCapture:
+        raise RuntimeError("window capture connector does not expose a text tree")
+
+
+class WindowsScreenCaptureConnector:
+    name = "windows-screen-capture"
+
+    def capture(self, request: CaptureRequest) -> Path:
+        from . import windows_capture
+        from .ocr import crop_image, resolve_crop_region
+
+        path = windows_capture.capture_screen_png(request.output_path)
+        region = resolve_crop_region(path, crop=request.crop, crop_preset=request.crop_preset)
+        if region:
+            crop_image(path, region)
+        return path
+
+    def status(self) -> ConnectorStatus:
+        available = platform.system() == "Windows"
+        detail = "Win32 screen capture available" if available else "requires Windows"
+        return ConnectorStatus(self.name, available, detail, can_capture=available)
+
+    def read_text(self) -> TextCapture:
+        raise RuntimeError("screen capture connector does not expose a text tree")
+
+
 def capture_connector(mode: str) -> CaptureConnector:
+    if platform.system() == "Windows":
+        if mode == "screen":
+            return WindowsScreenCaptureConnector()
+        if mode == "window":
+            return WindowsWindowCaptureConnector()
+        raise ValueError("mode must be 'screen' or 'window'")
     if mode == "screen":
         return MacOSScreenCaptureConnector()
     if mode == "window":
@@ -280,6 +331,11 @@ def text_connector(mode: str = "accessibility") -> CaptureConnector:
 
 
 def connector_statuses() -> tuple[ConnectorStatus, ...]:
+    if platform.system() == "Windows":
+        return (
+            WindowsWindowCaptureConnector().status(),
+            WindowsScreenCaptureConnector().status(),
+        )
     return (
         MacOSWindowCaptureConnector().status(),
         MacOSScreenCaptureKitConnector().status(),
