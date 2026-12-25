@@ -16,7 +16,7 @@
 
 ### 完整窗口定时存档
 
-默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字进入资料库。
+默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字、群聊中本地已有联系人的发言（带群聊来源标记）以及朋友资料卡信息进入资料库。
 
 问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
 

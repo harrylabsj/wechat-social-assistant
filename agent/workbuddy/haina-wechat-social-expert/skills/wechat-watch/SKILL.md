@@ -13,7 +13,7 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 
 以下关于前台、进程启动和实际截屏的说明适用于 macOS 与 Windows。
 
-仅处理一对一私聊。顶部标题含括号人数的窗口为群聊，群聊、系统页、未知页均跳过，不查群聊、不读左栏、不绕过过滤查看历史原文。截图时间不等于发言时间，误识别时请提醒用户核对。
+采集范围包括一对一私聊、群聊中已存在本地数据库的联系人（朋友）发言，以及朋友资料页（含微信号）。顶部标题含括号人数的窗口为群聊：群聊本身不建联系人、陌生群成员发言跳过，仅采集本地已有联系人在群内的发言并标记来源群聊名称（`group_name`），展示这些对话时也需注明来自哪个群聊。系统页、未知页均跳过，不读左栏。截图时间不等于发言时间，误识别时请提醒用户核对。
 
 “过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查文字入库次数用 recent_captures，截图次数查 watch_status.saved_frames。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
 
@@ -28,11 +28,11 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 
 ### 采集诊断
 
-用 watch_status 查看 last_result、last_filter_reason 与 last_filter_at。background_app（微信不在前台）、screen_locked（系统锁屏）、no_visible_window（微信在前台但无可见窗口，窗口恢复后自动继续）与 window_switched（采集期间窗口切换）均属于正常跳过，不计入 errors。group 表示明确群聊，system 表示系统界面。empty_header（未定位右侧会话区或标题为空）、missing_divider、missing_title、weak_title、missing_search、ambiguous_title、ambiguous_marker、no_wide_match、conflicting_title 为标题证据不足，empty_body 为正文识别为空。证据不足会在下一个采集周期重试。真实异常会记录 last_error_stage、last_error_reason、last_error_at、consecutive_errors、backoff_until 与恢复时间 recovered_at，并对连续真实异常自动退避重试。原因仅对应最后一次过滤，结合时间报告。unchanged 仅表示画面相同，不能当成已入库。不得推测缺少权限、关闭群聊过滤或直接读取原图。
+用 watch_status 查看 last_result、last_filter_reason 与 last_filter_at。background_app（微信不在前台）、screen_locked（系统锁屏）、no_visible_window（微信在前台但无可见窗口，窗口恢复后自动继续）与 window_switched（采集期间窗口切换）均属于正常跳过，不计入 errors。group 表示群聊窗口中当前画面无本地已知好友发言（若有已知好友发言会自动采集并标记来源群聊），system 表示系统界面。empty_header（未定位右侧会话区或标题为空）、missing_divider、missing_title、weak_title、missing_search、ambiguous_title、ambiguous_marker、no_wide_match、conflicting_title 为标题证据不足，empty_body 为正文识别为空。证据不足会在下一个采集周期重试。真实异常会记录 last_error_stage、last_error_reason、last_error_at、consecutive_errors、backoff_until 与恢复时间 recovered_at，并对连续真实异常自动退避重试。原因仅对应最后一次过滤，结合时间报告。unchanged 仅表示画面相同，不能当成已入库。不得推测缺少权限、关闭群聊过滤或直接读取原图。
 
 ### 完整窗口定时存档
 
-默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字进入资料库。
+默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字、群聊中本地已有联系人的发言（带群聊来源标记）以及朋友资料卡信息进入资料库。
 
 问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
 
