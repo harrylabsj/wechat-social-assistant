@@ -2,6 +2,13 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## v2.2.9 - 2026-12-25
+
+- 新增群聊中本地已知好友的发言采集：只采集本地已存在的联系人，跳过未知群成员与已隐藏联系人，记录来源群聊 `group_name`；新增 `capture_group_friends` 开关（默认开启，可关闭）。
+- 新增朋友资料页自动识别与 `wechat_id` 存储：支持微信号/手机号提取，并同步到 `people.wechat_id` 与朋友资料卡。
+- 修复 OCR 与时间线：同步 macOS/Windows 输入框分隔线检测，修复宽气泡折行与彩色表情遮罩识别，并收紧表情边缘漂移去重的语义保护。
+- 修复群聊发言人分段与去重、群聊待办来源标记、`hot_unfulfilled` 承诺召回及代码审查发现的其他问题。
+
 ## v2.2.8 - 2026-12-25
 
 - 补齐 Windows 前台微信窗口采集全链路，与 macOS 能力对齐：

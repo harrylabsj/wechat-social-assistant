@@ -28,6 +28,8 @@ class Desk(ThreadingHTTPServer):
         self.last = time.monotonic()
         self.names = {}
         self.lock = threading.Lock()
+        self.dir_cache = None
+        self.person_cache = {}
         self.identifier = secrets.token_hex(16)
         self.html = (HERE / "desk.html").read_text(encoding="utf-8")
         try:
@@ -96,33 +98,53 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(503, {"code": "read_failed", "error": "无法读取资料库结构，请检查数据库状态。"})
             if schema_ver > 9 or schema_ver < 6:
                 return self.send(503, {"code": "version_too_old", "error": "资料库版本与当前工作台不兼容，请在对话中处理升级。"})
+            db_path = Path(srv.db)
+            wal_path = Path(str(db_path) + "-wal")
+            st_db = db_path.stat()
+            st_wal = wal_path.stat() if wal_path.is_file() else None
+            db_sig = (st_db.st_mtime_ns, st_db.st_size, st_wal.st_mtime_ns if st_wal else 0, st_wal.st_size if st_wal else 0)
             if self.path == "/directory":
-                data = read_directory(srv.db)
-                crm = data["crm"]
-                # The landing page has no private transcript, note or evidence payload.
                 with srv.lock:
-                    existing = {name: ref for ref, name in srv.names.items()}
-                    names = {}
-                    for card in crm["contacts"]:
-                        ref = existing.get(card["name"]) or secrets.token_hex(12)
-                        names[ref] = card["name"]
-                        card["ref"] = ref
-                        for field in ("timeline","notes","tasks","next_action","context","next_followup"):
-                            card.pop(field,None)
-                    for task in crm["tasks"]:
-                        task.pop("evidence",None)
-                    srv.names = names
-                result = dict(crm=crm, generated_at=data["generated_at"],
-                              capabilities=data.get("capabilities", []), state="ready" if (crm["contacts"] or crm.get("friend_cards")) else "no_data")
+                    cached = srv.dir_cache if srv.dir_cache and srv.dir_cache[0] == db_sig else None
+                if cached is not None:
+                    result = cached[1]
+                else:
+                    data = read_directory(srv.db)
+                    crm = data["crm"]
+                    # The landing page has no private transcript, note or evidence payload.
+                    with srv.lock:
+                        existing = {name: ref for ref, name in srv.names.items()}
+                        names = {}
+                        for card in crm["contacts"]:
+                            ref = existing.get(card["name"]) or secrets.token_hex(12)
+                            names[ref] = card["name"]
+                            card["ref"] = ref
+                            for field in ("timeline","notes","tasks","next_action","context","next_followup"):
+                                card.pop(field,None)
+                        for task in crm["tasks"]:
+                            task.pop("evidence",None)
+                        srv.names = names
+                        result = dict(crm=crm, generated_at=data["generated_at"],
+                                      capabilities=data.get("capabilities", []), state="ready" if (crm["contacts"] or crm.get("friend_cards")) else "no_data")
+                        srv.dir_cache = (db_sig, result)
+                        srv.person_cache.clear()
             elif self.path.startswith("/person/"):
                 ref = self.path[8:]
                 with srv.lock:
                     person_name = srv.names.get(ref)
+                    cached_p = srv.person_cache.get(person_name) if person_name else None
                 if not person_name:
                     return self.send(404, {"code": "no_match", "error": "未找到请求的内容。"})
-                result = read_directory(srv.db, name=person_name)
-                if not result.get("contact"):
-                    return self.send(404, {"code": "no_match", "error": "该联系人当前不可访问。"})
+                if cached_p and cached_p[0] == db_sig:
+                    result = cached_p[1]
+                else:
+                    result = read_directory(srv.db, name=person_name)
+                    if not result.get("contact"):
+                        return self.send(404, {"code": "no_match", "error": "该联系人当前不可访问。"})
+                    with srv.lock:
+                        if len(srv.person_cache) >= 64:
+                            srv.person_cache.clear()
+                        srv.person_cache[person_name] = (db_sig, result)
             else:
                 return self.send(404, {"code": "no_match", "error": "未找到请求的内容。"})
             srv.last = time.monotonic()

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
 import statistics
@@ -17,6 +18,7 @@ from .layout import split_window, UNASSIGNED
 from .observations import OCRObservation
 
 
+@lru_cache(maxsize=16384)
 def normalized(text):
     return "".join(unicodedata.normalize("NFKC", text).split()).casefold()
 
