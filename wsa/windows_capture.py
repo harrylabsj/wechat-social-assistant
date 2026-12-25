@@ -277,19 +277,24 @@ def detect_input_top(width: int, height: int, rgba: bytes | bytearray, left: int
     xs = list(range(left + 8, width - width // 50, x_step))
     if not xs:
         return fallback
-    minimum = len(xs) * 3 // 4
-    lo = max(header + 40, height * 45 // 100)
+    minimum = len(xs) * 4 // 5
+    # Restrict search strictly to the bottom input-box band (64%..92% of window height)
+    # so horizontal lines inside chat content/images in the middle of the window never truncate body OCR.
+    lo = max(header + 40, height * 64 // 100)
     hi = min(height - 20, height * 92 // 100)
     if lo >= hi:
         return fallback
     cluster_start = 0
     last_hit = 0
     for y in range(lo, hi):
-        hits = 0
-        for x in xs:
-            if abs(gray(x, y) - gray(x, y - 1)) >= 4:
-                hits += 1
+        row_grays = [gray(x, y) for x in xs]
+        hits = sum(1 for x, g in zip(xs, row_grays) if abs(g - gray(x, y - 1)) >= 4)
         if hits >= minimum:
+            # Verify the candidate line itself is horizontally uniform (a real UI divider, not content).
+            med = sorted(row_grays)[len(row_grays) // 2]
+            uniform = sum(1 for g in row_grays if abs(g - med) <= 6)
+            if uniform < minimum:
+                continue
             if last_hit == 0 or y - last_hit > 6:
                 cluster_start = y
             last_hit = y

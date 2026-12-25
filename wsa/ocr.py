@@ -619,11 +619,14 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
         masked_tmp = None
 
     try:
-        if masked_tmp is not None and not retain:
+        if masked_tmp is not None:
             res_masked = _run([str(binary), str(masked_tmp), "body", str(x), "discard"], timeout=OCR_TIMEOUT_SECONDS)
             if res_masked.returncode:
                 raise CaptureError("私聊区域识别失败", stage="ocr", code="ocr_failed")
             body = _parse_ocr_output(res_masked.stdout)
+            if retain:
+                # Retain the cropped private body image (with emoji mask applied) on disk.
+                scan("body", str(x), "crop")
         else:
             body = scan("body", str(x), "retain" if retain else "discard")
     finally:

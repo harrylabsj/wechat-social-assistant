@@ -117,8 +117,12 @@ class MaintenanceAndDigestTests(unittest.TestCase):
 
         # 2. Already-fulfilled outgoing message must not false-positive in hot_unfulfilled.
         self._add("已交付客户", "已交付客户：麻烦发下资料\n我：已经发给你了，请查收", "2026-12-25T13:00:00+08:00")
+        # 2b. Benign reply ("好的谢谢") after our promise must NOT erase hot_unfulfilled.
+        self._add("王五", "王五：怎么用呢\n我：稍晚拉群哈\n王五：好的谢谢", "2026-12-25T13:30:00+08:00")
         digest = maintenance.daily_followup_digest(self.db, {"days": 14}, now=self.now)
-        self.assertNotIn("已交付客户", [x["name"] for x in digest["hot_unfulfilled"]])
+        hot_names = [x["name"] for x in digest["hot_unfulfilled"]]
+        self.assertNotIn("已交付客户", hot_names)
+        self.assertIn("王五", hot_names)
 
         # 3. Active snooze filters contact out of both digest and maintenance_due.
         workbuddy.call(self.db, "feedback", {

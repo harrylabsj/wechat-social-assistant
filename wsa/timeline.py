@@ -630,18 +630,29 @@ def _possible_glyph_drift(x, y):
     return len(changes) == 1 and not re.search(r"[0-9不无勿未非别否莫]", changes[0])
 
 
+_SEMANTIC_GUARD_RE = re.compile(
+    r"[0-9A-Za-z零一二三四五六七八九十百千万两半几不无勿未非别否莫没]|明天|昨天|今天|前天|后天|周[一二三四五六日天]|星期|礼拜|上午|下午|晚上|早上|取消|延期"
+)
+_NON_CJK_EMOJI_NOISE_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]")
+
+
 def _possible_emoji_edge_drift(x, y):
-    """Same bubble whose leading/trailing emoji icons were misread differently across frames."""
+    """Same bubble whose leading/trailing emoji icons were misread differently across frames.
+
+    Never collapses semantic changes such as Chinese numerals, weekdays, lettered plans
+    (e.g. 方案A vs 方案B), or negations.
+    """
     if not x or not y or abs(len(x) - len(y)) > 2:
         return False
-    # Common suffix (e.g. "昨老的太幸福了" vs "哈的吃太幸福了")
+    # Common suffix (e.g. "昨老的太幸福了" vs "哈的吃太幸福了" where leading emoji icons were misread)
     suf = 0
     while suf < min(len(x), len(y)) and x[-1 - suf] == y[-1 - suf]:
         suf += 1
     if suf >= 4:
         dx, dy = x[: len(x) - suf], y[: len(y) - suf]
-        if 1 <= max(len(dx), len(dy)) <= 4 and not re.search(r"[0-9不无勿未非别否莫]", dx + dy):
-            if max(len(dx), len(dy)) >= 2 or bool(re.search(r"[^\u4e00-\u9fff]", dx + dy)):
+        if 1 <= max(len(dx), len(dy)) <= 4 and not _SEMANTIC_GUARD_RE.search(dx + dy):
+            # Require either non-alphanumeric symbol/emoji drift OR multi-char (2..4) leading garbage.
+            if _NON_CJK_EMOJI_NOISE_RE.search(dx + dy) or (len(dx) >= 2 and len(dy) >= 2):
                 return True
     # Common prefix (e.g. "我现在也退休了③" vs "我现在也退休了o")
     pre = 0
@@ -649,8 +660,8 @@ def _possible_emoji_edge_drift(x, y):
         pre += 1
     if pre >= 4:
         dx, dy = x[pre:], y[pre:]
-        if 1 <= max(len(dx), len(dy)) <= 4 and not re.search(r"[0-9不无勿未非别否莫]", dx + dy):
-            if max(len(dx), len(dy)) >= 2 or bool(re.search(r"[^\u4e00-\u9fff]", dx + dy)):
+        if 1 <= max(len(dx), len(dy)) <= 4 and _NON_CJK_EMOJI_NOISE_RE.search(dx + dy):
+            if not re.search(r"[0-9不无勿未非别否莫]", dx + dy):
                 return True
     return False
 

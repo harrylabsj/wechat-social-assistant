@@ -229,7 +229,7 @@ def extract_group_friend_messages(
         active_rows = []
         last_y = None
 
-    for r in rows:
+    for idx_r, r in enumerate(rows):
         text = r.text.strip()
         rel_x = (r.bbox_x - pane_left) / pane_w
         rel_right = (r.bbox_x + r.bbox_width - pane_left) / pane_w
@@ -264,11 +264,29 @@ def extract_group_friend_messages(
                 last_y = r.bbox_y
                 continue
 
-        # Check if this row looks like an UNKNOWN member's sender label:
-        # a vertical gap larger than intra-bubble line spacing (> 0.032) starts a new message block.
+        # Check if this row looks like an UNKNOWN member's sender label or a new block:
+        # 1) Inside a single WeChat chat bubble, wrapped lines are tightly spaced (gap <= 0.016).
+        #    Any larger vertical gap (> 0.016) starts a new message block.
+        # 2) Even with tight spacing, a short, punctuation-free, smaller/label-like left line
+        #    followed immediately by another left body line is treated as an unknown member label.
         if active_friend is not None:
             gap = (last_y - (r.bbox_y + r.bbox_height)) if last_y is not None else 0.0
-            if gap > 0.032:
+            max_gap = 0.032 if not active_rows else 0.016
+            if gap > max_gap:
+                flush()
+                continue
+            prev_row = active_rows[-1] if active_rows else None
+            nxt_row = rows[idx_r + 1] if idx_r + 1 < len(rows) else None
+            looks_unknown_sender = (
+                prev_row is not None
+                and nxt_row is not None
+                and rel_x <= 0.35
+                and len(text) <= 16
+                and not re.search(r"[。！？!?，,；;：:]", text)
+                and r.bbox_height <= prev_row.bbox_height * 0.90
+                and ((nxt_row.bbox_x - pane_left) / pane_w) <= 0.35
+            )
+            if looks_unknown_sender:
                 flush()
                 continue
             # Must align roughly with the left bubble column.

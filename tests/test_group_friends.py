@@ -20,10 +20,10 @@ class GroupFriendsTests(unittest.TestCase):
         # Existing local contacts (known friends)
         ingest_capture(self.db, raw_text="张三：下周一起吃个饭", contact_hint="张三", source="manual")
         ingest_capture(self.db, raw_text="李四：收到", contact_hint="李四", source="manual")
-        # Hidden contact must NOT be captured from groups
-        ingest_capture(self.db, raw_text="已隐藏人：你好", contact_hint="已隐藏人", source="manual")
+        # Hidden contact must NOT be captured from groups (use declared placeholder name 王五)
+        ingest_capture(self.db, raw_text="王五：你好", contact_hint="王五", source="manual")
         workbuddy.call(self.db, "set_contact_visibility", {
-            "name": "已隐藏人",
+            "name": "王五",
             "visible": False,
             "confirmed": True,
             "confirmation_text": crm.VISIBILITY_CONFIRM,
@@ -44,7 +44,7 @@ class GroupFriendsTests(unittest.TestCase):
         known = group_friends.load_known_friends(self.db)
         self.assertIn("张三", known)
         self.assertIn("李四", known)
-        self.assertNotIn("已隐藏人", known)
+        self.assertNotIn("王五", known)
 
         body_obs = [
             OCRObservation("10:30", 0.99, 0.58, 0.88, 0.06, 0.018, source="vision-right-body"),
@@ -56,7 +56,7 @@ class GroupFriendsTests(unittest.TestCase):
             OCRObservation("陌生路人甲", 0.99, 0.34, 0.67, 0.08, 0.018, source="vision-right-body"),
             OCRObservation("好的收到，我准时参加", 0.99, 0.34, 0.63, 0.20, 0.022, source="vision-right-body"),
             # Hidden contact speaks -> must be ignored
-            OCRObservation("已隐藏人", 0.99, 0.34, 0.54, 0.08, 0.018, source="vision-right-body"),
+            OCRObservation("王五", 0.99, 0.34, 0.54, 0.08, 0.018, source="vision-right-body"),
             OCRObservation("我也会来", 0.99, 0.34, 0.50, 0.12, 0.022, source="vision-right-body"),
             # Known friend 李四 speaks
             OCRObservation("李四", 0.99, 0.34, 0.41, 0.05, 0.018, source="vision-right-body"),
@@ -123,6 +123,22 @@ class GroupFriendsTests(unittest.TestCase):
         self.assertEqual(outcome, "inserted")
         zs_detail = read_directory(self.db, name="张三")["contact"]
         self.assertTrue(any(e.get("group_name") == "产品共创群" for e in zs_detail["timeline"]))
+
+    def test_tightly_spaced_unknown_member_never_merges_into_previous_friend(self):
+        known = group_friends.load_known_friends(self.db)
+        # Tightly spaced unknown member (gap = 0.010) right below 张三's message.
+        body_obs = [
+            OCRObservation("张三", 0.99, 0.34, 0.83, 0.05, 0.018, source="vision-right-body"),
+            OCRObservation("大家下午三点开个短会", 0.99, 0.34, 0.79, 0.25, 0.022, source="vision-right-body"),
+            OCRObservation("陌生路人甲", 0.99, 0.34, 0.762, 0.08, 0.018, source="vision-right-body"),
+            OCRObservation("好的收到，我准时参加", 0.99, 0.34, 0.73, 0.22, 0.022, source="vision-right-body"),
+        ]
+        msgs = group_friends.extract_group_friend_messages(body_obs, "AI蓝军", known, pane_left=0.28)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].person_name, "张三")
+        self.assertEqual(msgs[0].body, "大家下午三点开个短会")
+        self.assertNotIn("陌生路人甲", msgs[0].body)
+        self.assertNotIn("准时参加", msgs[0].body)
 
 
 if __name__ == "__main__":

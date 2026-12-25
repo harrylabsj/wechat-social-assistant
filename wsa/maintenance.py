@@ -210,13 +210,20 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         last_bubble = bubbles[-1]
         is_hot = False
         if delta_hours <= 48:
-            last_text = last_bubble["text"]
-            if last_bubble["direction"] == "outgoing":
-                is_hot = bool(_OUTGOING_PROMISE_RE.search(last_text) and not _ALREADY_DONE_RE.search(last_text))
-            elif last_bubble["direction"] == "incoming":
-                is_hot = bool(_INCOMING_HOT_RE.search(last_text))
-            else:
-                is_hot = bool(_OUTGOING_PROMISE_RE.search(last_text) and not _ALREADY_DONE_RE.search(last_text))
+            recent_three = bubbles[-3:]
+            # Check if we made a promise in the last 3 bubbles that has NOT been fulfilled by a later outgoing message.
+            promise_idx = -1
+            for idx, b in enumerate(recent_three):
+                if b["direction"] in ("outgoing", "unknown") and _OUTGOING_PROMISE_RE.search(b["text"]) and not _ALREADY_DONE_RE.search(b["text"]):
+                    promise_idx = idx
+            if promise_idx >= 0:
+                fulfilled_later = any(
+                    b["direction"] in ("outgoing", "unknown") and _ALREADY_DONE_RE.search(b["text"])
+                    for b in recent_three[promise_idx + 1 :]
+                )
+                is_hot = not fulfilled_later
+            if not is_hot and last_bubble["direction"] == "incoming":
+                is_hot = bool(_INCOMING_HOT_RE.search(last_bubble["text"]))
 
         entry = {
             "name": name,
