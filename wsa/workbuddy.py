@@ -14,6 +14,7 @@ from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
 OPERATIONS = (*SHARED, "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
+             "set_contact_visibility", "list_hidden_contacts", "link_contacts", "list_contact_links",
              "list_crm_suggestions", "preview_crm_changes", "apply_crm_changes", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
               "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
               "add_transcript", "feedback",
@@ -44,15 +45,21 @@ def _search(db, operation, payload):
     start = (page-1)*5
     hits = []
     with closing(direct.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
+        from . import crm
         conn.execute("pragma query_only=on")
         conn.execute("begin")
+        hidden = crm.hidden_names(conn)
         if operation == "search_contacts":
             for title, last in conn.execute("""select title,max(captured_at) from allowed
                     join captures on cid=id group by title order by 2 desc"""):
+                if title in hidden:
+                    continue
                 if key in timeline.normalized(title):
                     hits.append(dict(name=title, captured_at=last))
         else:
             def add(item):
+                if item["name"] in hidden:
+                    return
                 body = item.pop("body")
                 if zone == "消息":
                     from .timeline import filter_file_fragment_lines, is_file_bubble_body
@@ -235,7 +242,11 @@ def _dispatch(db, operation, args):
         else:
             _confirm(data, crm_review.APPLY_CONFIRM)
             result = crm_review.apply(db, data)
-    elif operation in ("query_crm","get_contact_profile","update_contact_profiles","scan_crm_tasks"):
+    elif operation in ("link_contacts", "list_contact_links"):
+        from . import identity
+        result = identity.link_contacts(db, data) if operation == "link_contacts" else identity.list_contact_links(db, data)
+    elif operation in ("query_crm","get_contact_profile","update_contact_profiles","scan_crm_tasks",
+                       "set_contact_visibility","list_hidden_contacts"):
         from . import crm
         if operation == "scan_crm_tasks":
             _confirm(data,"extract private tasks")
@@ -244,7 +255,9 @@ def _dispatch(db, operation, args):
             result=crm.scan(db)
         else:
             result={"query_crm":crm.query, "get_contact_profile":crm.get,
-                    "update_contact_profiles":crm.update}[operation](db,data)
+                    "update_contact_profiles":crm.update,
+                    "set_contact_visibility":crm.set_contact_visibility,
+                    "list_hidden_contacts":crm.list_hidden_contacts}[operation](db,data)
     elif operation == "recent_messages":
         from .timeline import recent
         result = recent(db,data)

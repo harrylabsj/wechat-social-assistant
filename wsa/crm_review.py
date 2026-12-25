@@ -215,7 +215,7 @@ def preview(db, args):
             seen_ids.add(item_id)
 
             if "task_id" in raw:
-                allowed_keys = {"item_id", "task_id", "revision", "action", "actor", "due", "title"}
+                allowed_keys = {"item_id", "task_id", "revision", "action", "actor", "due", "title", "progress_status", "progress_note"}
                 if set(raw) - allowed_keys:
                     raise ValueError("待办预览项包含不支持的字段。")
                 task_id, revision, action = raw["task_id"], raw["revision"], raw.get("action")
@@ -225,13 +225,18 @@ def preview(db, args):
                                    (task_id,)).fetchone()
                 if not row or row["revision"] != revision:
                     raise ReviewError("STALE", "待办已变化，请重新预览。")
-                if row["status"] not in commitments.TRANSITIONS[action][0] and action != "update":
+                if action != "update" and row["status"] not in commitments.TRANSITIONS[action][0]:
                     raise ReviewError("STALE", "当前待办状态不允许该操作。")
                 if action == "update" and row["status"] not in ("candidate", "open"):
                     raise ReviewError("STALE", "只能修改未完成的待办。")
+                p_status, p_note = commitments.normalize_progress(
+                    raw.get("progress_status") if "progress_status" in raw else None,
+                    raw.get("progress_note") if "progress_note" in raw else None,
+                )
+                prev_prog = commitments.load_progress_map(conn).get(int(task_id), {})
                 new_actor, new_due, new_title = row["actor"], row["due"], row["title"]
                 if "actor" in raw:
-                    if raw["actor"] not in ("me", "other", "unknown") or action not in ("confirm", "update"):
+                    if raw["actor"] not in ("me", "other", "unknown") or action not in ("confirm", "progress", "update"):
                         raise ValueError("责任人参数无效。")
                     new_actor = raw["actor"]
                 if action == "confirm" and new_actor not in ("me", "other"):
@@ -252,11 +257,29 @@ def preview(db, args):
                     if not isinstance(raw["title"], str) or not 1 <= len(raw["title"].strip()) <= 220:
                         raise ValueError("事项标题须为 1 至 220 字。")
                     new_title = raw["title"].strip()
+                if action == "progress" and all(k not in raw for k in ("progress_status", "progress_note", "actor", "due", "title")):
+                    raise ValueError("更新进展时请至少提供进展状态、进展备注、责任人、截止日或事项之一。")
+                next_p_status = (
+                    p_status if p_status is not None else (
+                        "done" if action == "complete" else
+                        "cancelled" if action == "ignore" else
+                        "not_started" if action == "reopen" else
+                        prev_prog.get("progress_status", "")
+                    )
+                )
+                next_p_note = p_note if p_note is not None else prev_prog.get("progress_note", "")
                 t_entry = dict(item_id=item_id, kind="task", task_id=task_id, revision=revision,
-                               action=action, actor=new_actor, due=new_due, title=new_title)
+                               action=action, actor=new_actor, due=new_due, title=new_title,
+                               progress_status=next_p_status, progress_note=next_p_note,
+                               has_progress=("progress_status" in raw or "progress_note" in raw or action in ("progress", "complete", "ignore", "reopen")))
                 token_items.append(t_entry)
-                before = dict(status=row["status"], actor=row["actor"], due=row["due"], title=row["title"])
-                after = dict(action=action, actor=new_actor, due=new_due, title=new_title)
+                before = dict(status=row["status"], actor=row["actor"], due=row["due"], title=row["title"],
+                              progress_status=prev_prog.get("progress_status", ""),
+                              progress_note=prev_prog.get("progress_note", ""))
+                after = dict(action=action,
+                             status=(commitments.TRANSITIONS[action][1] if action in commitments.TRANSITIONS else row["status"]),
+                             actor=new_actor, due=new_due, title=new_title,
+                             progress_status=next_p_status, progress_note=next_p_note)
                 response_items.append(dict(item_id=item_id, kind="task", field="task",
                                           before=before, after=after, evidence_refs=[],
                                           task_id=task_id, revision=revision, reason="task_change"))
@@ -353,10 +376,15 @@ def _apply_task(conn, entry):
     if not row or row["revision"] != entry["revision"]:
         raise ReviewError("STALE", "待办已被修改，本次未写入。")
     action = entry["action"]
-    allowed_states = commitments.TRANSITIONS[action][0]
-    if row["status"] not in allowed_states and action != "update":
-        raise ReviewError("STALE", "待办状态已变化，本次未写入。")
-    new_state = commitments.TRANSITIONS[action][1] if action in commitments.TRANSITIONS else row["status"]
+    if action == "update":
+        if row["status"] not in ("candidate", "open"):
+            raise ReviewError("STALE", "待办状态已变化，本次未写入。")
+        new_state = row["status"]
+    else:
+        allowed_states = commitments.TRANSITIONS[action][0]
+        if row["status"] not in allowed_states:
+            raise ReviewError("STALE", "待办状态已变化，本次未写入。")
+        new_state = commitments.TRANSITIONS[action][1]
     new_actor = entry["actor"] or row["actor"]
     if action == "confirm" and new_actor not in ("me", "other"):
         raise ReviewError("INVALID", "确认待办需指定责任人。")
@@ -369,6 +397,13 @@ def _apply_task(conn, entry):
         where id=?""", (new_state, new_actor, new_due, new_title, stamp, row["id"]))
     conn.execute("""insert into commitment_events(task_id,action,revision,actor,title,due,created_at)
         values(?,?,?,?,?,?,?)""", (row["id"], action, row["revision"] + 1, new_actor, new_title, new_due, stamp))
+    if entry.get("has_progress") or entry.get("progress_status") or entry.get("progress_note"):
+        commitments.ensure_progress_table(conn)
+        conn.execute("""insert into commitment_progress(task_id,progress_status,progress_note,updated_at)
+            values(?,?,?,?) on conflict(task_id) do update set
+            progress_status=excluded.progress_status,progress_note=excluded.progress_note,
+            updated_at=excluded.updated_at""",
+            (row["id"], entry.get("progress_status") or "", entry.get("progress_note") or "", stamp))
     if crm22.has_tables(conn):
         conn.execute("""insert into crm22_task_meta(task_id,followup_actor) values(?,?)
             on conflict(task_id) do update set followup_actor=excluded.followup_actor""",

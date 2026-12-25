@@ -15,7 +15,7 @@ description: 在当前 WorkBuddy 对话中查询今日优先事项、私聊原�
 
 用户主动查看时用 get_daily_brief，按 items 原顺序只列最多三人，说明依据、时间和建议动作。区分今天到期、逾期、等待对方、可能需要回复。待核对数量单列，不把候选当确认事项。无建议时不凑数。按本轮顺序保留 key；稍后提醒和语气反馈用 record_brief_feedback，不改变任务状态。
 
-用 list_commitments 查看待办，必要时按联系人和状态筛选。确认承诺前问清责任人，消息中的“我”可能是对方。相对日期以可靠消息时间为准；日期不清可暂不设置。完成线索只提示核对。使用 update_commitment 变更，反馈最新状态。禁止自动结单、擅自改日期或发送催促。
+用 list_commitments 查看待办，必要时按联系人和状态筛选。确认承诺前问清责任人，消息中的“我”可能是对方。相对日期以可靠消息时间为准；日期不清可暂不设置。完成线索只提示核对。使用 update_commitment 变更状态或进展（action=progress 支持更新 progress_status 为 not_started/in_progress/waiting/blocked/done/cancelled 及 progress_note 进展备注），反馈最新状态与进展。禁止自动结单、擅自改日期或发送催促。
 
 查原话用 search_messages，查不到可补查 search_transcripts。说明消息发生时间与采集时间的区别。助手只知道已采集内容，缺失不能证明没有交流。
 

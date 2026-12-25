@@ -15,14 +15,51 @@ from .privacy import redact_payload
 from .timefmt import parse_datetime
 
 STATES = ("candidate", "open", "done", "ignored")
+PROGRESS_STATES = ("not_started", "in_progress", "waiting", "blocked", "done", "cancelled")
 TRANSITIONS = {
     "confirm": ({"candidate"}, "open"),
+    "progress": ({"candidate", "open"}, "open"),
     "complete": ({"open"}, "done"),
     "postpone": ({"open"}, "open"),
     "ignore": ({"candidate", "open"}, "ignored"),
     "reopen": ({"done", "ignored"}, "candidate"),
 }
 CONFIRMATION = "update local commitment"
+PROGRESS_SCHEMA = """create table if not exists commitment_progress(
+    task_id integer primary key references commitments(id) on delete cascade,
+    progress_status text not null default '' check(progress_status in ('','not_started','in_progress','waiting','blocked','done','cancelled')),
+    progress_note text not null default '',
+    updated_at text not null)"""
+
+
+def ensure_progress_table(conn):
+    conn.execute(PROGRESS_SCHEMA)
+
+
+def load_progress_map(conn):
+    if not conn.execute("select 1 from sqlite_master where type='table' and name='commitment_progress'").fetchone():
+        return {}
+    return {
+        int(r[0]): dict(progress_status=r[1] or "", progress_note=r[2] or "", progress_updated_at=r[3])
+        for r in conn.execute("select task_id,progress_status,progress_note,updated_at from commitment_progress")
+    }
+
+
+def normalize_progress(progress_status=None, progress_note=None):
+    status_val = None
+    if progress_status is not None:
+        if not isinstance(progress_status, str):
+            raise ValueError("进展状态须为文字。")
+        cleaned = progress_status.strip()
+        if cleaned and cleaned not in PROGRESS_STATES:
+            raise ValueError("进展状态仅支持 not_started、in_progress、waiting、blocked、done 或 cancelled。")
+        status_val = cleaned
+    note_val = None
+    if progress_note is not None:
+        if not isinstance(progress_note, str) or len(progress_note) > 500 or any(ord(c) < 32 and c not in "\r\n\t" for c in progress_note):
+            raise ValueError("进展备注须为 500 字以内的纯文本。")
+        note_val = progress_note.strip()
+    return status_val, note_val
 DATE = re.compile(r"(?<!\d)(?:(\d{4})[年./-])?(\d{1,2})[月./-](\d{1,2})日?(?!\d)")
 WEEK = re.compile(r"(下|上|本|这)?(?:周|星期)([一二三四五六日天])")
 ACTION = re.compile(r"建群|拉群|发给|发送|发你|发您|给你发|提交|交付|回复|答复|确认|整理|安排|跟进|联系|提供|完成|交给|寄给|转给|补发|付款|归还|处理|准备")
@@ -373,22 +410,32 @@ def list_tasks(db, *, status="all", query="", page=1, as_of=None):
         base = """ from commitments t join people p on p.id=t.owner_id
             left join contact_links l on l.member_id=p.id left join people a on a.id=l.primary_id
             where (:q='' or instr(t.title,:q)>0 or instr(p.name,:q)>0 or instr(a.name,:q)>0 or instr(t.speaker,:q)>0)"""
+        from . import crm
+        hidden = crm.hidden_names(conn)
+        progress_map = load_progress_map(conn)
         args = dict(q=query.strip(), status=status,today=today,skip=(page-1)*40)
-        for state,count,late in conn.execute("select t.status,count(*),sum(case when t.due<:today then 1 else 0 end)"+base+" group by t.status",args):
-            result["counts"][state] = count
-            if state == "open":
-                result["overdue"] = late
-        result["total"] = sum(result["counts"].values()) if status=="all" else result["counts"][status]
-        result["more"] = result["total"] > page*40
         rows = conn.execute("""select t.id,t.owner_id,t.evidence,t.speaker,t.event_at,t.due,t.title,t.actor,
             t.status,t.revision,t.updated_at,p.name as owner,coalesce(a.name,p.name) as name,
             (select count(*) from commitment_sources s where s.task_id=t.id) as source_count,
             (select max(capture_id) from commitment_sources s where s.task_id=t.id) as capture_id"""
-            +base+""" and (:status='all' or t.status=:status)
+            +base+"""
             order by case t.status when 'open' then 0 when 'candidate' then 1 else 2 end,
-            t.due is null,t.due,t.id desc limit 40 offset :skip""",args)
-        for row in rows:
+            t.due is null,t.due,t.id desc""",args).fetchall()
+        visible_rows = [row for row in rows if row["owner"] not in hidden and row["name"] not in hidden]
+        for row in visible_rows:
+            st = row["status"]
+            result["counts"][st] += 1
+            if st == "open" and row["due"] and row["due"] < today:
+                result["overdue"] += 1
+        filtered_rows = [row for row in visible_rows if status == "all" or row["status"] == status]
+        result["total"] = len(filtered_rows)
+        result["more"] = result["total"] > page*40
+        for row in filtered_rows[args["skip"]:args["skip"]+40]:
             item = dict(row)
+            prog = progress_map.get(int(row["id"]), {})
+            item["progress_status"] = prog.get("progress_status", "")
+            item["progress_note"] = prog.get("progress_note", "")
+            item["progress_updated_at"] = prog.get("progress_updated_at")
             item["overdue"] = bool(item["status"]=="open" and item["due"] and item["due"]<today)
             item["hint"] = _completion_hint(conn,item) if item["status"]=="open" else None
             result["items"].append(redact_payload(item))
@@ -396,21 +443,24 @@ def list_tasks(db, *, status="all", query="", page=1, as_of=None):
 
 
 def update_task(db, *, task_id, revision, action, confirmed=False, confirmation_text="",
-                actor=None, due=None, title=None):
+                actor=None, due=None, title=None, progress_status=None, progress_note=None):
     from .store import connect, now_iso
     if confirmed is not True or confirmation_text != CONFIRMATION:
         raise ValueError("请明确确认这一次待办变更。")
     if (type(task_id) is not int or type(revision) is not int or not isinstance(action,str)
             or action not in TRANSITIONS or not Path(db).is_file()):
         raise ValueError("待办或操作无效。")
+    status_val, note_val = normalize_progress(progress_status, progress_note)
     if due not in (None,""):
         if not isinstance(due,str) or not re.fullmatch(r"\d{4}-\d\d-\d\d",due):
             raise ValueError("截止日请使用 YYYY-MM-DD。")
         date.fromisoformat(due)
-    if action != "confirm" and (actor is not None or title is not None):
-        raise ValueError("只能在确认时指定责任人和事项。")
-    if action not in ("confirm","postpone") and due is not None:
+    if action not in ("confirm", "progress") and (actor is not None or title is not None):
+        raise ValueError("只能在确认或更新进展时指定责任人和事项。")
+    if action not in ("confirm", "progress", "postpone") and due is not None:
         raise ValueError("此操作不能修改截止日。")
+    if action == "progress" and all(v is None for v in (status_val, note_val, actor, due, title)):
+        raise ValueError("更新进展时请至少提供进展状态、进展备注、责任人、截止日或事项之一。")
     with connect(db) as conn:
         conn.execute("begin immediate")
         if not conn.execute("select 1 from sqlite_master where type='table' and name='commitments'").fetchone():
@@ -424,21 +474,42 @@ def update_task(db, *, task_id, revision, action, confirmed=False, confirmation_
         if action == "confirm":
             if actor not in ("me","other"):
                 raise ValueError("请明确责任人是我还是对方。")
-            if title is not None and (not isinstance(title,str) or not 1<=len(title.strip())<=220):
-                raise ValueError("请填写 1 至 220 字的事项。")
+        elif action == "progress" and actor is not None and actor not in ("me", "other", "unknown"):
+            raise ValueError("责任人须为 me、other 或 unknown。")
+        if title is not None and (not isinstance(title,str) or not 1<=len(title.strip())<=220):
+            raise ValueError("请填写 1 至 220 字的事项。")
         if action == "postpone" and (not due or due <= (row["due"] or "")):
             raise ValueError("请填写晚于原截止日的新日期。")
         new_due = row["due"] if due is None else due or None
-        owner = actor or row["actor"]
+        owner = actor if actor is not None else row["actor"]
         if action == "reopen":
             owner = "unknown"
         text = title.strip() if title else row["title"]
         now = now_iso()
+        prev_prog = load_progress_map(conn).get(int(task_id), {})
+        if status_val is not None:
+            final_prog_status = status_val
+        elif action == "complete":
+            final_prog_status = "done"
+        elif action == "ignore":
+            final_prog_status = "cancelled"
+        elif action == "reopen":
+            final_prog_status = "not_started"
+        else:
+            final_prog_status = prev_prog.get("progress_status", "")
+        final_prog_note = note_val if note_val is not None else prev_prog.get("progress_note", "")
         conn.execute("""update commitments set status=?,actor=?,due=?,title=?,revision=revision+1,
             updated_at=? where id=?""",(new_state,owner,new_due,text,now,task_id))
         conn.execute("""insert into commitment_events(task_id,action,revision,actor,title,due,created_at)
             values(?,?,?,?,?,?,?)""",(task_id,action,revision+1,owner,text,new_due,now))
-    return {"id":task_id,"status":new_state,"revision":revision+1,"due":new_due,"actor":owner}
+        if final_prog_status or final_prog_note or status_val is not None or note_val is not None:
+            ensure_progress_table(conn)
+            conn.execute("""insert into commitment_progress(task_id,progress_status,progress_note,updated_at)
+                values(?,?,?,?) on conflict(task_id) do update set
+                progress_status=excluded.progress_status,progress_note=excluded.progress_note,
+                updated_at=excluded.updated_at""", (task_id, final_prog_status, final_prog_note, now))
+    return {"id":task_id,"status":new_state,"revision":revision+1,"due":new_due,"actor":owner,
+            "progress_status":final_prog_status,"progress_note":final_prog_note}
 
 
 def dispatch(db, operation, payload):
@@ -447,7 +518,8 @@ def dispatch(db, operation, payload):
             raise ValueError("未知的待办筛选字段。")
         return list_tasks(db, **payload)
     if operation != "update" or set(payload) - {
-        "task_id", "revision", "action", "confirmed", "confirmation_text", "actor", "due", "title"
+        "task_id", "revision", "action", "confirmed", "confirmation_text", "actor", "due", "title",
+        "progress_status", "progress_note",
     } or not {"task_id", "revision", "action"} <= set(payload):
         raise ValueError("请提供待办编号、版本和操作。")
     return update_task(db, **payload)

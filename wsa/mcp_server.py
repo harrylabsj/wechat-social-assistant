@@ -110,7 +110,7 @@ from .web import build_crm_view, save_contact_meta
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-SERVER_VERSION = "2.2.4"
+SERVER_VERSION = "2.2.7"
 SERVER_SCHEMA_VERSION = "1.4.0"
 MCP_CAPABILITIES = (
     "read_relationship_memory",
@@ -517,8 +517,10 @@ MCP_TOOLS = [
             "required":["task_id","revision","action","confirmed","confirmation_text"],
             "properties":{"task_id":{"type":"integer","minimum":1},"revision":{"type":"integer","minimum":0},
                 "action":{"type":"string","enum":list(commitments.TRANSITIONS)},
-                "actor":{"type":"string","enum":["me","other"]},"title":{"type":"string","maxLength":220},
-                "due":{"type":"string","description":"YYYY-MM-DD；确认时传空字符串可清除日期"},
+                "actor":{"type":"string","enum":["me","other","unknown"]},"title":{"type":"string","maxLength":220},
+                "due":{"type":"string","description":"YYYY-MM-DD；确认或更新进展时传空字符串可清除日期"},
+                "progress_status":{"type":"string","enum":["",*commitments.PROGRESS_STATES],"description":"待办进展状态：not_started、in_progress、waiting、blocked、done、cancelled"},
+                "progress_note":{"type":"string","maxLength":500,"description":"待办进展备注"},
                 "confirmed":{"type":"boolean","enum":[True]},
                 "confirmation_text":{"type":"string","enum":[commitments.CONFIRMATION]}}},
         "annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False},

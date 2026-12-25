@@ -71,6 +71,7 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 const nonce=document.currentScript.nonce, $=id=>document.getElementById(id);
 const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办"};
 const states={all:"全部状态",candidate:"待确认",open:"待办进行中",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
+const progressLabels={not_started:"未开始",in_progress:"推进中",waiting:"等待对方",blocked:"已阻塞",done:"已完成",cancelled:"已取消"};
 const actors={all:"全部参与人",me:"我来办",other:"等对方",unknown:"责任人待确认"};
 const buckets={pending:"待确认",mine:"待我处理",other:"等待对方",joint:"双方约定",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
 const timeBasis={dated:"完整日期",inferred_year:"推断年份",relative:"相对日期",inferred_day:"当日时分推断",clock_only:"仅时分·日期未知",unknown:"时间未知"};
@@ -123,10 +124,14 @@ function taskInfo(t,onLocate){
  const n=el("div",null,"task"),tags=el("div",null,"chips");
  const label=t.stage==="candidate"?"待确认":(states[t.stage]||t.status);
  tags.append(pill(label,t.stage==="overdue"||t.stage==="candidate"?"warn":"good"));
+ if(t.progress_status&&progressLabels[t.progress_status]&&!(t.status==="done"&&t.progress_status==="done")&&!(t.status==="ignored"&&t.progress_status==="cancelled")){
+  tags.append(pill("进展："+progressLabels[t.progress_status],t.progress_status==="blocked"?"warn":"good"));
+ }
  if(t.joint)tags.append(pill("双方约定","good"));
  tags.append(pill("参与执行："+(actors[effActor(t)]||"待确认")));
  if(t.historical_review)tags.append(pill("历史约见·待核对","warn"));
  n.append(tags,el("b",t.title),el("small",(t.due?"截止 "+t.due+(t.due_basis&&t.due_basis!=="unknown"?"（推算日期）":""):"未定期限")));
+ if(t.progress_note)n.append(el("p","进展备注："+t.progress_note));
  if(t.evidence&&t.evidence!==t.title)n.append(el("p",t.evidence,"muted"));
  if(onLocate){const act=el("div",null,"task-actions");act.append(button("定位证据",()=>onLocate(t)));n.append(act)}
  return n

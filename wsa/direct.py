@@ -31,6 +31,53 @@ def group_header(rows):
     return bool(re.search(r"\(\d+\)|群聊|群公告|群成员", text))
 
 
+_GROUP_AT = re.compile(r"(?:^|[\s，。！？、；：(\[（【])@(?![A-Za-z0-9._-]+\.[A-Za-z]{2,})[\u4e00-\u9fffA-Za-z0-9_-]{2,24}")
+_TIME_LINE = re.compile(r"^(?:昨天|前天|今天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}[年/-]\d{1,2}[月/-]\d{1,2}|\d{1,2}[:：]\d{2}|上午|下午|凌晨|晚上)+$")
+
+
+def body_looks_like_group(title_text, rows):
+    """Detect unmistakable group-chat cues in body OCR when header count was missed."""
+    norm_title = "".join(unicodedata.normalize("NFKC", title_text or "").split()).casefold()
+    left_rows = []
+    for r in rows:
+        text = (r.text or "").strip()
+        if not text:
+            continue
+        if _GROUP_AT.search(text):
+            return True
+        if r.bbox and r.bbox_x <= .45:
+            left_rows.append(r)
+
+    # In 1-on-1 chats WeChat never renders sender nicknames above left bubbles.
+    # Detect distinct short sender-label lines aligned just above left bubbles.
+    left_rows.sort(key=lambda r: -r.bbox_y)
+    nicknames = []
+    for idx, r in enumerate(left_rows):
+        text = " ".join(unicodedata.normalize("NFKC", r.text).split())
+        if not 1 <= len(text) <= 16 or _TIME_LINE.fullmatch(text):
+            continue
+        if re.search(r"[。！？!?，,；;：:…]", text):
+            continue
+        if r.bbox_height > .022 or r.bbox_width > .22:
+            continue
+        # Must sit directly above a following left-aligned bubble row.
+        has_bubble_below = False
+        for nxt in left_rows[idx + 1:]:
+            dy = r.bbox_y - nxt.bbox_y
+            if dy < .014:
+                continue
+            if dy > .13:
+                break
+            if -.006 <= (nxt.bbox_x - r.bbox_x) <= .025 and nxt.bbox_height >= r.bbox_height:
+                has_bubble_below = True
+                break
+        if has_bubble_below:
+            key = text.casefold()
+            if key != norm_title:
+                nicknames.append(key)
+    return len(set(nicknames)) >= 2
+
+
 def search_anchor(row):
     return (row.bbox and row.bbox_x < .2 and row.bbox_y >= .94
             and ("搜索" in row.text or row.text.lower().endswith("search")))

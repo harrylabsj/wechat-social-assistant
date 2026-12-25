@@ -171,13 +171,15 @@ def _conversation(conn, groups):
 
 
 def _directory(conn, path, now, requested):
+    metadata = _crm_enrichment_map(conn)
     groups_all = defaultdict(list)
     for row in _eligible(conn, path):
+        if crm.is_hidden(metadata.get(row["display_name"])):
+            continue
         groups_all[row["display_name"]].append(row)
     confirmed_links = set()
     if conn.execute("select 1 from sqlite_master where type='table' and name='contact_link_confirmations'").fetchone():
         confirmed_links = {(r[0], r[1]) for r in conn.execute("select member_id,primary_id from contact_link_confirmations")}
-    metadata = _crm_enrichment_map(conn)
     from . import friend_card as _fc
     friend_cards_all, _ = _fc.directory_friend_cards(conn)
     cards_meta = []

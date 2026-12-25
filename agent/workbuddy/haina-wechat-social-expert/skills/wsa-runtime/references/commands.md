@@ -46,7 +46,9 @@
 | list_friend_cards | 可选 query、region、tag、page、page_size。只读查询已导入的朋友资料卡 14 项字段（名字 name/nickname、备注名 remark、电话 phone、关系 relationship、标签 tags、备忘 memo、照片 has_photo/photo_data_url、权限 permission、签名 signature、来源 source_info、共同群聊 common_groups_count、地区 region、添加时间 added_date、AI 摘要 ai_summary/summary 及 summary_meta），另含微信号与来源追溯，供对话查看和未来 AI 分析 |
 | get_friend_card | card_id、wechat_id 或 query 三选一，可选 with_history。只读返回资料卡详情与字段变更历史；同名多条时返回 ambiguous=true 和候选列表，不猜测 |
 | list_crm_suggestions | 可选 person_ref 或 name、page。只读返回当前 pending 建议，field 区分 category（主分类）、tag（长期标签）、topic（近期主题）；带 suggestion_id、evidence_refs、evidence_excerpt、reason、confidence_level、last_evidence_at、conflicts。同证据已拒绝的不返回 |
-| preview_crm_changes | items 数组（1–30 项）。只读生成一次性签名预览引用 preview_ref、expires_at 与逐项 before/after，不写资料库。支持 suggestion_id+decision(accept/reject)、changes 档案字段、task_id+revision 待办变更，以及 undo_latest=true 或 undo_event_id 撤销预览 |
+| list_hidden_contacts | 无参。只读返回后台标注为不显示的已隐藏联系人列表（name、hidden_at、reason），便于按需恢复显示 |
+| list_contact_links | 无参。只读返回已建立的联系人合并关系（member_name、primary_name、confirmed_at） |
+| preview_crm_changes | items 数组（1–30 项）。只读生成一次性签名预览引用 preview_ref、expires_at 与逐项 before/after，不写资料库。支持 suggestion_id+decision(accept/reject)、changes 档案字段、task_id+revision 待办变更（含 action=progress 及可选 progress_status、progress_note），以及 undo_latest=true 或 undo_event_id 撤销预览 |
 
 ## 写入
 
@@ -65,7 +67,9 @@
 | import_friend_card | import friend card | image_file。仅在用户确认本次导入后调用（需 confirmed=true）。本机 OCR 解析右侧资料区并裁剪头像照片（JPEG BLOB）写入 WSA 朋友资料卡表（增量表，仅对 contact_friend_cards 幂等 ADD COLUMN，不改动资料库 schema 版本、不导入左栏联系人列表）；重复导入幂等且保留已填写的关系/备忘/AI 摘要等字段，字段变化追加审计历史 |
 | update_friend_card | update friend card | card_id、patch（可更新 name/nickname、remark、phone、relationship、tags、memo、permission、signature、source_info、region、ai_summary），可选 expected_updated_at（乐观锁）、summary_source（workbuddy_ai/local_model/manual）、summary_basis（message_count、capture_ids、note）。必须先向用户回显修改字段前后值并取得明确同意后调用；写入 action=update 审计事件，照片 BLOB 不进入审计 JSON |
 | apply_crm_changes | apply reviewed crm changes | preview_ref、selected（选中的 item_id 列表）、request_id（助手生成的 1–128 位字母数字/._:-；同一次预览重试复用原值）。必须先向用户回显实名、前后差异、证据与原因，并取得针对该版本变更的明确同意后调用；返回 ok=false 且 code 为 STALE/PREVIEW_EXPIRED/NOT_VISIBLE/UNAVAILABLE/INVALID 时 written=0，需重新预览，禁止自动覆盖 |
-| update_commitment | update local commitment | task_id、revision、action 为 confirm、postpone、complete、ignore 或 reopen。确认时 actor 必填 me 或 other，可修改 title、due；延期需晚于原期限的 due |
+| set_contact_visibility | update contact visibility | name、visible（false 表示删除/后台标注不显示，true 表示恢复显示），可选 reason。隐藏仅标注不显示，不删除底层聊天记录或截图，隐藏后联系人及其待办不在工作台、检索与简报中展示 |
+| link_contacts | update contact links | action（link 合并或 unlink 撤销合并）、member_name（被合并别名）、primary_name（主显示名）。仅建立可撤销关联，不改写原始聊天记录 |
+| update_commitment | update local commitment | task_id、revision、action 为 confirm、progress、postpone、complete、ignore 或 reopen。支持可选 progress_status（not_started、in_progress、waiting、blocked、done、cancelled）和 progress_note（进展备注，最多 500 字）。确认时 actor 必填 me 或 other，可修改 title、due；progress 可更新进展状态/备注/责任人/期限/标题（候选待办更新进展时自动转为进行中）；complete 完成进行中待办并同步 progress_status=done；延期需晚于原期限的 due |
 | review_draft | prepare workbuddy review | name、context_key、request_id，另可选 provider、tone。context_key 来自 prepare_followup。request_id 为助手生成的 8 至 80 位字母数字、短横线或下划线。重试及退回重写复用原值，replayed 时查询原稿 |
 | update_handoff | change relationship handoff | job_id、revision、action 仅 return、accept 或 cancel。accept 只存入人工草稿箱 |
 | update_draft | update outreach draft | draft_id、action 为 edit、approve 或 dismiss，仅 edit 附加 draft_text。没有代发功能 |

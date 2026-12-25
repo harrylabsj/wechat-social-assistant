@@ -55,17 +55,21 @@ def _empty(now):
 
 
 def _brief(conn, now):
-    from . import memory_cards
+    from . import crm, memory_cards
     memory_cards._check(conn)
     result = _empty(now)
     counts = result["counts"]
     today = now.date()
     tomorrow = (today + timedelta(days=1)).isoformat()
     stamp = now.isoformat()
+    hidden = crm.hidden_names(conn)
     people = {r[0]: (r[1], r[2]) for r in conn.execute(
         """select p.id,p.name,coalesce(l.primary_id,p.id) from people p
            left join contact_links l on l.member_id=p.id""")}
     blocked, quiet, tone, previous = set(), set(), {}, {}
+    for pid, (pname, primary_id) in people.items():
+        if pname in hidden or people.get(primary_id, ("",))[0] in hidden:
+            blocked.add(primary_id)
     for row in conn.execute("""select p.id,f.action,f.until_at,f.created_at
              from contact_feedback f join people p on p.name=f.person_name
              where julianday(f.created_at)<=julianday(?) order by julianday(f.created_at),f.id""", (stamp,)):

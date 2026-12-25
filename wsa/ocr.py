@@ -534,7 +534,7 @@ def _needs_build(source: Path, binary: Path) -> bool:
 
 def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
     """Inspect the same immutable snapshot twice. Only OCR the chat if the header passes."""
-    from .direct import resolve_header, search_anchor
+    from .direct import body_looks_like_group, resolve_header, search_anchor
     binary = ensure_ocr_helper()
 
     def scan(*args):
@@ -571,18 +571,25 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
         if on_skip:
             on_skip("empty_body")
         return None
+    if body_looks_like_group(title.text, visible):
+        if on_skip:
+            on_skip("group")
+        return None
     rows = ((search,) if search else ()) + (title,) + visible
     return OCRText("\n".join(r.text for r in rows), rows)
 
 def recognize_crop(path, header):
     """Return stored private-region OCR in the original window coordinate system."""
     from dataclasses import replace
+    from .direct import body_looks_like_group
     title, search, left, scale = header
     body = tuple(replace(r, bbox_x=left+r.bbox_x*(1-left), bbox_width=r.bbox_width*(1-left),
                          bbox_y=.115+r.bbox_y*scale, bbox_height=r.bbox_height*scale,
                          source="vision-right-body" if title.source=="vision-right-validated" else r.source)
                  for r in ocr_image_observations(path) if r.bbox and r.text.strip())
     if not body:
+        return None
+    if body_looks_like_group(title.text, body):
         return None
     rows = ((search,) if search else ()) + (title,) + body
     return OCRText("\n".join(r.text for r in rows), rows)

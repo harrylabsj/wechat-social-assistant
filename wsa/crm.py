@@ -5,6 +5,7 @@ from collections import defaultdict
 from contextlib import closing
 from hashlib import sha256
 import os
+from pathlib import Path
 import json
 import re
 import sqlite3
@@ -15,7 +16,9 @@ from .privacy import redact_text
 from .store import PROFILE_SCHEMA, connect, now_iso
 
 CONFIRM = "update contact profiles"
+VISIBILITY_CONFIRM = "update contact visibility"
 FIELDS = {"category":40, "notes":2000, "company":100, "role":80, "context":160, "priority":8, "next_followup":160}
+HIDDEN_KEYS = ("hidden", "hidden_at", "hidden_reason")
 PRIORITIES = ("核心", "重要", "普通")
 MANUAL = ("manual", "dashboard-text")
 RULES = (
@@ -168,6 +171,108 @@ def update(db, data):
     return dict(items=results)
 
 
+def is_hidden(fields) -> bool:
+    if not isinstance(fields, dict):
+        return False
+    val = fields.get("hidden")
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("1", "true", "yes")
+
+
+def hidden_names(conn) -> set[str]:
+    if not conn.execute("select 1 from sqlite_master where type='table' and name='contact_enrichments'").fetchone():
+        return set()
+    names = set()
+    for row in conn.execute("select person_name, fields_json from contact_enrichments"):
+        try:
+            fields = json.loads(row[1] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if is_hidden(fields):
+            names.add(row[0])
+    return names
+
+
+def list_hidden_contacts(db, data=None):
+    data = data or {}
+    if set(data):
+        raise ValueError("查询已隐藏联系人不接受额外参数。")
+    if not Path(db).is_file():
+        return dict(items=[], total=0)
+    items = []
+    with closing(direct.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("pragma query_only=on")
+        if conn.execute("select 1 from sqlite_master where type='table' and name='contact_enrichments'").fetchone():
+            for row in conn.execute("select person_name, fields_json, updated_at from contact_enrichments order by updated_at desc, person_name asc"):
+                try:
+                    fields = json.loads(row[1] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if is_hidden(fields):
+                    items.append(dict(
+                        name=row[0],
+                        hidden_at=fields.get("hidden_at") or row[2],
+                        reason=redact_text(str(fields.get("hidden_reason") or "")),
+                    ))
+    return dict(items=items, total=len(items))
+
+
+def set_contact_visibility(db, data):
+    allowed_keys = {"name", "visible", "reason", "confirmed", "confirmation_text"}
+    if (set(data) - allowed_keys or not {"name", "visible", "confirmed", "confirmation_text"} <= set(data)
+            or data["confirmed"] is not True or data["confirmation_text"] != VISIBILITY_CONFIRM):
+        raise ValueError("请先确认要隐藏或恢复显示的联系人。")
+    name = _text(data["name"], 120) if isinstance(data.get("name"), str) else ""
+    visible = data["visible"]
+    if not name or type(visible) is not bool:
+        raise ValueError("请提供明确的联系人名称和布尔值 visible。")
+    reason = _text(data.get("reason", ""), 200) if "reason" in data and data["reason"] is not None else ""
+    if not Path(db).is_file():
+        raise ValueError("资料库尚未初始化。")
+    from .contact_directory import _eligible
+    with connect(db) as conn:
+        conn.execute("begin immediate")
+        if not conn.execute("select 1 from sqlite_master where name='contact_profile_events'").fetchone():
+            for ddl in PROFILE_SCHEMA.split(";"):
+                if ddl.strip():
+                    conn.execute(ddl)
+        old, _, _ = _load(conn, name)
+        was_hidden = is_hidden(old)
+        if not visible:
+            if not was_hidden:
+                with closing(direct.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+                    reader.row_factory = conn.row_factory
+                    reader.execute("pragma query_only=on")
+                    allowed = {r["display_name"] for r in _eligible(reader, Path(db).resolve())}
+                if name not in allowed:
+                    raise ValueError("联系人不在当前有效私聊名单中。")
+            new = dict(old)
+            stamp = now_iso()
+            new["hidden"] = "1"
+            new["hidden_at"] = old.get("hidden_at") or stamp
+            if reason:
+                new["hidden_reason"] = reason
+            elif "hidden_reason" not in new:
+                new.pop("hidden_reason", None)
+        else:
+            if not was_hidden:
+                return dict(name=name, visible=True, changed=False)
+            new = {k: v for k, v in old.items() if k not in HIDDEN_KEYS}
+            stamp = now_iso()
+        changed = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
+        if changed:
+            conn.execute("""insert into contact_enrichments(person_name,source,fields_json,raw_text,imported_at,updated_at)
+                    values(?,'workbuddy',?,'',?,?) on conflict(person_name) do update set
+                    fields_json=excluded.fields_json,updated_at=excluded.updated_at""",
+                    (name, json.dumps(new, ensure_ascii=False), stamp, stamp))
+            values = [json.dumps({k: fields.get(k) for k in changed}, ensure_ascii=False) for fields in (old, new)]
+            conn.execute("""insert into contact_profile_events(person_name,changed_at,before_json,after_json)
+                            values(?,?,?,?)""", (name, stamp, *values))
+        return dict(name=name, visible=visible, changed=bool(changed),
+                    hidden_at=None if visible else new.get("hidden_at"))
+
+
 def suggestions(card):
     from . import profile_advisor
     fields = {k: card.get(k, "") for k in FIELDS}
@@ -288,6 +393,8 @@ def task_view(conn, groups, messages, today):
     by_capture = {r["cid"]: name for name, rows in groups.items() for r in rows}
     has_meta = crm22.has_tables(conn)
     meta_map = {r["task_id"]: r for r in conn.execute("select * from crm22_task_meta")} if has_meta else {}
+    from . import commitments as _commitments
+    progress_map = _commitments.load_progress_map(conn)
 
     ordered_name_events = {}
     for name, rows in groups.items():
@@ -379,10 +486,14 @@ def task_view(conn, groups, messages, today):
                     lifecycle = dict(action=hm["action"], evidence_ref=e.get("evidence_id"), excerpt=hm["excerpt"][:100])
                     break
 
+        prog = progress_map.get(tid, {})
         result.append(dict(task_id=tid, revision=row["revision"], name=name,
                            lifecycle_hint=lifecycle,
                            title=redact_text(row["title"]), evidence=redact_text(row["evidence"]), actor=row["actor"],
                            suggested_actor=followup, status=row["status"], stage=stage, due=due,
+                           progress_status=prog.get("progress_status", ""),
+                           progress_note=redact_text(prog.get("progress_note", "")),
+                           progress_updated_at=prog.get("progress_updated_at"),
                            joint=joint, historical_review=hist, followup_actor=followup,
                            due_basis=m["due_basis"] if m else "unknown",
                            primary_message=primary,

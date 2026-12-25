@@ -60,6 +60,96 @@ def _refresh_clock(conn: sqlite3.Connection, person_id: int) -> None:
     """, (now_iso(), person_id))
 
 
+LINK_CONFIRM = "update contact links"
+
+
+def list_contact_links(db: Path | str, data: dict | None = None) -> dict:
+    data = data or {}
+    if set(data):
+        raise ValueError("查询联系人合并关系不接受额外参数。")
+    path = Path(db).resolve()
+    if not path.is_file():
+        return {"items": [], "total": 0}
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as conn:
+        conn.execute("pragma query_only=on")
+        if not conn.execute("select 1 from sqlite_master where type='table' and name='contact_links'").fetchone():
+            return {"items": [], "total": 0}
+        has_conf = bool(conn.execute("select 1 from sqlite_master where type='table' and name='contact_link_confirmations'").fetchone())
+        if has_conf:
+            rows = conn.execute("""select a.name, b.name, c.confirmed_at
+                from contact_links l join people a on l.member_id=a.id join people b on l.primary_id=b.id
+                left join contact_link_confirmations c on c.member_id=l.member_id and c.primary_id=l.primary_id
+                order by b.name, a.name""").fetchall()
+        else:
+            rows = [(r[0], r[1], None) for r in conn.execute("""select a.name, b.name
+                from contact_links l join people a on l.member_id=a.id join people b on l.primary_id=b.id
+                order by b.name, a.name""").fetchall()]
+    items = [{"member_name": m, "primary_name": p, "confirmed_at": at} for m, p, at in rows]
+    return {"items": items, "total": len(items)}
+
+
+def link_contacts(db: Path | str, data: dict) -> dict:
+    allowed = {"action", "member_name", "primary_name", "confirmed", "confirmation_text"}
+    if (not isinstance(data, dict) or set(data) - allowed
+            or data.get("confirmed") is not True or data.get("confirmation_text") != LINK_CONFIRM):
+        raise ValueError("请先明确确认联系人合并或撤销合并操作。")
+    action = data.get("action")
+    member_name = str(data.get("member_name") or "").strip()
+    primary_name = str(data.get("primary_name") or "").strip()
+    if action not in {"link", "unlink"} or not member_name:
+        raise ValueError("请指定操作（link 或 unlink）及被合并的联系人名称。")
+    if action == "link" and (not primary_name or member_name == primary_name):
+        raise ValueError("合并时请提供两位不同的联系人名称。")
+    path = Path(db).resolve()
+    if not path.is_file():
+        raise ValueError("资料库尚未初始化。")
+    with connect(path) as conn:
+        conn.execute("begin immediate")
+        if not conn.execute("select 1 from sqlite_master where type='table' and name='contact_links'").fetchone():
+            raise ValueError("当前资料库结构不支持联系人合并。")
+        m_row = conn.execute("select id, name from people where name=?", (member_name,)).fetchone()
+        if not m_row:
+            raise ValueError(f"未找到联系人：{member_name}")
+        member_id = int(m_row["id"])
+        if action == "unlink":
+            existing = conn.execute(
+                """select l.primary_id, p.name as primary_name from contact_links l
+                   join people p on p.id=l.primary_id where l.member_id=?""",
+                (member_id,),
+            ).fetchone()
+            if not existing:
+                return {"action": "unlink", "member_name": member_name, "primary_name": primary_name or None, "changed": False}
+            if primary_name and existing["primary_name"] != primary_name:
+                raise ValueError("指定的合并关系与当前记录不一致。")
+            pid = int(existing["primary_id"])
+            if conn.execute("select 1 from sqlite_master where type='table' and name='contact_link_confirmations'").fetchone():
+                conn.execute("delete from contact_link_confirmations where member_id=? and primary_id=?", (member_id, pid))
+            conn.execute("delete from contact_links where member_id=? and primary_id=?", (member_id, pid))
+            return {"action": "unlink", "member_name": member_name, "primary_name": existing["primary_name"], "changed": True}
+        if member_name in UNASSIGNED or primary_name in UNASSIGNED:
+            raise ValueError("公共标签不能整体合并。")
+        p_row = conn.execute("select id, name from people where name=?", (primary_name,)).fetchone()
+        if not p_row:
+            raise ValueError(f"未找到主联系人：{primary_name}")
+        primary_id = int(p_row["id"])
+        already = conn.execute("select primary_id from contact_links where member_id=?", (member_id,)).fetchone()
+        if already and int(already["primary_id"]) == primary_id:
+            _ensure_link_confirm_table(conn)
+            conn.execute("""insert into contact_link_confirmations(member_id,primary_id,confirmed_at) values(?,?,?)
+                on conflict(member_id) do update set primary_id=excluded.primary_id, confirmed_at=excluded.confirmed_at""",
+                (member_id, primary_id, now_iso()))
+            return {"action": "link", "member_name": member_name, "primary_name": primary_name, "changed": False}
+        if conn.execute("select 1 from contact_links where member_id in (?,?) or primary_id=?",
+                        (member_id, primary_id, member_id)).fetchone():
+            raise ValueError("暂不支持多层合并，请先撤销原合并。")
+        conn.execute("insert into contact_links values(?,?)", (member_id, primary_id))
+        _ensure_link_confirm_table(conn)
+        conn.execute("""insert into contact_link_confirmations(member_id,primary_id,confirmed_at) values(?,?,?)
+            on conflict(member_id) do update set primary_id=excluded.primary_id, confirmed_at=excluded.confirmed_at""",
+            (member_id, primary_id, now_iso()))
+        return {"action": "link", "member_name": member_name, "primary_name": primary_name, "changed": True}
+
+
 def _ensure_link_confirm_table(conn) -> None:
     conn.execute("""create table if not exists contact_link_confirmations(
         member_id integer primary key references contact_links(member_id) on delete cascade,

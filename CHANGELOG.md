@@ -2,6 +2,22 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## v2.2.7 - 2026-12-25
+
+- 适配 WorkBuddy 开放平台审核规范，版本号递增至 2.2.7，服务类目调整为「工具 > 办公」，移除自然语言鉴权引导文案并重新提审。
+
+## v2.2.6 - 2026-12-24
+
+- 修复群聊标题人数括号被 OCR 漏识时误作私聊入库的缺陷：在 `direct_ocr` 与 `recognize_crop` 中新增正文群聊特征二次拦截（检测非邮箱的群聊 `@` 提及与左侧多群成员昵称行），命中时按群聊跳过。
+- 新增 WorkBuddy 会话内联系人合并与取消合并能力（`link_contacts`、`list_contact_links`），可将繁简体/别称变体建立可撤销关联，保留全部原始采集记录。
+- 后台服务与 WorkBuddy 社交人脉助手统一升至 2.2.6，继续使用 schema 9。
+
+## v2.2.5 - 2026-12-24
+
+- 新增 WorkBuddy 会话内删除（隐藏）联系人与恢复显示能力（`set_contact_visibility`、`list_hidden_contacts`）：后台在 `contact_enrichments` 中标注为不显示并记录审计事件，保留底层聊天原文与截图；隐藏后该联系人及其待办自动从人脉工作台、列表筛选、检索与每日简报中移除，可随时恢复。
+- 增强 WorkBuddy 会话内待办进展状态更新能力：新增 `progress` 操作与 `progress_status`（`not_started`、`in_progress`、`waiting`、`blocked`、`done`、`cancelled`）、`progress_note`（进展备注，写入增量表 `commitment_progress`，保持 schema 9）；修复 `preview_crm_changes` / `apply_crm_changes` 中 `action=update` 的键错误；只读工作台待办卡片同步展示进展标签与备注。
+- 后台服务与 WorkBuddy 社交人脉助手统一升至 2.2.5，继续使用 schema 9。
+
 ## v2.2.4 - 2026-12-24
 
 - 修复微信在前台但无可见窗口（关闭或最小化主窗口）以及采集中途窗口切换被误报为 `CaptureError` 的问题：改为记录 `no_visible_window` / `window_switched` 正常跳过，无可见窗口时暂停截图并在窗口恢复后自动继续。
