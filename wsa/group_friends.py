@@ -271,11 +271,15 @@ def extract_group_friend_messages(
         #    followed immediately by another left body line is treated as an unknown member label.
         if active_friend is not None:
             gap = (last_y - (r.bbox_y + r.bbox_height)) if last_y is not None else 0.0
-            max_gap = 0.032 if not active_rows else 0.016
+            prev_row = active_rows[-1] if active_rows else None
+            if prev_row is None:
+                max_gap = 0.032
+            else:
+                ref_h = min(prev_row.bbox_height, r.bbox_height)
+                max_gap = max(0.024, ref_h * 1.15)
             if gap > max_gap:
                 flush()
                 continue
-            prev_row = active_rows[-1] if active_rows else None
             nxt_row = rows[idx_r + 1] if idx_r + 1 < len(rows) else None
             looks_unknown_sender = (
                 prev_row is not None
@@ -300,6 +304,55 @@ def extract_group_friend_messages(
     return messages
 
 
+def _is_recent_group_duplicate(
+    db_path: Path,
+    person_name: str,
+    group_name: str,
+    raw_text: str,
+    stamp: str,
+    *,
+    window_hours: int = 24,
+) -> bool:
+    """Deduplicate identical group-friend messages over a 24h window regardless of 120s manual window."""
+    if not db_path.is_file():
+        return False
+    from datetime import datetime, timedelta
+    target_norm = normalized(raw_text)
+    if not target_norm:
+        return False
+    try:
+        now_dt = datetime.fromisoformat(stamp)
+    except ValueError:
+        now_dt = None
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        conn.execute("pragma query_only=on")
+        if not conn.execute(
+            "select 1 from sqlite_master where type='table' and name='capture_group_sources'"
+        ).fetchone():
+            return False
+        rows = conn.execute(
+            """select c.raw_text, c.captured_at
+               from capture_group_sources g
+               join captures c on c.id=g.capture_id
+               join people p on p.id=c.person_id
+               where p.name=? and g.group_name=?
+               order by c.id desc limit 60""",
+            (person_name, group_name),
+        ).fetchall()
+    for prev_raw, prev_at in rows:
+        if normalized(prev_raw or "") != target_norm:
+            continue
+        if now_dt is not None and prev_at:
+            try:
+                prev_dt = datetime.fromisoformat(prev_at)
+                if abs((now_dt - prev_dt).total_seconds()) > window_hours * 3600:
+                    continue
+            except ValueError:
+                pass
+        return True
+    return False
+
+
 def ingest_group_friend_messages(
     db: Path | str,
     messages: list[GroupFriendMessage],
@@ -318,15 +371,16 @@ def ingest_group_friend_messages(
     touched: list[str] = []
 
     for msg in messages:
-        # Store as manual-compatible attributed transcript under the friend's person_id,
+        # Store as attributed transcript under the friend's person_id,
         # tagged in capture_group_sources with msg.group_name so every view knows its origin.
         raw_line = f"{msg.person_name}：{msg.body}"
         if msg.time_anchor_raw:
             raw_text = f"{msg.time_anchor_raw}\n{raw_line}"
         else:
             raw_text = raw_line
-        # Include group_name salt via distinct text prefix? Keep clean body and rely on
-        # captures(person_id, text_hash) for natural deduplication of repeated frames.
+        if _is_recent_group_duplicate(db_path, msg.person_name, msg.group_name, raw_text, stamp):
+            duplicates += 1
+            continue
         res = ingest_capture(
             db_path,
             raw_text=raw_text,

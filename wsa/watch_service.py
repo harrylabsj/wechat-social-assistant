@@ -49,6 +49,7 @@ OPTIONS = {
     "interval_seconds": {"type": "integer", "minimum": MIN_WATCH_INTERVAL_SECONDS, "maximum": 86400},
     "keep_images": {"type": "boolean"},
     "save_full_window": {"type": "boolean", "description": "仅在明确同意保存群聊、登录页和侧栏后启用完整前台微信窗口留图。"},
+    "capture_group_friends": {"type": "boolean", "description": "群聊中是否采集本地已有联系人的发言并标记来源群聊（默认开启）。"},
     "retention_days": {"type":"integer", "minimum":0, "maximum":retention.MAX_DAYS,
                        "description":"原图保留天数，默认 7，0 关闭定期清理。保留文字及待办。"},
     "brief_at": {"type":"string","description":"每日菜单栏简报提示，本地 HH:MM，默认 09:00，off 关闭。"},
@@ -79,7 +80,7 @@ def _try_ingest_friend_card(db, session, policy, frame: Path) -> str | None:
 
 def _try_ingest_group_friends(db, session, policy, frame: Path, stamp: str | None = None) -> str | None:
     """When a foreground WeChat frame is a group chat, capture only known local friends' messages."""
-    if not _allowed(db, session, policy):
+    if not policy.get("capture_group_friends", True) or not _allowed(db, session, policy):
         return None
     from . import group_friends, ocr as _ocr
     known_friends = group_friends.load_known_friends(db)
@@ -197,7 +198,7 @@ def _validate(options):
         if spec["type"] == "integer":
             if type(value) is not int or not spec["minimum"] <= value <= spec["maximum"]:
                 raise ValueError(f"无效的 {key}")
-        elif key in ("keep_images", "save_full_window") and type(value) is not bool:
+        elif key in ("keep_images", "save_full_window", "capture_group_friends") and type(value) is not bool:
             raise ValueError(f"{key} 必须为布尔值")
         elif key == "brief_at" and value != "off":
             if not isinstance(value,str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
@@ -271,6 +272,7 @@ def _policy(db):
         data["interval_seconds"] = load_settings(db).watch_interval_seconds
     data.setdefault("keep_images", False)
     data.setdefault("save_full_window", False)
+    data.setdefault("capture_group_friends", True)
     data.setdefault("retention_days", retention.DEFAULT_DAYS)
     data.setdefault("hours", "all")
     data.setdefault("brief_at", proactive.DEFAULT_TIME)
@@ -340,8 +342,12 @@ def status(db):
             "last_result": info.get("last_result"), "last_stored_at": _last_record(db),
             "database": str(db), "today": _today(db),
             "scope": "foreground_wechat_window",
-            "group_friends_enabled": True,
-            "scope_summary": "一对一私聊、群聊中本地已知好友发言（标记来源群聊）及朋友资料页",
+            "group_friends_enabled": bool(policy["capture_group_friends"]),
+            "scope_summary": (
+                "一对一私聊、群聊中本地已知好友发言（标记来源群聊）及朋友资料页"
+                if policy["capture_group_friends"]
+                else "一对一私聊及朋友资料页（已关闭群聊好友采集）"
+            ),
             "captures_dir": str(db.parent / "captures"),
             "paused": phase == "paused",
             "resume_at": datetime.fromtimestamp(until).astimezone().isoformat() if until else None,

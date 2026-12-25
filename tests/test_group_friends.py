@@ -140,6 +140,40 @@ class GroupFriendsTests(unittest.TestCase):
         self.assertNotIn("陌生路人甲", msgs[0].body)
         self.assertNotIn("准时参加", msgs[0].body)
 
+    def test_group_dedupe_beyond_two_minutes_multiline_and_task_group_tag(self):
+        known = group_friends.load_known_friends(self.db)
+        # 1. Multiline speech with 0.018 vertical gap (e.g. ~14px on 800px tall window) must NOT truncate.
+        body_obs = [
+            OCRObservation("张三", 0.99, 0.34, 0.85, 0.05, 0.018, source="vision-right-body"),
+            OCRObservation("第一行说方案的整体框架和思路", 0.99, 0.34, 0.81, 0.36, 0.022, source="vision-right-body"),
+            OCRObservation("第二行补充具体排期和里程碑", 0.99, 0.34, 0.77, 0.36, 0.022, source="vision-right-body"),
+            OCRObservation("我明天上午十点把报价单发给你", 0.99, 0.34, 0.73, 0.36, 0.022, source="vision-right-body"),
+        ]
+        msgs = group_friends.extract_group_friend_messages(body_obs, "项目推进群", known, pane_left=0.28)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("第一行说方案", msgs[0].body)
+        self.assertIn("第二行补充具体排期", msgs[0].body)
+        self.assertIn("报价单发给你", msgs[0].body)
+
+        # 2. Re-ingesting the same group message 5 minutes later (>120s) must deduplicate.
+        r1 = group_friends.ingest_group_friend_messages(self.db, msgs, captured_at="2026-12-25T10:35:00+08:00")
+        self.assertEqual(r1["inserted"], 1)
+        r2 = group_friends.ingest_group_friend_messages(self.db, msgs, captured_at="2026-12-25T10:40:00+08:00")
+        self.assertEqual(r2["inserted"], 0)
+        self.assertEqual(r2["duplicates"], 1)
+
+        # 3. Any task extracted from a group message carries group_name.
+        tasks = workbuddy.call(self.db, "query_crm", {"view": "tasks"})["items"]
+        grp_tasks = [t for t in tasks if t.get("group_name") == "项目推进群"]
+        self.assertTrue(grp_tasks)
+
+        # 4. Policy toggle capture_group_friends=False disables group capture.
+        frame = Path(self.folder.name) / "g2.png"
+        frame.write_bytes(b"fake-png")
+        policy = dict(watch_service._policy(self.db), capture_group_friends=False)
+        with patch.object(watch_service, "_allowed", return_value=True):
+            self.assertIsNone(watch_service._try_ingest_group_friends(self.db, "sess", policy, frame, now_iso()))
+
 
 if __name__ == "__main__":
     unittest.main()

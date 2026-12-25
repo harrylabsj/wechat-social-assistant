@@ -127,6 +127,7 @@ function taskInfo(t,onLocate){
  if(t.progress_status&&progressLabels[t.progress_status]&&!(t.status==="done"&&t.progress_status==="done")&&!(t.status==="ignored"&&t.progress_status==="cancelled")){
   tags.append(pill("进展："+progressLabels[t.progress_status],t.progress_status==="blocked"?"warn":"good"));
  }
+ if(t.group_name)tags.append(pill("来自群聊："+t.group_name,"good"));
  if(t.joint)tags.append(pill("双方约定","good"));
  tags.append(pill("参与执行："+(actors[effActor(t)]||"待确认")));
  if(t.historical_review)tags.append(pill("历史约见·待核对","warn"));

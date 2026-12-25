@@ -408,8 +408,9 @@ def _canonical_actor(evidence, direction, joint=False):
 
 
 def task_view(conn, groups, messages, today):
-    from . import crm22, task_extract
+    from . import crm22, group_friends, task_extract
     by_capture = {r["cid"]: name for name, rows in groups.items() for r in rows}
+    group_by_cid = group_friends.group_source_map(conn)
     has_meta = crm22.has_tables(conn)
     meta_map = {r["task_id"]: r for r in conn.execute("select * from crm22_task_meta")} if has_meta else {}
     from . import commitments as _commitments
@@ -506,7 +507,8 @@ def task_view(conn, groups, messages, today):
                     break
 
         prog = progress_map.get(tid, {})
-        result.append(dict(task_id=tid, revision=row["revision"], name=name,
+        task_group = next((group_by_cid[c] for c in source_cids if c in group_by_cid), None)
+        item_dict = dict(task_id=tid, revision=row["revision"], name=name,
                            lifecycle_hint=lifecycle,
                            title=redact_text(row["title"]), evidence=redact_text(row["evidence"]), actor=row["actor"],
                            suggested_actor=followup, status=row["status"], stage=stage, due=due,
@@ -516,7 +518,10 @@ def task_view(conn, groups, messages, today):
                            joint=joint, historical_review=hist, followup_actor=followup,
                            due_basis=m["due_basis"] if m else "unknown",
                            primary_message=primary,
-                           captured_at=row["captured_at"], capture_id=source_cids[0]))
+                           captured_at=row["captured_at"], capture_id=source_cids[0])
+        if task_group:
+            item_dict["group_name"] = task_group
+        result.append(item_dict)
     order = ["overdue", "today", "open", "candidate", "done", "ignored"]
     result.sort(key=lambda t: (order.index(t["stage"]), t["due"] or "9999-12-31", -t["task_id"]))
     return result

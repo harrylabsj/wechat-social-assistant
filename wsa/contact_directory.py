@@ -189,7 +189,8 @@ def _directory(conn, path, now, requested):
     if "wechat_id" in people_cols:
         for pid, wid in conn.execute("select id, wechat_id from people where wechat_id is not null and trim(wechat_id)!=''"):
             people_wechat_ids[int(pid)] = wid
-    from . import friend_card as _fc
+    from . import friend_card as _fc, group_friends as _gf
+    group_by_cid = _gf.group_source_map(conn)
     friend_cards_all, _ = _fc.directory_friend_cards(conn)
     cards_meta = []
     for name, rows in groups_all.items():
@@ -218,7 +219,8 @@ def _directory(conn, path, now, requested):
     for name, rows in groups.items():
         ids = {r["cid"] for r in rows}
         count += len(ids)
-        manual = any(r["source"] in ("manual", "dashboard-text") for r in rows)
+        manual = any(r["source"] in ("manual", "dashboard-text") and r["cid"] not in group_by_cid for r in rows)
+        all_group = bool(ids) and all(cid in group_by_cid for cid in ids)
         timeline = [ev for row in reversed(rows) for ev in messages[row["cid"]]]
         preview_texts = [
             (f"[群聊：{e['group_name']}] {e['summary']}" if e.get("group_name") else e["summary"])
@@ -259,7 +261,7 @@ def _directory(conn, path, now, requested):
                           contact_status="manual_entry" if manual else "direct_evidence",
                           interaction_known=last is not None,
                           identity_warning="同名显示名对应多个联系人记录，请核对" if identity_warn else "",
-                          kind_label="手动录入" if manual else "私聊识别",
+                          kind_label="手动录入" if manual else ("群聊好友识别" if all_group else "私聊识别"),
                           last_seen_at=rows[0]["captured_at"], last_interaction_at=last.isoformat() if last else None,
                           interaction_count=len(ids), summary=preview, timeline=timeline, message_count=total,
                           next_action=next_action, source_chats=list(dict.fromkeys(r["title"] for r in rows)),
