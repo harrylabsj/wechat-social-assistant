@@ -167,6 +167,10 @@ class ReleaseHygieneTests(unittest.TestCase):
 
         self.assertIn("prune tests", manifest)
 
+    def test_emoji_templates_are_shipped_with_the_package(self):
+        self.assertIn("emoji_templates.json", _read(ROOT / "pyproject.toml"))
+        self.assertIn("wsa/emoji_templates.json", _read(ROOT / "MANIFEST.in"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,4 +9,5 @@ exclude .private-denylist
 exclude install.sh
 recursive-include wsa/native *.swift
 recursive-include wsa/fixtures *.json
+include wsa/emoji_templates.json
 include LICENSE README.md CHANGELOG.md SECURITY.md

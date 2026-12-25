@@ -34,7 +34,7 @@ packages = ["wsa"]
 include-package-data = true
 
 [tool.setuptools.package-data]
-wsa = ["native/*.swift", "fixtures/perception/*.json"]
+wsa = ["native/*.swift", "fixtures/perception/*.json", "emoji_templates.json"]
 
 [project.scripts]
 wsa = "wsa.cli:main"
