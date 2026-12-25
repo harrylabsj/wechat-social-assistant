@@ -488,3 +488,59 @@ class ExtendedFieldStorageTests(unittest.TestCase):
         bmod = importlib.util.module_from_spec(bspec)
         bspec.loader.exec_module(bmod)
         self.assertIn("update_friend_card", bmod.WRITE)
+
+    def test_wechat_id_variants_and_people_table_column_sync(self):
+        from wsa.contact_directory import read_directory
+        from wsa.observations import OCRObservation
+        # 1. Space-separated inline WeChat ID (missing colon)
+        obs_space = [
+            OCRObservation("王五", 0.99, 0.45, 0.82, 0.10, 0.03),
+            OCRObservation("微信号 wxid_wangwu01", 0.99, 0.45, 0.78, 0.18, 0.025),
+            OCRObservation("朋友资料", 0.99, 0.40, 0.70, 0.08, 0.025),
+            OCRObservation("备注", 0.99, 0.40, 0.65, 0.05, 0.025),
+            OCRObservation("添加时间", 0.99, 0.40, 0.55, 0.08, 0.025),
+            OCRObservation("2026-12-20", 0.99, 0.50, 0.55, 0.10, 0.025),
+        ]
+        parsed_space = friend_card.parse_friend_profile_observations(obs_space)
+        self.assertEqual(parsed_space["wechat_id"], "wxid_wangwu01")
+
+        # 2. Split label & value boxes on the header line
+        obs_split = [
+            OCRObservation("赵六", 0.99, 0.45, 0.82, 0.10, 0.03),
+            OCRObservation("微信号", 0.99, 0.45, 0.78, 0.06, 0.025),
+            OCRObservation("zhaoliu_88", 0.99, 0.52, 0.78, 0.12, 0.025),
+            OCRObservation("朋友资料", 0.99, 0.40, 0.70, 0.08, 0.025),
+            OCRObservation("备注", 0.99, 0.40, 0.65, 0.05, 0.025),
+            OCRObservation("添加时间", 0.99, 0.40, 0.55, 0.08, 0.025),
+            OCRObservation("2026-12-20", 0.99, 0.50, 0.55, 0.10, 0.025),
+        ]
+        parsed_split = friend_card.parse_friend_profile_observations(obs_split)
+        self.assertEqual(parsed_split["wechat_id"], "zhaoliu_88")
+
+        # 3. Import syncs wechat_id into people.wechat_id and exposes it in contact directory.
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "social.db"
+            img = Path(tmp) / "card.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 128)
+            store.ingest_capture(db, raw_text="王五：你好，明天见", contact_hint="王五", source="manual")
+            res = friend_card.import_friend_card(
+                db, image_file=str(img), confirmed=True, confirmation_text=friend_card.IMPORT_CONFIRM,
+                ocr_runner=lambda _p: obs_space,
+            )
+            with store.connect(db) as conn:
+                cols = {r[1] for r in conn.execute("pragma table_info(people)")}
+                self.assertIn("wechat_id", cols)
+                row = conn.execute("select wechat_id from people where name='王五'").fetchone()
+                self.assertEqual(row[0], "wxid_wangwu01")
+
+            directory = read_directory(db, name="王五")
+            self.assertEqual(directory["contact"]["wechat_id"], "wxid_wangwu01")
+
+            # 4. update_friend_card can correct wechat_id and re-syncs people.wechat_id.
+            friend_card.update_friend_card(
+                db, card_id=res["card_id"], patch={"wechat_id": "wxid_wangwu02"},
+                confirmed=True, confirmation_text=friend_card.UPDATE_CONFIRM,
+            )
+            with store.connect(db) as conn:
+                row2 = conn.execute("select wechat_id from people where name='王五'").fetchone()
+                self.assertEqual(row2[0], "wxid_wangwu02")

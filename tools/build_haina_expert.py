@@ -18,7 +18,7 @@ def build(output):
     sources = {Path(name).as_posix(): EXPERT / name for name in files}
     runtime = base + "scripts/runtime/"
     sources[runtime + "LICENSE"] = ROOT / "LICENSE"
-    for pattern in ("wsa/*.py", "wsa/native/*.swift", "wsa/fixtures/perception/*.json"):
+    for pattern in ("wsa/*.py", "wsa/*.json", "wsa/native/*.swift", "wsa/fixtures/perception/*.json"):
         for path in ROOT.glob(pattern):
             sources[runtime + path.relative_to(ROOT).as_posix()] = path
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:

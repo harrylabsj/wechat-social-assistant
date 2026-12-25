@@ -97,7 +97,52 @@ class MaintenanceAndDigestTests(unittest.TestCase):
         self.assertEqual(by_name["高热伙伴"]["cadence_days"], 3)
         self.assertEqual(by_name["高热伙伴"]["cadence_source"], "custom")
         self.assertEqual([x["name"] for x in res["due_soon"]], ["重要朋友"])
+        self.assertEqual([x["name"] for x in res["cooling"]], ["核心客户"])
         self.assertNotIn("免维护人", by_name)
+
+    def test_cadence_int_snooze_hot_false_positive_and_link_guard(self):
+        from wsa import identity
+        # 1. Integer cadence_days accepted; bool rejected; direct crm.update works without ACTIVE.
+        self._add("整数周期", "整数周期：你好", "2026-12-20T10:00:00+08:00")
+        prof = workbuddy.call(self.db, "get_contact_profile", {"name": "整数周期"})
+        crm.update(self.db, {
+            "confirmed": True,
+            "confirmation_text": crm.CONFIRM,
+            "changes": [{"name": "整数周期", "version": prof["version"], "cadence_days": 3}],
+        })
+        prof2 = workbuddy.call(self.db, "get_contact_profile", {"name": "整数周期"})
+        self.assertEqual(prof2["fields"]["cadence_days"], "3")
+        with self.assertRaises(ValueError):
+            self._set_profile("整数周期", cadence_days=True)
+
+        # 2. Already-fulfilled outgoing message must not false-positive in hot_unfulfilled.
+        self._add("已交付客户", "已交付客户：麻烦发下资料\n我：已经发给你了，请查收", "2026-12-25T13:00:00+08:00")
+        digest = maintenance.daily_followup_digest(self.db, {"days": 14}, now=self.now)
+        self.assertNotIn("已交付客户", [x["name"] for x in digest["hot_unfulfilled"]])
+
+        # 3. Active snooze filters contact out of both digest and maintenance_due.
+        workbuddy.call(self.db, "feedback", {
+            "person_name": "整数周期",
+            "action": "snooze",
+            "until_at": "2026-12-28T15:00:00+08:00",
+            "confirmed": True,
+            "confirmation_text": "record local feedback",
+        })
+        digest2 = maintenance.daily_followup_digest(self.db, {"days": 14}, now=self.now)
+        self.assertNotIn("整数周期", [x["name"] for x in digest2["recent_active_threads"]])
+        maint2 = maintenance.maintenance_due(self.db, now=self.now)
+        self.assertNotIn("整数周期", [x["name"] for x in maint2["items"]])
+
+        # 4. link_contacts rejects group-like people rows.
+        self._add("项目群（12）", "项目群（12）：群消息", "2026-12-25T10:00:00+08:00")
+        with self.assertRaises(ValueError):
+            workbuddy.call(self.db, "link_contacts", {
+                "action": "link",
+                "member_name": "项目群（12）",
+                "primary_name": "已交付客户",
+                "confirmed": True,
+                "confirmation_text": identity.LINK_CONFIRM,
+            })
 
 
 if __name__ == "__main__":

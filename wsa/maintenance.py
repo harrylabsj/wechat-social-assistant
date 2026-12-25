@@ -24,8 +24,14 @@ DEFAULT_CADENCE_BY_PRIORITY = {
 DEFAULT_CADENCE_DAYS = 30
 MAX_CADENCE_DAYS = 365
 
-_HOT_PROMISE_RE = re.compile(
-    r"稍晚|一会儿|马上|回头|拉群|建群|发你|发您|发给你|发给您|整理好发|晚点|明天发|明天给|我来安排|我来跟进|先加上|怎么用|我要来|报名|试试"
+_OUTGOING_PROMISE_RE = re.compile(
+    r"稍晚|一会儿|马上|回头|晚点|明天发|明天给|拉群|建群|整理好发|我来安排|我来跟进|先加上|我发你|我发您|发给你|发给您"
+)
+_ALREADY_DONE_RE = re.compile(
+    r"已经发|已发|发好了|发过去了|请查收|已安排|已拉群|已建群|搞定了|发完了|已提交|已发给"
+)
+_INCOMING_HOT_RE = re.compile(
+    r"怎么用|我要来|想报名|帮我拉|发我一下|发一下|发给我|什么时候发|拉我进群"
 )
 _QUESTION_OR_INVITE_RE = re.compile(
     r"[?？]|邀请|参加|有空|方便|怎么|能否|可以吗|要不要|怎么样|报名|链接|沙龙|见面|约饭|聊聊|帮忙"
@@ -57,16 +63,34 @@ def effective_cadence(card: dict) -> tuple[int, str]:
     return DEFAULT_CADENCE_DAYS, "default"
 
 
-def _blocked_names(db: Path) -> set[str]:
+def _blocked_names(db: Path, clock: datetime) -> set[str]:
     if not db.is_file():
         return set()
+    from . import identity
     blocked: set[str] = set()
     with closing(direct.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
         conn.execute("pragma query_only=on")
+        link_map = identity.links(conn)
         if conn.execute("select 1 from sqlite_master where type='table' and name='contact_feedback'").fetchone():
-            for (name,) in conn.execute("select distinct person_name from contact_feedback where action='do_not_contact'"):
-                if name:
+            for name, action, until_at in conn.execute(
+                "select person_name, action, until_at from contact_feedback where action in ('do_not_contact', 'snooze')"
+            ):
+                if not name:
+                    continue
+                if action == "do_not_contact":
                     blocked.add(name)
+                    blocked.add(link_map.get(name, name))
+                elif action == "snooze" and until_at:
+                    try:
+                        until_dt = parse_datetime(until_at)
+                    except (ValueError, TypeError):
+                        until_dt = None
+                    if until_dt is not None:
+                        if until_dt.tzinfo is None:
+                            until_dt = until_dt.replace(tzinfo=clock.tzinfo)
+                        if until_dt > clock:
+                            blocked.add(name)
+                            blocked.add(link_map.get(name, name))
     return blocked
 
 
@@ -79,11 +103,11 @@ def _best_contact_time(card: dict) -> tuple[datetime | None, str]:
             dt = None
         if dt is not None:
             return dt, "interaction_at"
-    # Fall back to the latest concrete message_at / time_anchor in the timeline before last_seen_at.
-    anchor_times = []
-    for ev in card.get("timeline") or []:
-        for k in ("message_at", "time_anchor"):
-            val = ev.get(k)
+    # Prefer concrete message_at over inferred time_anchor before last_seen_at.
+    for key in ("message_at", "time_anchor"):
+        times = []
+        for ev in card.get("timeline") or []:
+            val = ev.get(key)
             if not val:
                 continue
             try:
@@ -91,9 +115,9 @@ def _best_contact_time(card: dict) -> tuple[datetime | None, str]:
             except (ValueError, TypeError):
                 dt = None
             if dt is not None:
-                anchor_times.append(dt)
-    if anchor_times:
-        return max(anchor_times), "time_anchor"
+                times.append(dt)
+        if times:
+            return max(times), key
     raw_seen = card.get("last_seen_at")
     if raw_seen:
         try:
@@ -113,13 +137,21 @@ def _recent_bubbles(card: dict, limit: int = 6) -> list[dict]:
         text = (ev.get("summary") or ev.get("body") or "").strip()
         if not text:
             continue
-        out.append({
+        item = {
             "speaker": ev.get("speaker") or "发送者待确认",
             "direction": ev.get("direction") or "unknown",
             "text": redact_text(text)[:180],
             "time": ev.get("message_at") or ev.get("time_anchor") or ev.get("captured_at"),
-        })
+        }
+        if ev.get("group_name"):
+            item["group_name"] = ev["group_name"]
+        out.append(item)
     return out[-limit:]
+
+
+def _fmt_bubble(b: dict) -> str:
+    prefix = f"[群聊：{b['group_name']}] " if b.get("group_name") else ""
+    return f"{prefix}{b['speaker']}：{b['text']}"
 
 
 def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: datetime | None = None) -> dict:
@@ -150,7 +182,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
 
     directory = read_directory(path)
     crm_data = directory["crm"]
-    blocked = _blocked_names(path)
+    blocked = _blocked_names(path, clock)
     cutoff = clock - timedelta(days=days)
 
     hot_unfulfilled = []
@@ -176,7 +208,15 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         if not bubbles:
             continue
         last_bubble = bubbles[-1]
-        recent_text = " ".join(b["text"] for b in bubbles[-3:])
+        is_hot = False
+        if delta_hours <= 48:
+            last_text = last_bubble["text"]
+            if last_bubble["direction"] == "outgoing":
+                is_hot = bool(_OUTGOING_PROMISE_RE.search(last_text) and not _ALREADY_DONE_RE.search(last_text))
+            elif last_bubble["direction"] == "incoming":
+                is_hot = bool(_INCOMING_HOT_RE.search(last_text))
+            else:
+                is_hot = bool(_OUTGOING_PROMISE_RE.search(last_text) and not _ALREADY_DONE_RE.search(last_text))
 
         entry = {
             "name": name,
@@ -186,6 +226,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "notes": redact_text(card.get("notes") or "")[:160],
             "last_contact_at": last_dt.isoformat(timespec="seconds"),
             "time_source": time_source,
+            "time_is_estimated": time_source in ("time_anchor", "last_seen_at"),
             "days_ago": delta_days,
             "hours_ago": round(delta_hours, 1),
             "last_direction": last_bubble["direction"],
@@ -196,13 +237,13 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         }
         active_threads.append(entry)
 
-        if delta_hours <= 48 and _HOT_PROMISE_RE.search(recent_text):
+        if is_hot:
             hot_unfulfilled.append({
                 "name": name,
                 "hours_ago": round(delta_hours, 1),
                 "last_direction": last_bubble["direction"],
                 "signal": "近期承诺或高热度咨询待闭环",
-                "excerpt": " / ".join(f"{b['speaker']}：{b['text']}" for b in bubbles[-3:])[:260],
+                "excerpt": " / ".join(_fmt_bubble(b) for b in bubbles[-3:])[:260],
                 "category": entry["category"],
                 "priority": entry["priority"],
             })
@@ -214,7 +255,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
                 "hours_ago": round(delta_hours, 1),
                 "signal": signal,
                 "last_message": last_bubble["text"],
-                "context": " / ".join(f"{b['speaker']}：{b['text']}" for b in bubbles[-3:])[:260],
+                "context": " / ".join(_fmt_bubble(b) for b in bubbles[-3:])[:260],
                 "category": entry["category"],
                 "priority": entry["priority"],
             })
@@ -224,7 +265,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
                 "days_ago": delta_days,
                 "signal": "我方已发起但沉默超过 2 天，建议换低门槛切入点或直接电话确认",
                 "last_message": last_bubble["text"],
-                "context": " / ".join(f"{b['speaker']}：{b['text']}" for b in bubbles[-2:])[:220],
+                "context": " / ".join(_fmt_bubble(b) for b in bubbles[-2:])[:220],
                 "category": entry["category"],
                 "priority": entry["priority"],
             })
@@ -293,27 +334,28 @@ def maintenance_due(db: Path | str, data: dict | None = None, *, now: datetime |
             "generated_at": clock.isoformat(timespec="seconds"),
             "model": "dunbar_decay_v1",
             "default_cadences": dict(DEFAULT_CADENCE_BY_PRIORITY),
-            "summary": {"total_evaluated": 0, "due_today": 0, "cooling": 0, "due_soon": 0, "healthy": 0, "exempt": 0},
+            "summary": {"total_evaluated": 0, "due_today": 0, "due_only": 0, "cooling": 0, "due_soon": 0, "healthy": 0, "exempt": 0, "unknown_time": 0},
             "items": [],
+            "cooling": [],
             "due_soon": [],
         }
 
     directory = read_directory(path)
-    blocked = _blocked_names(path)
+    blocked = _blocked_names(path, clock)
     prio_weight = {"核心": 1.6, "重要": 1.3, "普通": 1.0, "": 0.9}
 
     due_items = []
     soon_items = []
-    healthy = exempt = evaluated = cooling_count = 0
+    healthy = exempt = evaluated = cooling_count = unknown_time = 0
 
     for card in directory["crm"]["contacts"]:
         name = card["name"]
-        if name in blocked:
-            exempt += 1
-            continue
         if cat_filter and (card.get("category") or "").strip().casefold() != cat_filter:
             continue
         if prio_filter and (card.get("priority") or "").strip() != prio_filter:
+            continue
+        if name in blocked:
+            exempt += 1
             continue
 
         cadence, cadence_source = effective_cadence(card)
@@ -321,10 +363,11 @@ def maintenance_due(db: Path | str, data: dict | None = None, *, now: datetime |
             exempt += 1
             continue
 
-        evaluated += 1
         last_dt, time_source = _best_contact_time(card)
         if last_dt is None:
+            unknown_time += 1
             continue
+        evaluated += 1
         if last_dt.tzinfo is None:
             last_dt = last_dt.replace(tzinfo=clock.tzinfo)
         days_since = max(0.0, (clock - last_dt).total_seconds() / 86400.0)
@@ -362,8 +405,9 @@ def maintenance_due(db: Path | str, data: dict | None = None, *, now: datetime |
             "next_due_date": next_due_date,
             "last_contact_at": last_dt.isoformat(timespec="seconds"),
             "time_source": time_source,
+            "time_is_estimated": time_source in ("time_anchor", "last_seen_at"),
             "score": score,
-            "recent_topics": [f"{b['speaker']}：{b['text']}" for b in bubbles],
+            "recent_topics": [_fmt_bubble(b) for b in bubbles],
         }
         if health_state in ("due", "cooling"):
             due_items.append(record)
@@ -372,6 +416,7 @@ def maintenance_due(db: Path | str, data: dict | None = None, *, now: datetime |
 
     due_items.sort(key=lambda x: (-x["score"], -x["days_since_last"], x["name"]))
     soon_items.sort(key=lambda x: (-x["overdue_ratio"], x["name"]))
+    cooling_items = [item for item in due_items if item["health_state"] == "cooling"]
 
     return {
         "generated_at": clock.isoformat(timespec="seconds"),
@@ -380,11 +425,14 @@ def maintenance_due(db: Path | str, data: dict | None = None, *, now: datetime |
         "summary": {
             "total_evaluated": evaluated,
             "due_today": len(due_items),
+            "due_only": len(due_items) - cooling_count,
             "cooling": cooling_count,
             "due_soon": len(soon_items),
             "healthy": healthy,
             "exempt": exempt,
+            "unknown_time": unknown_time,
         },
         "items": due_items[:limit],
+        "cooling": cooling_items[:limit],
         "due_soon": soon_items[: min(5, limit)] if include_soon else [],
     }

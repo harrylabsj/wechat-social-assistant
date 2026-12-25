@@ -25,8 +25,10 @@ def _windows_python() -> str:
 
 
 def _windows_command(db: Path) -> str:
+    pkg_root = str(Path(__file__).resolve().parents[1])
+    bootstrap = f"import sys; sys.path.insert(0, {pkg_root!r}); from wsa.cli import main; main()"
     args = [
-        _windows_python(), "-E", "-m", "wsa.cli", "--db", str(db),
+        _windows_python(), "-E", "-c", bootstrap, "--db", str(db),
         "watch", "--mode", "window", "--captures-dir", str(db.parent / "captures"), "--service",
     ]
     return subprocess.list2cmdline(args)

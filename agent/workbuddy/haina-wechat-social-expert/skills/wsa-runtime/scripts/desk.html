@@ -64,7 +64,7 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 <div id="buckets"></div>
 <div id="filters" class="tools"></div><small id="count" aria-live="polite"></small><div id="results"></div></section>
 <aside class="panel" id="detail" aria-label="联系人详情"></aside></div>
-<footer>仅展示有效私聊。两个工作台均只读；修改档案、确认或完成待办，请回到社交人脉助手对话。</footer>
+<footer>仅展示有效私聊。人脉工作台只读；修改档案、确认或完成待办，请回到社交人脉助手对话。</footer>
 </main>
 <script nonce="__NONCE__">
 "use strict";
@@ -236,7 +236,7 @@ function renderList(){
  const matches=(tasks?crm.tasks:crm.contacts).filter(r=>{
   if(tasks)return matchTask(r,q);
   const tagsText=(r.tag_list||[]).join(" "),fcText=r.friend_card?cardText(r.friend_card):"";
-  return (!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.company,tagsText,r.summary||"",fcText].join(" ").toLowerCase().includes(q)
+  return (!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.wechat_id||"",r.company,tagsText,r.summary||"",fcText].join(" ").toLowerCase().includes(q)
  });
  const extraCards=(view==="contacts"&&!bucket&&!missing)?unlinkedCards().filter(fc=>!q||cardText(fc).includes(q)):[];
  $("count").textContent=tasks?("共 "+matches.length+" 项"):("共 "+(matches.length+extraCards.length)+" 位"+(extraCards.length?("（含 "+extraCards.length+" 张独立资料卡）"):""));
@@ -281,7 +281,7 @@ function findEvidenceNode(timelineNodes,t){
  if(t.primary_message){const byId=timelineNodes.find(n=>n.dataset.eid===t.primary_message);if(byId)return byId}
  const ev=(t.evidence||t.title||"").replace(/\s+/g,"");
  if(!ev)return null;
- return timelineNodes.find(n=>(n.dataset.text||"").includes(ev.slice(0,Math.min(ev.length,24)))||ev.includes(n.dataset.text.slice(0,20)))||null
+ return timelineNodes.find(n=>{const txt=n.dataset.text||"";return txt&&(txt.includes(ev.slice(0,Math.min(ev.length,24)))||ev.includes(txt.slice(0,20)))})||null
 }
 async function detail(name,opt){
  const person=people.get(name);if(!person)return;
@@ -300,7 +300,7 @@ async function detail(name,opt){
   dl.append(el("dt","主分类"),el("dd",c.category||"未分类"));
   const tagText=(c.tag_list||[]).join("、");
   dl.append(el("dt","长期标签"),el("dd",tagText||"无标签"));
-  for(const [key,label] of Object.entries({priority:"重要程度",company:"公司",role:"职务",context:"认识渠道",next_followup:"下次跟进",notes:"备注"})){
+  for(const [key,label] of Object.entries({wechat_id:"微信号",priority:"重要程度",company:"公司",role:"职务",context:"认识渠道",next_followup:"下次跟进",notes:"备注"})){
    if(c[key])dl.append(el("dt",label),el("dd",c[key]))
   }
   profile.append(dl);root.append(profile);
@@ -315,14 +315,19 @@ async function detail(name,opt){
    li.dataset.text=(m.summary||"").replace(/\s+/g,"");
    if(m.time_anchor||m.anchor_raw){const label=m.anchor_raw||time(m.time_anchor);li.append(el("time","标记："+label+(m.time_quality==="clock_only"?"（日期未知）":"")))}
    else{li.append(el("time","时间标记未知"))}
-   li.append(el("strong",m.speaker+(media?"（"+(kindNames[m.kind]||"媒体")+"）":"")),el("p",m.summary));
+   const spHead=el("div",null,"chips");
+   spHead.append(el("strong",m.speaker+(media?"（"+(kindNames[m.kind]||"媒体")+"）":"")));
+   if(m.group_name)spHead.append(pill("来自群聊："+m.group_name,"good"));
+   li.append(spHead,el("p",m.summary));
    stream.append(li);timelineNodes.push(li)
   }
   conv.append(stream);
   const tasks=section("关联待办 · "+c.tasks.length+" 项");
+  const locateHint=el("small","","muted");locateHint.hidden=true;tasks.append(locateHint);
   const locate=t=>{
    const node=findEvidenceNode(timelineNodes,t);
-   if(!node)return;
+   if(!node){locateHint.textContent="未在当前时间线定位到对应原话气泡。";locateHint.hidden=false;setTimeout(()=>{locateHint.hidden=true},3000);return}
+   locateHint.hidden=true;
    node.scrollIntoView({block:"center",behavior:"smooth"});node.classList.add("highlight");setTimeout(()=>node.classList.remove("highlight"),2600)
   };
   if(!c.tasks.length)tasks.append(el("small","暂无关联待办"));
@@ -342,7 +347,7 @@ function renderMetrics(data){
   ["tasks","待办",crm.tasks.filter(t=>t.status!=="done"&&t.status!=="ignored").length,`候选 ${crm.tasks.filter(t=>t.status==="candidate").length} · 完成 ${crm.tasks.filter(t=>t.status==="done").length}`]
  ];
  for(const [key,label,val,sub] of mdefs){
-  const m=button("",()=>{if(view!==key){view=key;bucket=null;taskBucket=null;$("search").value="";renderNav();renderList()}window.scrollTo(0,0)});
+  const m=button("",()=>{if(view!==key){view=key;bucket=null;taskBucket=null;missing=false;statusKey=actor="all";$("search").value="";closeDetail(false);renderNav();renderList()}window.scrollTo(0,0)});
   m.className="metric"+(view===key?" active":"");m.append(el("b",val!=null?String(val):"—"),el("small",label),el("small",sub));$("metrics").append(m)
  }
  const active=st.active_7d!=null?st.active_7d:crm.contacts.filter(c=>c.last_interaction_at).length;
@@ -356,7 +361,6 @@ async function refresh(){
   const data=await load("/directory");crm=data.crm;capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
   $("error").textContent="";$("stamp").textContent="社交人脉助手 · "+time(data.generated_at)+" 更新 · 范围：有效私聊";
-  if(data.state==="no_data"){$("compat").hidden=true}
   const compatMsg=!hasCap("crm22.task_meta")?"当前为旧版只读能力：部分新筛选暂不可用，可在对话中升级资料库。":(data.state==="no_data"?"尚无数据：暂未收录符合条件的私聊记录。":"");
   $("compat").textContent=compatMsg;$("compat").hidden=!compatMsg;
   view=prevView==="friend_cards"?"contacts":prevView;taskBucket=prevTaskBucket;
@@ -373,5 +377,5 @@ const initialHash=location.hash;
 if(initialHash==="#friend_cards"){view="contacts";if(history.replaceState)history.replaceState(null,"","#contacts");}
 window.addEventListener("hashchange",()=>{if(location.hash==="#friend_cards"){view="contacts";bucket=null;missing=false;$("search").value="";renderNav();renderList();}});
 $("search").oninput=renderList;$("refresh").onclick=refresh;$("clear-filters").onclick=resetFilters;
-refresh().then(()=>{if(initialHash==="#friend_cards"&&crm){const row=(crm.contacts||[]).find(c=>c.friend_card);if(row)detail(row.name);else if(unlinkedCards().length){const fc=unlinkedCards()[0];showCardOnlyDetail(fc,"card:"+fc.card_id)}}})
+refresh()
 </script></body></html>

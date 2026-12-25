@@ -24,7 +24,8 @@ def identity(path):
     if not NAME.fullmatch(path.name) or path.resolve() != path:
         return None
     meta = path.lstat()
-    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid():
+    getuid = getattr(os, "getuid", None)
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or (getuid is not None and meta.st_uid != getuid()):
         return None
     return meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_size
 

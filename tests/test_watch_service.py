@@ -316,3 +316,27 @@ sys.exit(cli.main())
         log_events = [(c.args[0], c.args[1]) for c in log.call_args_list]
         self.assertTrue(any(act == "error" and "stage=permission" in msg and "reason=screen_permission_denied" in msg and "backoff=5s" in msg for act, msg in log_events))
         self.assertTrue(any(act == "recovered" and "after=1" in msg for act, msg in log_events))
+
+    def test_friend_profile_page_auto_imports_when_chat_header_missing(self):
+        ocr = self.simulate_frame()
+        policy = service._policy(self.db)
+
+        def skip_missing_divider(_frame, *, on_skip, retain):
+            on_skip("missing_divider")
+            return None
+
+        ocr.side_effect = skip_missing_divider
+        with patch("wsa.friend_card.import_friend_card", return_value={"created": True, "updated": False}) as imp:
+            result, key = service._frame(self.db, "test", policy, None)
+            self.assertEqual(result, "inserted")
+            self.assertIsNotNone(key)
+            imp.assert_called_once()
+
+        with patch("wsa.friend_card.import_friend_card", return_value={"created": False, "updated": False}):
+            result2, _ = service._frame(self.db, "test", policy, None)
+            self.assertEqual(result2, "duplicates")
+
+        # Non-friend-card pages fall back cleanly to filtered:missing_divider.
+        with patch("wsa.friend_card.import_friend_card", side_effect=ValueError("not a friend card")):
+            result3, _ = service._frame(self.db, "test", policy, None)
+            self.assertEqual(result3, "filtered:missing_divider")

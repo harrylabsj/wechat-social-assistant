@@ -10,7 +10,7 @@
 
 分类、长期标签、近期主题与待办建议均基于私聊证据生成；业务变更需经对话预览并由用户确认后生效（写入接口要求资料库完成显式 schema 升级）。工作台只读展示，并提供证据定位。
 
-支持朋友资料页截图导入与 14 项人脉资料卡：本机离线 OCR 右侧资料区（macOS 用系统 Vision；Windows 用系统自带 WinRT `Windows.Media.Ocr` 离线 OCR，经系统自带 PowerShell 5.1 调用，无需联网/第三方 OCR，需已安装对应语言 OCR 组件）（昵称、微信号、地区、备注、电话、签名、标签、权限、共同群聊、来源、添加时间等）并裁剪头像照片（macOS 用 `sips`，Windows 用系统 .NET `System.Drawing`）（JPEG BLOB 本地存储，不外传），预览并经对话确认后写入 WSA 朋友资料卡（仅对独立增量表 `contact_friend_cards` 幂等补列，不改动 schema 版本、不导入左栏列表）。支持存储名字、备注名、电话、关系、标签、备忘、照片、权限、签名、来源、共同群聊、地区、添加时间、AI 摘要（`ai_summary` 及 `summary_source`/`summary_updated_at`/`summary_basis_json` 元数据），通过 `update_friend_card`（确认词 `update friend card`）在对话中确认更新并记录审计事件。工作台「资料卡」页签与详情页展示头像与全部字段（只读），提供只读 `list_friend_cards` / `get_friend_card`（含 `photo_data_url`）供后续 AI 分析。
+支持朋友资料页截图导入与 14 项人脉资料卡：本机离线 OCR 右侧资料区（macOS 用系统 Vision；Windows 用系统自带 WinRT `Windows.Media.Ocr` 离线 OCR，经系统自带 PowerShell 5.1 调用，无需联网/第三方 OCR，需已安装对应语言 OCR 组件）（昵称、微信号、地区、备注、电话、签名、标签、权限、共同群聊、来源、添加时间等）并裁剪头像照片（macOS 用 `sips`，Windows 用系统 .NET `System.Drawing`）（JPEG BLOB 本地存储，不外传），预览并经对话确认后写入 WSA 朋友资料卡（仅对独立增量表 `contact_friend_cards` 幂等补列，不改动 schema 版本、不导入左栏列表）。支持存储名字、备注名、电话、关系、标签、备忘、照片、权限、签名、来源、共同群聊、地区、添加时间、AI 摘要（`ai_summary` 及 `summary_source`/`summary_updated_at`/`summary_basis_json` 元数据），通过 `update_friend_card`（确认词 `update friend card`）在对话中确认更新并记录审计事件。人脉工作台「联系人」页签与详情页展示头像与全部字段（只读），提供只读 `list_friend_cards` / `get_friend_card`（含 `photo_data_url`）供后续 AI 分析。
 
 只处理获准的前台一对一私聊。临时窗口截图仅在本机使用，先定位左右面板分界线，只识别右侧会话标题，群人数标识、系统页和不明确窗口直接跳过。通过后仅识别右侧正文区域。布局和 OCR 可能误判，方向和时间标签均需核对，不能恢复全部历史。文字、截图及草稿保存在用户设备，必要摘要和工具结果会进入 WorkBuddy 对话，可能由宿主模型处理。提醒仅使用通用文字。本地模型可选，未安装时可用规则草稿。
 

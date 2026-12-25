@@ -99,14 +99,16 @@ def locate():
 def trusted_session_scope(db):
     """Derive session scope only from host-injected session environment, never args.
 
-    WorkBuddy injects WORKBUDDY_CONVERSATION_ID into its conversation worker env.
-    Without a trusted host session context we return None so bridge falls back to
-    per-process random scope and refuses cross-process/session preview reuse.
+    WorkBuddy injects WORKBUDDY_CONVERSATION_ID (or WORKBUDDY_SESSION_ID) into its
+    conversation worker env. Without a trusted host session context we return None
+    so bridge falls back to per-process random scope and refuses cross-process/session
+    preview reuse.
     """
-    for key in ("WORKBUDDY_CONVERSATION_ID", "CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID"):
+    resolved = str(db.resolve())
+    for key in ("WORKBUDDY_CONVERSATION_ID", "WORKBUDDY_SESSION_ID", "CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID"):
         val = os.environ.get(key, "").strip()
         if val and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", val):
-            raw = f"{key}\0{val}\0{db.resolve()}"
+            raw = f"{key}\0{val}\0{resolved}"
             return hashlib.sha256(raw.encode()).hexdigest()
     return None
 
@@ -226,6 +228,8 @@ def respond(argv):
         code, message = "BINDING_ERROR", str(exc)
     except UnsupportedOperation as exc:
         code, message = "UNKNOWN_OPERATION", str(exc)
+    except json.JSONDecodeError:
+        code, message = "INVALID_ARGUMENT", "标准输入需要合法的 JSON 对象。"
     except ValueError as exc:
         code_name = getattr(exc, "code", None)
         if code_name in ("INVALID", "CONFIRM_REQUIRED", "STALE", "PREVIEW_EXPIRED", "NOT_VISIBLE", "FORBIDDEN", "BUSY", "UNAVAILABLE", "MODEL_FALLBACK"):
@@ -239,12 +243,12 @@ def respond(argv):
             code, message = "PERMISSION_DENIED", "资料库拒绝本次访问，请检查访问权限。"
         else:
             code, message = "DATABASE_ERROR", "无法完成资料库操作，请检查文件状态或稍后重试。"
-    except json.JSONDecodeError:
-        code, message = "INVALID_ARGUMENT", "标准输入需要合法的 JSON 对象。"
-    except (TypeError, RecursionError) as exc:
+    except (TypeError, RecursionError):
         code = "INVALID_ARGUMENT"
         message = "请检查输入参数和类型。"
     except (OSError, ImportError, RuntimeError):
+        code, message = "SERVICE_UNAVAILABLE", "本机服务暂不可用，未切换到其他资料库。"
+    except Exception:
         code, message = "SERVICE_UNAVAILABLE", "本机服务暂不可用，未切换到其他资料库。"
     return {"ok": False, "code": code, "error": message}
 

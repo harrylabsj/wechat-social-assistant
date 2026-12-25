@@ -58,6 +58,7 @@ create table if not exists schema_migrations (
 create table if not exists people (
     id integer primary key autoincrement,
     name text not null unique,
+    wechat_id text,
     aliases_json text not null default '[]',
     notes text not null default '',
     created_at text not null,
@@ -487,6 +488,14 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
     return conn
 
 
+def ensure_people_wechat_id_column(conn: sqlite3.Connection) -> None:
+    """Idempotently add people.wechat_id column and index without bumping schema_migrations."""
+    cols = {r[1] for r in conn.execute("pragma table_info(people)")}
+    if "wechat_id" not in cols:
+        conn.execute("alter table people add column wechat_id text")
+    conn.execute("create index if not exists idx_people_wechat_id on people(wechat_id)")
+
+
 def init_db(db_path: Path | str, *, upgrade=False) -> None:
     path = Path(db_path)
     if not upgrade and path.is_file():
@@ -508,6 +517,7 @@ def init_db(db_path: Path | str, *, upgrade=False) -> None:
         conn.executescript(SCHEMA + PROFILE_SCHEMA)
         conn.execute("begin immediate")
         _apply_schema_migrations(conn)
+        ensure_people_wechat_id_column(conn)
         if upgrade:
             from . import bubble_pixels
             bubble_pixels.backfill(conn, path)

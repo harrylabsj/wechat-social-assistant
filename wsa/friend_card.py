@@ -31,7 +31,7 @@ UPDATE_CONFIRM = "update friend card"
 SCHEMA_FORMAT = 1
 
 LABEL_MAP = {
-    "微信号": "wechat_id", "微信帐号": "wechat_id", "微信号码": "wechat_id",
+    "微信号": "wechat_id", "微信帐号": "wechat_id", "微信号码": "wechat_id", "WeChatID": "wechat_id", "wechatid": "wechat_id",
     "地区": "region",
     "备注": "remark", "备注名": "remark",
     "朋友权限": "permission", "权限": "permission",
@@ -148,6 +148,27 @@ def _clean_text(value: str, limit: int = 200) -> str:
     return s[:limit]
 
 
+_WECHAT_ID_INLINE_RE = re.compile(
+    r"^(?:微信号码?|微信帐号|WeChat\s*ID)\s*(?:[：:.;，,]\s*|\s+)([A-Za-z0-9][A-Za-z0-9_.\-]{2,39})$",
+    re.IGNORECASE,
+)
+
+
+def _extract_inline_wechat_id(text: str) -> str | None:
+    m = _WECHAT_ID_INLINE_RE.match((text or "").strip())
+    return _clean_wechat_id(m.group(1)) if m else None
+
+
+def _clean_wechat_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = re.sub(r"\s+", "", str(raw)).strip("：:.;，,。|/\\")
+    if not s:
+        return None
+    m = re.search(r"[A-Za-z0-9][A-Za-z0-9_-]{2,39}", s)
+    return m.group(0) if m else None
+
+
 PROTECT_SHANG = ("向上", "以上", "之上", "而上", "追上", "登上", "爱上", "赶上", "掌上")
 
 
@@ -216,13 +237,14 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
     L = sum(r["x"] for r in best_col) / len(best_col)
     panel_left = L - .015
 
-    # Inline header labels (微信号：xxx / 地区：xxx) establish the header/value column x.
+    # Inline header labels (微信号：xxx / 微信号 xxx / 地区：xxx) establish the header/value column x.
     inline_hdr_xs = []
     for r in items:
+        wx_inline = _extract_inline_wechat_id(r["text"])
         parts = re.split(r"[：:]", r["text"], maxsplit=1)
-        if len(parts) == 2 and _norm_label(parts[0]) in ("微信号", "微信帐号", "微信号码", "地区"):
-            if L + .015 <= r["x"] <= L + .12:
-                inline_hdr_xs.append(r["x"])
+        is_hdr = bool(wx_inline) or (len(parts) == 2 and _norm_label(parts[0]) in ("微信号", "微信帐号", "微信号码", "WeChatID", "wechatid", "地区"))
+        if is_hdr and L + .015 <= r["x"] <= L + .12:
+            inline_hdr_xs.append(r["x"])
     if inline_hdr_xs:
         inline_hdr_xs.sort()
         header_x = inline_hdr_xs[len(inline_hdr_xs) // 2]
@@ -238,6 +260,10 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
     labels_rows = []
     for r in items:
         if r["x"] < panel_left or r["y"] <= min_label_y or not _near_label_x(r):
+            continue
+        wx_inline = _extract_inline_wechat_id(r["text"])
+        if wx_inline:
+            labels_rows.append((r, "微信号", wx_inline, True))
             continue
         split_inline = re.split(r"[：:]", r["text"], maxsplit=1)
         if len(split_inline) == 2 and _norm_label(split_inline[0]) in LABEL_MAP:
@@ -285,13 +311,14 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
             val = inline_val
             val_lines = []
         else:
+            is_header_field = fkey == "wechat_id"
             candidates = [c for c in items
                           if c["i"] != row["i"] and c["i"] not in consumed_ids
                           and not _is_ui_label_or_button(c["text"])
-                          and abs(c["y"] - row["y"]) <= .012
-                          and abs(c["x"] - V) <= .026
+                          and abs(c["y"] - row["y"]) <= (.015 if is_header_field else .012)
+                          and (is_header_field or abs(c["x"] - V) <= .026)
                           and c["x"] >= row["right"] - .005
-                          and c["x"] - row["right"] <= .12]
+                          and c["x"] - row["right"] <= (.16 if is_header_field else .12)]
             candidates.sort(key=lambda c: c["x"])
             val_lines = []
             for c in candidates:
@@ -427,13 +454,19 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
 
     moments_section = any(r["text"].strip() == "朋友圈" and abs(r["x"] - L) <= .03 for r in items)
 
+    phone_extracted = _clean_text(fields.get("phone", ""), 40) or None
+    if not phone_extracted:
+        m_phone = re.search(r"(?<!\d)(1[3-9]\d{9})(?!\d)", f"{display_name} {nickname} {remark}")
+        if m_phone:
+            phone_extracted = m_phone.group(1)
+
     result = dict(
         nickname=nickname,
         display_name=display_name,
-        wechat_id=re.sub(r"\s+", "", fields.get("wechat_id") or "") or None,
+        wechat_id=_clean_wechat_id(fields.get("wechat_id")),
         remark=remark,
         region=_clean_text(fields.get("region", ""), 80) or None,
-        phone=_clean_text(fields.get("phone", ""), 40) or None,
+        phone=phone_extracted,
         signature=_clean_text(fields.get("signature", ""), 200) or None,
         tags=tags,
         common_groups_count=common_groups_count,
@@ -730,6 +763,15 @@ _CARD_COLUMNS = (
 )
 
 
+def _sync_person_wechat_id(conn, person_id: int | None, wechat_id: str | None) -> None:
+    """Persist recognized wechat_id onto people.wechat_id when linked to a person."""
+    if not person_id or not wechat_id:
+        return
+    from .store import ensure_people_wechat_id_column
+    ensure_people_wechat_id_column(conn)
+    conn.execute("update people set wechat_id=? where id=?", (wechat_id, int(person_id)))
+
+
 def _audit_snapshot(row_d: dict) -> dict:
     pub = _card_public_dict(row_d, include_photo=False)
     pub.pop("photo_data_url", None)
@@ -831,6 +873,7 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
                 keys = [k for k in _CARD_COLUMNS if k in mapping]
                 vals = [mapping[k] for k in keys]
                 conn.execute("insert into contact_friend_cards(" + ",".join(keys) + ") values(" + ",".join("?" * len(vals)) + ")", vals)
+                _sync_person_wechat_id(conn, person_id, snap["wechat_id"])
                 new_row = _row_dict(conn.execute("select * from contact_friend_cards where card_id=?", (card_id,)).fetchone())
                 conn.execute("""insert into contact_friend_card_events
                     (card_id,changed_at,action,changed_fields,before_json,after_json,source_image_sha256)
@@ -868,6 +911,7 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             set_keys = [k for k in mapping if k != "updated_at"] + ["updated_at"]
             conn.execute("update contact_friend_cards set " + ",".join(f"{k}=?" for k in set_keys) + " where card_id=?",
                          [mapping[k] for k in set_keys[:-1]] + [stamp, card_id])
+            _sync_person_wechat_id(conn, mapping["person_id"], mapping["wechat_id"])
 
             if changed:
                 conn.execute("""insert into contact_friend_card_events
@@ -913,12 +957,12 @@ def update_friend_card(db, *, card_id, patch, expected_updated_at=None,
         raise ValueError("请先确认本次资料卡字段更新。")
     if not isinstance(card_id, str) or not 4 <= len(card_id) <= 64 or not isinstance(patch, dict):
         raise ValueError("资料卡编号或更新内容格式不正确。")
-    allowed = {"name", "nickname", "remark", "phone", "relationship", "tags", "memo",
+    allowed = {"name", "nickname", "wechat_id", "remark", "phone", "relationship", "tags", "memo",
                "permission", "signature", "source_info", "region", "ai_summary"}
     if set(patch) - allowed:
         raise ValueError("不支持更新的资料卡字段。")
 
-    str_limits = {"remark": 80, "phone": 40, "relationship": 40, "memo": 2000, "permission": 80,
+    str_limits = {"wechat_id": 64, "remark": 80, "phone": 40, "relationship": 40, "memo": 2000, "permission": 80,
                   "signature": 200, "source_info": 120, "region": 80, "ai_summary": 2000}
     norm_patch = {}
     for k, v in patch.items():
@@ -1001,12 +1045,14 @@ def update_friend_card(db, *, card_id, patch, expected_updated_at=None,
                 changed.append("summary_basis")
 
             if changed:
-                upd_keys = ("nickname", "display_name", "remark", "phone", "relationship", "tags_json", "memo",
+                upd_keys = ("nickname", "display_name", "wechat_id", "remark", "phone", "relationship", "tags_json", "memo",
                             "permission", "signature", "source_info", "region", "ai_summary", "summary_source",
                             "summary_updated_at", "summary_basis_json")
                 vals = [after_row[k] for k in upd_keys] + [stamp, card_id]
                 conn.execute("update contact_friend_cards set " + ",".join(f"{k}=?" for k in upd_keys) +
                              ", updated_at=? where card_id=?", vals)
+                if "wechat_id" in changed:
+                    _sync_person_wechat_id(conn, after_row.get("person_id"), after_row.get("wechat_id"))
                 conn.execute("""insert into contact_friend_card_events
                     (card_id,changed_at,action,changed_fields,before_json,after_json,source_image_sha256)
                     values(?,?,'update',?,?,?,?)""",

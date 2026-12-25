@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -26,6 +27,7 @@ class Desk(ThreadingHTTPServer):
         self.key = secrets.token_urlsafe(24)
         self.last = time.monotonic()
         self.names = {}
+        self.lock = threading.Lock()
         self.identifier = secrets.token_hex(16)
         self.html = (HERE / "desk.html").read_text(encoding="utf-8")
         try:
@@ -98,21 +100,27 @@ class Handler(BaseHTTPRequestHandler):
                 data = read_directory(srv.db)
                 crm = data["crm"]
                 # The landing page has no private transcript, note or evidence payload.
-                names = {}
-                existing = {name:ref for ref,name in srv.names.items()}
-                for card in crm["contacts"]:
-                    ref = existing.get(card["name"]) or secrets.token_hex(12)
-                    names[ref] = card["name"]
-                    card["ref"] = ref
-                    for field in ("timeline","notes","tasks","next_action","context","next_followup"):
-                        card.pop(field,None)
-                for task in crm["tasks"]:
-                    task.pop("evidence",None)
-                srv.names = names
+                with srv.lock:
+                    existing = {name: ref for ref, name in srv.names.items()}
+                    names = {}
+                    for card in crm["contacts"]:
+                        ref = existing.get(card["name"]) or secrets.token_hex(12)
+                        names[ref] = card["name"]
+                        card["ref"] = ref
+                        for field in ("timeline","notes","tasks","next_action","context","next_followup"):
+                            card.pop(field,None)
+                    for task in crm["tasks"]:
+                        task.pop("evidence",None)
+                    srv.names = names
                 result = dict(crm=crm, generated_at=data["generated_at"],
                               capabilities=data.get("capabilities", []), state="ready" if (crm["contacts"] or crm.get("friend_cards")) else "no_data")
-            elif self.path.startswith("/person/") and self.path[8:] in srv.names:
-                result = read_directory(srv.db,name=srv.names[self.path[8:]])
+            elif self.path.startswith("/person/"):
+                ref = self.path[8:]
+                with srv.lock:
+                    person_name = srv.names.get(ref)
+                if not person_name:
+                    return self.send(404, {"code": "no_match", "error": "未找到请求的内容。"})
+                result = read_directory(srv.db, name=person_name)
                 if not result.get("contact"):
                     return self.send(404, {"code": "no_match", "error": "该联系人当前不可访问。"})
             else:
@@ -193,5 +201,8 @@ def serve(db):
             while time.monotonic()-srv.last < IDLE:
                 srv.handle_request()
         finally:
-            if state.exists() and json.loads(state.read_text()).get("id")==srv.identifier:
-                state.unlink()
+            try:
+                if state.exists() and json.loads(state.read_text()).get("id") == srv.identifier:
+                    state.unlink(missing_ok=True)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass

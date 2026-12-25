@@ -54,23 +54,37 @@ class WindowsCaptureTests(unittest.TestCase):
             self.assertEqual(windows_capture.png_image_size(p), (558, 470))
 
     def test_direct_ocr_windows_validates_private_chat_and_rejects_group(self):
+        from wsa import windows_ocr
         raw = _make_wechat_window_png(800, 600, divider_x=240, header_y=60)
         with TemporaryDirectory() as tmp:
             img = Path(tmp) / "frame.png"
             img.write_bytes(raw)
 
-            def fake_win_ocr(path):
-                name = Path(path).name
-                if name.startswith("hdr-"):
-                    return (OCRObservation("张三", 0.95, 0.02, 0.60, 0.12, 0.25, "windows-ocr"),)
-                return (OCRObservation("明天上午发你方案", 0.95, 0.12, 0.55, 0.40, 0.06, "windows-ocr"),)
+            # Use real parse_windows_ocr_batch_output / parse_windows_ocr_output contract (confidence=None).
+            batch_calls = []
+            def fake_win_batch(paths):
+                batch_calls.append(sorted(paths.keys()))
+                lines = [
+                    f'{{"key":"{k}","text":"张三","x":10,"y_top":10,"w":60,"h":20,"iw":500,"ih":80}}'
+                    for k in paths
+                ]
+                return windows_ocr.parse_windows_ocr_batch_output("\n".join(lines), list(paths.keys()))
+
+            def fake_win_body(path):
+                return windows_ocr.parse_windows_ocr_output(
+                    '{"text":"明天上午发你方案","x":60,"y_top":200,"w":200,"h":30,"iw":500,"ih":500}'
+                )
 
             with patch("wsa.ocr.platform.system", return_value="Windows"), \
-                    patch("wsa.windows_ocr.ocr_image_observations", side_effect=fake_win_ocr):
+                    patch("wsa.windows_ocr.ocr_batch_observations", side_effect=fake_win_batch), \
+                    patch("wsa.windows_ocr.ocr_image_observations", side_effect=fake_win_body):
                 text = ocr.direct_ocr(img, retain=False)
                 self.assertIsNotNone(text)
                 self.assertIn("张三", str(text))
                 self.assertIn("明天上午发你方案", str(text))
+                # First 4 header passes run in a single batched PowerShell call.
+                self.assertEqual(len(batch_calls), 1)
+                self.assertEqual(batch_calls[0], ["focus", "title", "wide", "zoom"])
 
                 # crop_only mode crops in place and returns valid header tuple.
                 header = ocr.direct_ocr(img, crop_only=True)
@@ -83,15 +97,34 @@ class WindowsCaptureTests(unittest.TestCase):
             # Group header is rejected before body OCR.
             img.write_bytes(raw)
             reasons = []
-            def fake_group_ocr(path):
-                if Path(path).name.startswith("hdr-"):
-                    return (OCRObservation("项目群(12)", 0.95, 0.02, 0.60, 0.20, 0.25, "windows-ocr"),)
+            def fake_group_batch(paths):
+                lines = [
+                    f'{{"key":"{k}","text":"项目群(12)","x":10,"y_top":10,"w":100,"h":20,"iw":500,"ih":80}}'
+                    for k in paths
+                ]
+                return windows_ocr.parse_windows_ocr_batch_output("\n".join(lines), list(paths.keys()))
+
+            def forbid_body(_path):
                 raise AssertionError("body OCR must not run for group chats")
 
             with patch("wsa.ocr.platform.system", return_value="Windows"), \
-                    patch("wsa.windows_ocr.ocr_image_observations", side_effect=fake_group_ocr):
+                    patch("wsa.windows_ocr.ocr_batch_observations", side_effect=fake_group_batch), \
+                    patch("wsa.windows_ocr.ocr_image_observations", side_effect=forbid_body):
                 self.assertIsNone(ocr.direct_ocr(img, on_skip=reasons.append))
                 self.assertEqual(reasons, ["group"])
+
+    def test_windows_retention_and_frame_archive_without_os_getuid(self):
+        import os as _os
+        from wsa import frame_archive, retention
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cap = root / "wechat-20261225-120000-000001.png"
+            cap.write_bytes(b"png")
+            frm = root / "frame-20261225-120000-000001-deadbeef.png"
+            frm.write_bytes(b"png")
+            with patch.object(_os, "getuid", None, create=True):
+                self.assertIsNotNone(retention._identity(cap))
+                self.assertIsNotNone(frame_archive.identity(frm))
 
     def test_windows_connector_and_frontmost_routing(self):
         with patch("wsa.connectors.platform.system", return_value="Windows"), \

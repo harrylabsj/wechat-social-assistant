@@ -1,0 +1,129 @@
+import _env_guard  # noqa: F401
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from wsa import crm, group_friends, maintenance, watch_service, workbuddy
+from wsa.contact_directory import read_directory
+from wsa.observations import OCRObservation
+from wsa.store import connect, ingest_capture, init_db, now_iso
+
+
+class GroupFriendsTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.db = Path(self.folder.name) / "social.db"
+        init_db(self.db, upgrade=True)
+        # Existing local contacts (known friends)
+        ingest_capture(self.db, raw_text="张三：下周一起吃个饭", contact_hint="张三", source="manual")
+        ingest_capture(self.db, raw_text="李四：收到", contact_hint="李四", source="manual")
+        # Hidden contact must NOT be captured from groups
+        ingest_capture(self.db, raw_text="已隐藏人：你好", contact_hint="已隐藏人", source="manual")
+        workbuddy.call(self.db, "set_contact_visibility", {
+            "name": "已隐藏人",
+            "visible": False,
+            "confirmed": True,
+            "confirmation_text": crm.VISIBILITY_CONFIRM,
+        })
+
+    def test_extract_group_name_from_header_passes(self):
+        top = [
+            OCRObservation("AI蓝军(128)", 0.99, 0.30, 0.96, 0.12, 0.02, source="right-wide@0.28"),
+            OCRObservation("AI蓝军(128)", 0.99, 0.30, 0.96, 0.12, 0.02, source="right-title@0.28"),
+        ]
+        self.assertEqual(group_friends.extract_group_name(top), "AI蓝军")
+
+        # Private chat header has no group marker -> returns None
+        priv = [OCRObservation("张三", 0.99, 0.30, 0.96, 0.06, 0.02, source="right-wide@0.28")]
+        self.assertIsNone(group_friends.extract_group_name(priv))
+
+    def test_only_known_friends_captured_and_tagged_across_views(self):
+        known = group_friends.load_known_friends(self.db)
+        self.assertIn("张三", known)
+        self.assertIn("李四", known)
+        self.assertNotIn("已隐藏人", known)
+
+        body_obs = [
+            OCRObservation("10:30", 0.99, 0.58, 0.88, 0.06, 0.018, source="vision-right-body"),
+            # Known friend 张三 speaks (2 wrapped lines)
+            OCRObservation("张三", 0.99, 0.34, 0.83, 0.05, 0.018, source="vision-right-body"),
+            OCRObservation("大家下午三点开个短会同步一下最新方案进度", 0.99, 0.34, 0.79, 0.38, 0.022, source="vision-right-body"),
+            OCRObservation("我先把文档发群里", 0.99, 0.34, 0.76, 0.18, 0.022, source="vision-right-body"),
+            # Unknown group member speaks -> must be ignored completely
+            OCRObservation("陌生路人甲", 0.99, 0.34, 0.67, 0.08, 0.018, source="vision-right-body"),
+            OCRObservation("好的收到，我准时参加", 0.99, 0.34, 0.63, 0.20, 0.022, source="vision-right-body"),
+            # Hidden contact speaks -> must be ignored
+            OCRObservation("已隐藏人", 0.99, 0.34, 0.54, 0.08, 0.018, source="vision-right-body"),
+            OCRObservation("我也会来", 0.99, 0.34, 0.50, 0.12, 0.022, source="vision-right-body"),
+            # Known friend 李四 speaks
+            OCRObservation("李四", 0.99, 0.34, 0.41, 0.05, 0.018, source="vision-right-body"),
+            OCRObservation("没问题，三点见", 0.99, 0.34, 0.37, 0.16, 0.022, source="vision-right-body"),
+        ]
+
+        msgs = group_friends.extract_group_friend_messages(body_obs, "AI蓝军", known, pane_left=0.28)
+        self.assertEqual([m.person_name for m in msgs], ["张三", "李四"])
+        self.assertEqual(msgs[0].group_name, "AI蓝军")
+        self.assertIn("方案进度", msgs[0].body)
+        self.assertIn("发群里", msgs[0].body)
+        self.assertEqual(msgs[1].body, "没问题，三点见")
+
+        # Persist and verify deduplication on re-ingest
+        stamp = now_iso()
+        res1 = group_friends.ingest_group_friend_messages(self.db, msgs, captured_at=stamp)
+        self.assertEqual(res1["inserted"], 2)
+        res2 = group_friends.ingest_group_friend_messages(self.db, msgs, captured_at=stamp)
+        self.assertEqual(res2["inserted"], 0)
+        self.assertEqual(res2["duplicates"], 2)
+
+        # Group itself and unknown member are NEVER created as contacts
+        with connect(self.db) as conn:
+            names = {r[0] for r in conn.execute("select name from people")}
+            self.assertNotIn("AI蓝军", names)
+            self.assertNotIn("陌生路人甲", names)
+
+        # Directory & detail timeline tag the group name
+        directory = read_directory(self.db)
+        contact_names = {c["name"] for c in directory["crm"]["contacts"]}
+        self.assertEqual(contact_names, {"张三", "李四"})
+        zs_card = next(c for c in directory["crm"]["contacts"] if c["name"] == "张三")
+        self.assertIn("[群聊：AI蓝军]", zs_card["summary"])
+
+        zs_detail = read_directory(self.db, name="张三")["contact"]
+        grp_events = [e for e in zs_detail["timeline"] if e.get("group_name") == "AI蓝军"]
+        self.assertEqual(len(grp_events), 1)
+        self.assertIn("方案进度", grp_events[0]["summary"])
+
+        # search_messages finds by text or group name and returns group_name
+        hits = workbuddy.call(self.db, "search_messages", {"query": "AI蓝军"})["items"]
+        self.assertTrue(any(h["name"] == "张三" and h.get("group_name") == "AI蓝军" for h in hits))
+
+        # recent_messages returns group_name
+        recent = workbuddy.call(self.db, "recent_messages", {})["items"]
+        self.assertTrue(any(r["name"] == "张三" and r.get("group_name") == "AI蓝军" for r in recent))
+
+        # daily_followup_digest preserves group_name in bubbles
+        digest = maintenance.daily_followup_digest(self.db, {"days": 14})
+        zs_thread = next(t for t in digest["recent_active_threads"] if t["name"] == "张三")
+        self.assertTrue(any(b.get("group_name") == "AI蓝军" for b in zs_thread["recent_messages"]))
+
+    def test_watch_service_try_ingest_group_friends_fallback(self):
+        frame = Path(self.folder.name) / "group.png"
+        frame.write_bytes(b"fake-png")
+        policy = watch_service._policy(self.db)
+        body_obs = (
+            OCRObservation("张三", 0.99, 0.34, 0.83, 0.05, 0.018, source="vision-right-body"),
+            OCRObservation("群里同步一个重要进展", 0.99, 0.34, 0.79, 0.22, 0.022, source="vision-right-body"),
+        )
+        with patch.object(watch_service, "_allowed", return_value=True), \
+                patch("wsa.ocr.ocr_group_window", return_value=("产品共创群", 0.28, body_obs)):
+            outcome = watch_service._try_ingest_group_friends(self.db, "sess", policy, frame, now_iso())
+        self.assertEqual(outcome, "inserted")
+        zs_detail = read_directory(self.db, name="张三")["contact"]
+        self.assertTrue(any(e.get("group_name") == "产品共创群" for e in zs_detail["timeline"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

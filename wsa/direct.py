@@ -130,9 +130,18 @@ def _right_header(rows):
         return None, "no_wide_match"
     if any(len(v) == len(winner) or any((r.confidence or 0) >= .7 for r in v.values()) for v in ranked[1:]):
         return None, "conflicting_title"
-    best = max(winner.values(), key=lambda r: (r.confidence or 0, len(r.text)))
-    if (best.confidence or 0) < .3:
-        return None, "weak_title"
+    has_confidence = any(r.confidence is not None for r in winner.values())
+    if has_confidence:
+        best = max(winner.values(), key=lambda r: (r.confidence or 0, len(r.text)))
+        if (best.confidence or 0) < .3:
+            return None, "weak_title"
+    else:
+        # Engines without per-line confidence (e.g. Windows WinRT OcrEngine) rely on
+        # multi-pass vote consensus plus horizontal bbox stability near the pane edge.
+        xs = [r.bbox_x for r in winner.values() if r.bbox]
+        if len(xs) < 2 or (max(xs) - min(xs)) > .05:
+            return None, "weak_title"
+        best = max(winner.values(), key=lambda r: (len(r.text), -(r.bbox_x or 0)))
     name = " ".join(unicodedata.normalize("NFKC", clean_title(best.text)).split())
     return replace(best, source="vision-right-validated", text=name), "consensus"
 

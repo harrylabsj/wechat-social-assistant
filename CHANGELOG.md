@@ -9,6 +9,7 @@ All notable changes to WeChat Social Assistant are documented here.
   - 打通 Windows 后台采集服务（`watch_start`/`watch_stop`/`watch_status`/`retention_preview`）、`msvcrt` 进程锁与当前用户注册表登录自启（`HKCU\...\Run`）。
 - 恢复专家中文简介为原线上版本并拓展人脉管理说明；将「专家帮你做」三个快捷场景更新为「打开人脉工作台」「今天有哪些需要跟进」「哪些人脉需要今天维护」。
 - 新增深度跟进分析引擎 `daily_followup_digest` 与基于邓巴圈层+关系衰减模型的人脉定期维护引擎 `maintenance_due`（支持按联系人自定义 `cadence_days` 维护周期，如 3/7/14/30/60 天或 0 免维护）。
+- 修复 OCR 与时间线体验：自动检测微信输入框顶部横线彻底隔离未发送草稿；还原宽气泡自动折行避免词中硬回车；新增离线微信彩色表情识别模块（`wsa/emoji_vision.py`），精准识别并保存 `👍`/`🙏`/`😊` 等常用表情（未收录彩色表情输出 `[表情]`），消除表情误识乱码；后台自动采集支持自动识别并幂等导入微信通讯录「朋友资料」页（含自动提取 11 位手机号）。
 
 ## v2.2.7 - 2026-12-25
 

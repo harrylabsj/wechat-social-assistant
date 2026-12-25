@@ -1,0 +1,336 @@
+"""Targeted group-chat capture for known local contacts only.
+
+Privacy & scope rules:
+- Never create a contact or directory entry for a group chat itself.
+- Never store messages from unknown group members.
+- Only messages authored by contacts that already exist in the local database
+  (visible people / linked aliases / imported friend cards) are extracted,
+  stored under that friend's person_id, and tagged with the originating
+  ``group_name`` in ``capture_group_sources``.
+- Storage is additive (``capture_group_sources`` table) and never bumps
+  ``schema_migrations``. Read paths check table existence and never run DDL.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import sqlite3
+import unicodedata
+
+from . import crm, direct, identity
+from .layout import UNASSIGNED
+from .observations import OCRObservation
+from .store import connect, ingest_capture, now_iso
+from .timeline import CLOCK, _join_bubble_rows, normalized
+
+GROUP_SOURCES_DDL = """
+create table if not exists capture_group_sources (
+    capture_id integer primary key references captures(id) on delete cascade,
+    group_name text not null
+);
+create index if not exists idx_capture_group_sources_name on capture_group_sources(group_name);
+"""
+
+_GROUP_COUNT_SUFFIX = re.compile(r"\s*[(\[（【]\s*\d+\s*[)\]）】]\s*$")
+_GROUP_MARKER_RE = re.compile(r"\(\d+\)|（\d+）|群聊|群公告|群成员")
+_SYSTEM_NOTICE_RE = re.compile(
+    r"^(?:.*邀请.*加入了群聊|.*撤回了一条消息|.*拍了拍.*|.*修改群名为.*|以上是打招呼的内容|以下为新消息)$"
+)
+
+
+@dataclass(frozen=True)
+class GroupFriendMessage:
+    person_name: str
+    sender_label: str
+    body: str
+    group_name: str
+    time_anchor_raw: str | None = None
+    observations: tuple[OCRObservation, ...] = ()
+
+
+def ensure_group_sources_table(conn: sqlite3.Connection) -> None:
+    conn.executescript(GROUP_SOURCES_DDL)
+
+
+def group_source_map(conn: sqlite3.Connection) -> dict[int, str]:
+    """Read-only map of capture_id -> group_name. Never executes DDL."""
+    if not conn.execute(
+        "select 1 from sqlite_master where type='table' and name='capture_group_sources'"
+    ).fetchone():
+        return {}
+    return {
+        int(cid): gname
+        for cid, gname in conn.execute("select capture_id, group_name from capture_group_sources")
+        if gname
+    }
+
+
+def clean_group_name(raw: str) -> str:
+    text = " ".join(unicodedata.normalize("NFKC", (raw or "")).split())
+    text = _GROUP_COUNT_SUFFIX.sub("", text).strip()
+    text = re.sub(r"\s*[\(\[（【]\d+$", "", text).strip()
+    return text[:80]
+
+
+def extract_group_name(top_rows: list[OCRObservation] | tuple[OCRObservation, ...]) -> str | None:
+    """Extract clean group name from right-pane header observations if the window is a group chat."""
+    if not top_rows:
+        return None
+    scans: dict[str, list[OCRObservation]] = {}
+    for row in top_rows:
+        if not row.bbox or not (row.text or "").strip():
+            continue
+        if row.source.startswith("right-"):
+            label = row.source.partition("@")[0]
+            scans.setdefault(label, []).append(row)
+        elif row.bbox_y >= 0.94 and 0.16 <= row.bbox_x < 0.94:
+            scans.setdefault(row.source, []).append(row)
+
+    candidates: list[str] = []
+    for label, lines in scans.items():
+        lines.sort(key=lambda r: r.bbox_x)
+        joined = "".join(unicodedata.normalize("NFKC", r.text) for r in lines)
+        if not _GROUP_MARKER_RE.search("".join(joined.split())):
+            continue
+        first = lines[0]
+        if first.source.startswith("right-") and "@" in first.source:
+            left = float(first.source.partition("@")[2])
+            near = [r for r in lines if r.bbox_x < left + 0.12]
+            raw_title = "".join(r.text.strip() for r in near[:2]) if near else first.text
+        else:
+            raw_title = first.text
+        name = clean_group_name(raw_title)
+        if name and len(name) >= 2:
+            candidates.append(name)
+    if not candidates:
+        return None
+    # Prefer the most common (or longest) cleaned group title across header passes.
+    counts: dict[str, int] = {}
+    for c in candidates:
+        counts[c] = counts.get(c, 0) + 1
+    return max(counts, key=lambda k: (counts[k], len(k)))
+
+
+def _norm_key(name: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", (name or "")).casefold().split())
+
+
+def load_known_friends(db: Path | str) -> dict[str, str]:
+    """Return mapping of normalized friend name/alias -> canonical person name in local DB.
+
+    Excludes group names, system pages, unassigned buckets and hidden contacts.
+    """
+    path = Path(db).resolve()
+    if not path.is_file():
+        return {}
+    mapping: dict[str, str] = {}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        conn.execute("pragma query_only=on")
+        hidden = crm.hidden_names(conn)
+        link_map = identity.links(conn)
+        rows = conn.execute("select id, name from people").fetchall()
+        id_to_canonical: dict[int, str] = {}
+        for pid, name in rows:
+            if not name or name in UNASSIGNED or not direct.acceptable(name):
+                continue
+            canonical = link_map.get(name, name)
+            if canonical in hidden or not direct.acceptable(canonical):
+                continue
+            id_to_canonical[int(pid)] = canonical
+            k_name = _norm_key(name)
+            k_canon = _norm_key(canonical)
+            if k_name:
+                mapping[k_name] = canonical
+            if k_canon:
+                mapping[k_canon] = canonical
+        # Also include imported friend-card nicknames/remarks that link to a local person
+        # (or stand as imported friends).
+        if conn.execute(
+            "select 1 from sqlite_master where type='table' and name='contact_friend_cards'"
+        ).fetchone():
+            for pid, nick, remark in conn.execute(
+                "select person_id, nickname, remark from contact_friend_cards"
+            ):
+                target = id_to_canonical.get(int(pid)) if pid is not None else None
+                if not target:
+                    cand = (remark or nick or "").strip()
+                    if cand and direct.acceptable(cand) and cand not in hidden:
+                        target = cand
+                if not target:
+                    continue
+                for alias in (nick, remark):
+                    k = _norm_key(alias or "")
+                    if k:
+                        mapping.setdefault(k, target)
+    return mapping
+
+
+def _looks_like_sender_label(row: OCRObservation, known_friends: dict[str, str], pane_left: float) -> str | None:
+    """Return canonical friend name if this OCR line is a left-side group sender label."""
+    if not row.bbox:
+        return None
+    text = (row.text or "").strip()
+    if not text or len(text) > 40 or CLOCK.fullmatch(normalized(text)):
+        return None
+    # Group sender labels sit on the left side of the right chat pane, near the bubble left edge.
+    pane_w = max(0.2, 1.0 - pane_left)
+    rel_x = (row.bbox_x - pane_left) / pane_w
+    if rel_x > 0.35 or row.bbox_width / pane_w > 0.55:
+        return None
+    key = _norm_key(text)
+    return known_friends.get(key)
+
+
+def extract_group_friend_messages(
+    observations: list[OCRObservation] | tuple[OCRObservation, ...],
+    group_name: str,
+    known_friends: dict[str, str],
+    *,
+    pane_left: float = 0.25,
+) -> list[GroupFriendMessage]:
+    """Extract only incoming messages from known local friends inside a group chat body."""
+    if not observations or not group_name or not known_friends:
+        return []
+
+    pane_w = max(0.2, 1.0 - pane_left)
+    # Sort top-to-bottom (descending bbox_y), then left-to-right.
+    rows = [r for r in observations if r.bbox and (r.text or "").strip()]
+    rows.sort(key=lambda r: (-(r.bbox_y + r.bbox_height / 2.0), r.bbox_x))
+
+    # Segment rows into blocks separated by time anchors, right-side outgoing bubbles,
+    # system notices, or new sender labels.
+    messages: list[GroupFriendMessage] = []
+    current_anchor: str | None = None
+    active_friend: str | None = None
+    active_sender_label: str = ""
+    active_sender_x: float = 0.0
+    active_rows: list[OCRObservation] = []
+    last_y: float | None = None
+
+    def flush() -> None:
+        nonlocal active_friend, active_sender_label, active_rows, last_y
+        if active_friend and active_rows:
+            body = _join_bubble_rows(active_rows).strip()
+            if body and not _SYSTEM_NOTICE_RE.match(body):
+                messages.append(
+                    GroupFriendMessage(
+                        person_name=active_friend,
+                        sender_label=active_sender_label,
+                        body=body,
+                        group_name=group_name,
+                        time_anchor_raw=current_anchor,
+                        observations=tuple(active_rows),
+                    )
+                )
+        active_friend = None
+        active_sender_label = ""
+        active_rows = []
+        last_y = None
+
+    for r in rows:
+        text = r.text.strip()
+        rel_x = (r.bbox_x - pane_left) / pane_w
+        rel_right = (r.bbox_x + r.bbox_width - pane_left) / pane_w
+        rel_center = (r.bbox_x + r.bbox_width / 2.0 - pane_left) / pane_w
+
+        # Centered clock / date separator
+        if CLOCK.fullmatch(normalized(text)) and 0.25 <= rel_center <= 0.75:
+            flush()
+            current_anchor = text
+            continue
+
+        # System notice centered in chat
+        if _SYSTEM_NOTICE_RE.match(text):
+            flush()
+            continue
+
+        # Right-aligned outgoing bubble (user's own message in group) -> ends previous friend block.
+        if rel_x > 0.42 and rel_right > 0.65:
+            flush()
+            continue
+
+        # Check if this row is a known friend's sender label above their bubble.
+        matched_friend = _looks_like_sender_label(r, known_friends, pane_left)
+        if matched_friend:
+            # Avoid treating a bubble line right below the same sender's bubble as a new sender
+            # unless there is a vertical gap or we are not currently inside a bubble.
+            if active_friend is None or (last_y is not None and last_y - r.bbox_y > 0.042):
+                flush()
+                active_friend = matched_friend
+                active_sender_label = text
+                active_sender_x = r.bbox_x
+                last_y = r.bbox_y
+                continue
+
+        # Check if this row looks like an UNKNOWN member's sender label:
+        # a vertical gap larger than intra-bubble line spacing (> 0.032) starts a new message block.
+        if active_friend is not None:
+            gap = (last_y - (r.bbox_y + r.bbox_height)) if last_y is not None else 0.0
+            if gap > 0.032:
+                flush()
+                continue
+            # Must align roughly with the left bubble column.
+            if abs(r.bbox_x - active_sender_x) <= 0.08 or rel_x <= 0.35:
+                active_rows.append(r)
+                last_y = r.bbox_y
+            else:
+                flush()
+
+    flush()
+    return messages
+
+
+def ingest_group_friend_messages(
+    db: Path | str,
+    messages: list[GroupFriendMessage],
+    *,
+    captured_at: str | None = None,
+    connector: str = "group-watch",
+) -> dict:
+    """Persist known friends' group-chat messages under each friend with group_name metadata."""
+    if not messages:
+        return {"inserted": 0, "duplicates": 0, "contacts": []}
+
+    db_path = Path(db).resolve()
+    stamp = captured_at or now_iso()
+    inserted = 0
+    duplicates = 0
+    touched: list[str] = []
+
+    for msg in messages:
+        # Store as manual-compatible attributed transcript under the friend's person_id,
+        # tagged in capture_group_sources with msg.group_name so every view knows its origin.
+        raw_line = f"{msg.person_name}：{msg.body}"
+        if msg.time_anchor_raw:
+            raw_text = f"{msg.time_anchor_raw}\n{raw_line}"
+        else:
+            raw_text = raw_line
+        # Include group_name salt via distinct text prefix? Keep clean body and rely on
+        # captures(person_id, text_hash) for natural deduplication of repeated frames.
+        res = ingest_capture(
+            db_path,
+            raw_text=raw_text,
+            contact_hint=msg.person_name,
+            source="manual",
+            captured_at=stamp,
+            interaction_at=None,
+            perception_connector=connector,
+            capture_backend="group-friend-ocr",
+        )
+        with connect(db_path) as conn:
+            ensure_group_sources_table(conn)
+            conn.execute(
+                "insert or replace into capture_group_sources(capture_id, group_name) values(?, ?)",
+                (res.capture_id, msg.group_name),
+            )
+            conn.commit()
+        if res.inserted:
+            inserted += 1
+            if msg.person_name not in touched:
+                touched.append(msg.person_name)
+        else:
+            duplicates += 1
+
+    return {"inserted": inserted, "duplicates": duplicates, "contacts": touched}

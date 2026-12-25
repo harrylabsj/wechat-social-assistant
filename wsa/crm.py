@@ -17,7 +17,7 @@ from .store import PROFILE_SCHEMA, connect, now_iso
 
 CONFIRM = "update contact profiles"
 VISIBILITY_CONFIRM = "update contact visibility"
-FIELDS = {"category":40, "notes":2000, "company":100, "role":80, "context":160, "priority":8, "next_followup":160, "cadence_days":4}
+FIELDS = {"category":40, "notes":2000, "company":100, "role":80, "context":160, "priority":8, "next_followup":160, "cadence_days":4, "wechat_id":64}
 HIDDEN_KEYS = ("hidden", "hidden_at", "hidden_reason")
 PRIORITIES = ("核心", "重要", "普通")
 MANUAL = ("manual", "dashboard-text")
@@ -62,12 +62,20 @@ def _patch(old, change):
     for field,limit in FIELDS.items():
         if field not in change:
             continue
-        value = _text(change[field],limit,multiline=field=="notes")
+        if field=="cadence_days":
+            raw_val = change[field]
+            if type(raw_val) is int:
+                from .maintenance import parse_cadence_days
+                value = str(parse_cadence_days(raw_val))
+            else:
+                value = _text(raw_val, limit)
+                if value:
+                    from .maintenance import parse_cadence_days
+                    value = str(parse_cadence_days(value))
+        else:
+            value = _text(change[field],limit,multiline=field=="notes")
         if field=="priority" and value and value not in PRIORITIES:
             raise ValueError("重要程度须为核心、重要或普通。")
-        if field=="cadence_days" and value:
-            from .maintenance import parse_cadence_days
-            value = str(parse_cadence_days(value))
         if field=="category" and re.search(r"[,，、;；]",value):
             raise ValueError("每位联系人仅可设置一个分类。")
         if value:
@@ -132,6 +140,10 @@ def apply_profile_patch(conn, name, patch):
         values = [json.dumps({k: fields.get(k) for k in changed}, ensure_ascii=False) for fields in (old, new)]
         conn.execute("""insert into contact_profile_events(person_name,changed_at,before_json,after_json)
                         values(?,?,?,?)""", (name, stamp, *values))
+        if "wechat_id" in changed:
+            from .store import ensure_people_wechat_id_column
+            ensure_people_wechat_id_column(conn)
+            conn.execute("update people set wechat_id=? where name=?", (new.get("wechat_id") or None, name))
     _, version, _ = _load(conn, name)
     return dict(version=version, changed=changed)
 
@@ -150,10 +162,14 @@ def update(db, data):
         raise ValueError("资料库尚未初始化。")
     with connect(db) as conn:
         conn.execute("begin immediate")
-        with closing(direct.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
-            reader.row_factory=conn.row_factory
-            reader.execute("pragma query_only=on")
-            allowed={r["display_name"] for r in _eligible(reader,db)}
+        active_token = direct.ACTIVE.set(True)
+        try:
+            with closing(direct.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
+                reader.row_factory=conn.row_factory
+                reader.execute("pragma query_only=on")
+                allowed={r["display_name"] for r in _eligible(reader,db)}
+        finally:
+            direct.ACTIVE.reset(active_token)
         if not conn.execute("select 1 from sqlite_master where name='contact_profile_events'").fetchone():
             for ddl in PROFILE_SCHEMA.split(";"):
                 if ddl.strip():

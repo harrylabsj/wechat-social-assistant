@@ -86,6 +86,43 @@ VOICE_OCR = re.compile(r"^[^\u4e00-\u9fff]{0,6}?(\d{1,3})\s*[\"″'’]+[^\u4e00
 CHROME_OCR = re.compile(r"^(?:[•*·\s]*转文字|[“\"‘']?微信电脑版|.*长按触控板.*|.*语音输入.*|搜索|搜一搜)$")
 
 
+_LIST_PREFIX = re.compile(r"^(?:[0-9]{1,2}[.、)）]|[①②③④⑤⑥⑦⑧⑨⑩]|[-•·*]\s+|【|\[)")
+_ASCII_WORD = re.compile(r"[A-Za-z0-9]$")
+_ASCII_START = re.compile(r"^[A-Za-z0-9]")
+
+
+def _join_bubble_rows(rows) -> str:
+    """Join OCR lines inside one chat bubble, unwrapping soft wraps while keeping real newlines."""
+    items = [r for r in rows if (r.text or "").strip()]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0].text.strip()
+    max_w = max((r.bbox_width for r in items if r.bbox), default=0.0)
+    parts = [items[0].text.strip()]
+    for prev, curr in zip(items, items[1:]):
+        prev_text = parts[-1]
+        curr_text = curr.text.strip()
+        if not curr_text:
+            continue
+        pw = prev.bbox_width if prev.bbox else 0.0
+        prev_line_len = len(prev.text.strip())
+        # Only unwrap genuinely wide soft-wrapped lines (pw >= 0.22 and >= 18 chars);
+        # keep explicit breaks on narrow/short lines or list items.
+        is_list = bool(_LIST_PREFIX.match(curr_text))
+        is_narrow = pw < 0.22 or prev_line_len < 18
+        is_short_line = max_w > 0.0 and pw < max_w * 0.75
+        ends_sentence = prev_text.endswith(("。", "！", "？", "!", "?", "：", ":"))
+        is_paragraph_end = ends_sentence and max_w > 0.0 and pw < max_w * 0.90
+        if is_list or is_narrow or is_short_line or is_paragraph_end:
+            parts.append("\n" + curr_text)
+        elif _ASCII_WORD.search(prev_text) and _ASCII_START.match(curr_text):
+            parts.append(" " + curr_text)
+        else:
+            parts.append(curr_text)
+    return "".join(parts)
+
+
 def is_pure_filename_bubble(text: str) -> bool:
     """True when a bubble contains only wrapped file-name line(s), no prose/colon."""
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
@@ -399,7 +436,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 rows_assigned = sorted(assigned[bi], key=lambda ir: (-round(ir[1].bbox_y, 3), ir[1].bbox_x))
                 if not rows_assigned:
                     continue
-                raw_joined = "\n".join(r.text.strip() for _, r in rows_assigned if r.text.strip())
+                raw_joined = _join_bubble_rows([r for _, r in rows_assigned])
                 cleaned = _ffl(raw_joined)
                 if not cleaned:
                     continue
@@ -509,8 +546,10 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 if not (dy > .038 and not wide_ctx):
                     can_merge = True
         if can_merge:
-            out[open_block_idx].body += "\n" + text
             out[open_block_idx].slots += (i,)
+            out[open_block_idx].body = _join_bubble_rows(
+                [layout.body[sl] for sl in out[open_block_idx].slots if sl < len(layout.body)]
+            )
             prev = row
             continue
         out.append(Bubble(text, "unknown", "", mark, (i,), mark_raw, "text"))
@@ -591,6 +630,31 @@ def _possible_glyph_drift(x, y):
     return len(changes) == 1 and not re.search(r"[0-9不无勿未非别否莫]", changes[0])
 
 
+def _possible_emoji_edge_drift(x, y):
+    """Same bubble whose leading/trailing emoji icons were misread differently across frames."""
+    if not x or not y or abs(len(x) - len(y)) > 2:
+        return False
+    # Common suffix (e.g. "昨老的太幸福了" vs "哈的吃太幸福了")
+    suf = 0
+    while suf < min(len(x), len(y)) and x[-1 - suf] == y[-1 - suf]:
+        suf += 1
+    if suf >= 4:
+        dx, dy = x[: len(x) - suf], y[: len(y) - suf]
+        if 1 <= max(len(dx), len(dy)) <= 4 and not re.search(r"[0-9不无勿未非别否莫]", dx + dy):
+            if max(len(dx), len(dy)) >= 2 or bool(re.search(r"[^\u4e00-\u9fff]", dx + dy)):
+                return True
+    # Common prefix (e.g. "我现在也退休了③" vs "我现在也退休了o")
+    pre = 0
+    while pre < min(len(x), len(y)) and x[pre] == y[pre]:
+        pre += 1
+    if pre >= 4:
+        dx, dy = x[pre:], y[pre:]
+        if 1 <= max(len(dx), len(dy)) <= 4 and not re.search(r"[0-9不无勿未非别否莫]", dx + dy):
+            if max(len(dx), len(dy)) >= 2 or bool(re.search(r"[^\u4e00-\u9fff]", dx + dy)):
+                return True
+    return False
+
+
 def equivalent(a, b):
     if getattr(a, "kind", "text") != getattr(b, "kind", "text"):
         return False
@@ -603,7 +667,11 @@ def equivalent(a, b):
     x, y = normalized(a.body), normalized(b.body)
     if x == y:
         return True
-    return bool(a.ink and a.ink == b.ink and _possible_glyph_drift(x, y))
+    if a.ink and a.ink == b.ink and (_possible_glyph_drift(x, y) or _possible_emoji_edge_drift(x, y)):
+        return True
+    if a.anchor and b.anchor and a.anchor[0] == b.anchor[0] and _possible_emoji_edge_drift(x, y):
+        return True
+    return False
 
 
 def overlap(old, new):
@@ -921,11 +989,40 @@ def recent(db, data):
     end = datetime.now().astimezone().replace(microsecond=0)
     start = datetime.fromtimestamp(end.timestamp()-3600).astimezone()
     with closing(direct.connect(Path(db).as_uri()+"?mode=ro", uri=True)) as conn:
+        from . import crm, group_friends
         conn.execute("pragma query_only=on")
         conn.execute("pragma trusted_schema=off")
         conn.execute("begin")
+        group_map = group_friends.group_source_map(conn)
+        hidden = crm.hidden_names(conn)
         rows = [r for r in reconstruct(conn, start - timedelta(hours=48), end, True)
                 if datetime.fromisoformat(r["captured_at"]) >= start]
+        seen_cids = {r.get("capture_id") for r in rows}
+        for r in rows:
+            gname = group_map.get(r.get("capture_id"))
+            if gname:
+                r["group_name"] = gname
+        if group_map:
+            for cid, stamp, title, body, speaker, msg_at in conn.execute("""
+                    select c.id, c.captured_at, a.title, d.body, d.speaker, d.message_at
+                    from library_documents d join captures c on c.id=d.capture_id
+                    join allowed a on a.cid=c.id
+                    join capture_group_sources g on g.capture_id=c.id
+                    where d.zone='正文'
+                      and not exists(select 1 from library_dirty where capture_id=c.id)"""):
+                if cid in seen_cids or title in hidden:
+                    continue
+                try:
+                    if datetime.fromisoformat(stamp) < start:
+                        continue
+                except ValueError:
+                    continue
+                rows.append(dict(
+                    capture_id=cid, captured_at=stamp, name=title,
+                    speaker=speaker or title, direction="incoming",
+                    body=body, time_anchor=msg_at, message_at=msg_at,
+                    group_name=group_map[cid], inferred=False,
+                ))
     result = dict(start=start.isoformat(), end=end.isoformat(), total=len(rows),
                   unknown_time=sum(not r["time_anchor"] for r in rows))
     if not summary:

@@ -17,5 +17,5 @@ description: 维护联系人档案、分类和标签，查询单个联系人、�
 
 1. 列表和筛选用 query_crm。先整理缺少分类或标签的人，再按待确认、逾期、今天到期、我负责、等对方分别跟进。不要把未分类、无标签当成已创建的分类或标签。
 2. 查改档案先用 get_contact_profile。标签可以多个，分类只有一个。优先用 add_tags、remove_tags、append_notes 做局部修改。已有明确授权按原意执行，不重新索要口令。未提及的字段一律省略，不将脱敏占位符当作新值。使用 update_contact_profiles 后逐项回读。版本过期要重新展示变更，禁止自动覆盖其他修改。
-3. 用户要求智能整理时，先列出 incomplete=true 的联系人。分批读取 suggest=true 的候选和依据。结合已获准的必要私聊片段，用当前 WorkBuddy 模型归纳分类和标签建议，标明证据和不确定性。没有依据就留空，不猜关系、财富或敏感身份。分类优先复用现有名称，标签采用简短稳定的主题词。先展示每人变更表，用户同意后再写入选中的人，不能把建议直接当成事实。
-4. 新的有效私聊会自动提取承诺、明确请求和约见作为候选。用户要求补扫历史时使用 scan_crm_tasks。query_crm 的 tasks 返回待办和原话。说明谁需要做什么、依据、期限，区分我负责和等对方。suggested_actor 只是方向提示。只有用户确认责任人后才用 update_commitment 转正式待办。相对日期缺少可靠发言时间时要核实，绝不用采集时间推算。完成、延期、忽略、重新打开须回读，绝不自动发送、结单或承诺。
+3. 用户要求智能整理、分类或推荐标签时，优先用只读 list_crm_suggestions 获取有证据的建议（主分类 category、长期标签 tag、近期主题 topic 分开）。先用 preview_crm_changes 生成变更预览，向用户回显实名对应、旧值/拟改值、最多两条脱敏证据、理由、置信与冲突。用户确认选中项后，用 preview_ref、selected、新 request_id 和 confirmed=true、confirmation_text="apply reviewed crm changes" 调用 apply_crm_changes。没有依据就留空，不猜关系、财富或敏感身份；topic 不自动转长期标签；已确认或人工清空的类别不重新建议。
+4. 新的有效私聊会自动提取承诺、明确请求和约见作为候选。用户要求补扫历史时使用 scan_crm_tasks。query_crm 的 tasks 返回待办、进展状态（progress_status）、进展备注（progress_note）和原话。说明谁需要做什么、依据、期限，区分我负责（me）、等对方（other）和待核实（unknown）。suggested_actor 只是方向提示。用户确认变更时，可先用 preview_crm_changes 预览差异后调用 apply_crm_changes，或直接用 update_commitment 更新状态与进展（confirm/progress/postpone/complete/ignore/reopen）。相对日期缺少可靠发言时间时要核实，绝不用采集时间推算。完成、延期、忽略、重新打开须回读，绝不自动发送、结单或承诺。

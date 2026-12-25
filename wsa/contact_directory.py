@@ -75,8 +75,10 @@ def conversation_events(conn, groups):
 
 def _conversation(conn, groups):
     """Keep capture order and, within each frame, top-to-bottom bubble order."""
+    from . import group_friends
     from .timeline import frames, Stream
     by_id = {r["cid"]: r for rows in groups.values() for r in rows}
+    group_by_cid = group_friends.group_source_map(conn)
     stream = Stream()
     seen_frames = set()
     messages = defaultdict(list)
@@ -106,8 +108,10 @@ def _conversation(conn, groups):
             eid = structuring.message_id(row["person_id"], info["kind"], summary, direction,
                                          anchor_raw, occ, str(row["cid"]))
         seen_ids.add(eid)
+        gname = group_by_cid.get(row["cid"])
         messages[row["cid"]].append(dict(
-            captured_at=row["captured_at"], source_chat=row["title"], speaker=speaker,
+            captured_at=row["captured_at"], source_chat=gname or row["title"],
+            group_name=gname, speaker=speaker,
             direction=direction, inferred=inferred, summary=summary,
             time_anchor=anchor[0] if anchor else None, time_basis=basis,
             kind=info["kind"], body=summary if info["kind"] in ("text", "quote") else "",
@@ -180,6 +184,11 @@ def _directory(conn, path, now, requested):
     confirmed_links = set()
     if conn.execute("select 1 from sqlite_master where type='table' and name='contact_link_confirmations'").fetchone():
         confirmed_links = {(r[0], r[1]) for r in conn.execute("select member_id,primary_id from contact_link_confirmations")}
+    people_wechat_ids = {}
+    people_cols = {r[1] for r in conn.execute("pragma table_info(people)")}
+    if "wechat_id" in people_cols:
+        for pid, wid in conn.execute("select id, wechat_id from people where wechat_id is not null and trim(wechat_id)!=''"):
+            people_wechat_ids[int(pid)] = wid
     from . import friend_card as _fc
     friend_cards_all, _ = _fc.directory_friend_cards(conn)
     cards_meta = []
@@ -211,7 +220,10 @@ def _directory(conn, path, now, requested):
         count += len(ids)
         manual = any(r["source"] in ("manual", "dashboard-text") for r in rows)
         timeline = [ev for row in reversed(rows) for ev in messages[row["cid"]]]
-        preview_texts = [e["summary"] for e in timeline if e["kind"] in ("text", "quote") and e["summary"]]
+        preview_texts = [
+            (f"[群聊：{e['group_name']}] {e['summary']}" if e.get("group_name") else e["summary"])
+            for e in timeline if e["kind"] in ("text", "quote") and e["summary"]
+        ]
         preview = ("；".join(preview_texts[-2:])[:160] if preview_texts else "暂无可展示的私聊摘要")
         total = len(timeline)
         if requested is None:
@@ -234,6 +246,11 @@ def _directory(conn, path, now, requested):
         linked_tasks = by_name[name]
         tag_list = crm.tags(fields.get("tags",""))
         _fc_match = contact_card_map.get(name)
+        db_wechat_id = next((people_wechat_ids[pid] for pid in person_ids if pid in people_wechat_ids), "")
+        resolved_wechat_id = (fields.get("wechat_id") or "").strip() or db_wechat_id or ((_fc_match.get("wechat_id") or "") if _fc_match else "")
+        field_values = {field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}
+        if resolved_wechat_id:
+            field_values["wechat_id"] = resolved_wechat_id
         cards.append(dict(name=name, kind="direct", is_valid_contact=True,
                           tag_list=[redact_text(t) for t in tag_list], tasks=linked_tasks,
                           missing_fields=[k for k in ("category","tags","notes") if not fields.get(k,"").strip()],
@@ -246,7 +263,7 @@ def _directory(conn, path, now, requested):
                           last_seen_at=rows[0]["captured_at"], last_interaction_at=last.isoformat() if last else None,
                           interaction_count=len(ids), summary=preview, timeline=timeline, message_count=total,
                           next_action=next_action, source_chats=list(dict.fromkeys(r["title"] for r in rows)),
-                          **{field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}))
+                          **field_values))
         if _fc_match is not None:
             cards[-1]["friend_card"] = _fc_match
     unknown_interaction = sum(1 for c in cards if not c["interaction_known"])

@@ -128,6 +128,21 @@ def link_contacts(db: Path | str, data: dict) -> dict:
             return {"action": "unlink", "member_name": member_name, "primary_name": existing["primary_name"], "changed": True}
         if member_name in UNASSIGNED or primary_name in UNASSIGNED:
             raise ValueError("公共标签不能整体合并。")
+        from contextlib import closing
+        from . import crm as _crm, direct as _direct
+        if not _direct.acceptable(member_name) or not _direct.acceptable(primary_name):
+            raise ValueError("仅支持合并有效的一对一私聊联系人，群聊或系统页不可合并。")
+        active_token = _direct.ACTIVE.set(True)
+        try:
+            with closing(_direct.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as ro:
+                ro.execute("pragma query_only=on")
+                allowed_titles = {r[0] for r in ro.execute("select distinct title from allowed")}
+                hidden = _crm.hidden_names(ro)
+        finally:
+            _direct.ACTIVE.reset(active_token)
+        visible_titles = allowed_titles - hidden
+        if member_name not in visible_titles or primary_name not in visible_titles:
+            raise ValueError("仅支持合并当前可见的有效私聊联系人，群聊或已隐藏项不可合并。")
         p_row = conn.execute("select id, name from people where name=?", (primary_name,)).fetchone()
         if not p_row:
             raise ValueError(f"未找到主联系人：{primary_name}")

@@ -263,6 +263,39 @@ def detect_chat_pane(width: int, height: int, rgba: bytes | bytearray) -> tuple[
     return left, 0, width - left, header
 
 
+def detect_input_top(width: int, height: int, rgba: bytes | bytearray, left: int, header: int) -> int:
+    """Locate the horizontal divider above WeChat's input box, excluding unsent drafts."""
+    fallback = int(math.floor(height * 0.885))
+    if width < 600 or height < 350:
+        return fallback
+
+    def gray(x: int, y: int) -> int:
+        idx = (y * width + x) * 4
+        return (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8
+
+    x_step = max(1, width // 300)
+    xs = list(range(left + 8, width - width // 50, x_step))
+    if not xs:
+        return fallback
+    minimum = len(xs) * 3 // 4
+    lo = max(header + 40, height * 45 // 100)
+    hi = min(height - 20, height * 92 // 100)
+    if lo >= hi:
+        return fallback
+    cluster_start = 0
+    last_hit = 0
+    for y in range(lo, hi):
+        hits = 0
+        for x in xs:
+            if abs(gray(x, y) - gray(x, y - 1)) >= 4:
+                hits += 1
+        if hits >= minimum:
+            if last_hit == 0 or y - last_hit > 6:
+                cluster_start = y
+            last_hit = y
+    return cluster_start if cluster_start > header + 40 else fallback
+
+
 # ---------------------------------------------------------------------------
 # Win32 foreground window detection & targeted window screenshot
 # ---------------------------------------------------------------------------
@@ -567,46 +600,59 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
         top_rows: list[OCRObservation] = []
         title_passes: set[str] = set()
 
-        def inspect_pass(fraction: float, padding: float, label: str, zoom: int = 1) -> None:
-            roi_w = int(math.floor(pane_w * fraction))
-            if roi_w <= 4 or header_h <= 4:
-                return
-            rw, rh, roi_rgba = crop_rgba(pane_w, header_h, header_rgba, 0, 0, roi_w, header_h)
-            cw, ch, padded_rgba, logical_canvas_h = pad_and_zoom_rgba(rw, rh, roi_rgba, padding_ratio=padding, zoom=zoom)
-            part_path = tmp_dir / f"hdr-{label}.png"
-            part_path.write_bytes(encode_png_rgba(cw, ch, padded_rgba))
-            obs = windows_ocr.ocr_image_observations(part_path)
-            src_tag = f"right-{label}@{pane_x / width}"
-            for r in obs:
-                if not r.bbox or not r.text.strip():
+        def run_header_passes(specs: list[tuple[float, float, str, int]]) -> None:
+            prepared: list[tuple[str, int, int, Path]] = []
+            batch_paths: dict[str, Path] = {}
+            for fraction, padding, label, zoom in specs:
+                roi_w = int(math.floor(pane_w * fraction))
+                if roi_w <= 4 or header_h <= 4:
                     continue
-                bx = (pane_x + r.bbox_x * roi_w) / width
-                by = 1.0 - (1.0 - r.bbox_y) * logical_canvas_h / height
-                bw = r.bbox_width * roi_w / width
-                bh = r.bbox_height * logical_canvas_h / height
-                if r.bbox_x * roi_w < width * 0.07:
-                    title_passes.add(label)
-                top_rows.append(
-                    OCRObservation(
-                        text=r.text,
-                        confidence=r.confidence,
-                        bbox_x=bx,
-                        bbox_y=by,
-                        bbox_width=bw,
-                        bbox_height=bh,
-                        source=src_tag,
-                        sequence=len(top_rows),
+                rw, rh, roi_rgba = crop_rgba(pane_w, header_h, header_rgba, 0, 0, roi_w, header_h)
+                cw, ch, padded_rgba, logical_canvas_h = pad_and_zoom_rgba(rw, rh, roi_rgba, padding_ratio=padding, zoom=zoom)
+                part_path = tmp_dir / f"hdr-{label}.png"
+                part_path.write_bytes(encode_png_rgba(cw, ch, padded_rgba))
+                prepared.append((label, roi_w, logical_canvas_h, part_path))
+                batch_paths[label] = part_path
+            if not prepared:
+                return
+            batch_obs = windows_ocr.ocr_batch_observations(batch_paths)
+            for label, roi_w, logical_canvas_h, _ in prepared:
+                obs = batch_obs.get(label, ())
+                src_tag = f"right-{label}@{pane_x / width}"
+                for r in obs:
+                    if not r.bbox or not r.text.strip():
+                        continue
+                    bx = (pane_x + r.bbox_x * roi_w) / width
+                    by = 1.0 - (1.0 - r.bbox_y) * logical_canvas_h / height
+                    bw = r.bbox_width * roi_w / width
+                    bh = r.bbox_height * logical_canvas_h / height
+                    if r.bbox_x * roi_w < width * 0.07:
+                        title_passes.add(label)
+                    top_rows.append(
+                        OCRObservation(
+                            text=r.text,
+                            confidence=r.confidence,
+                            bbox_x=bx,
+                            bbox_y=by,
+                            bbox_width=bw,
+                            bbox_height=bh,
+                            source=src_tag,
+                            sequence=len(top_rows),
+                        )
                     )
-                )
 
-        inspect_pass(1.0, 0.25, "wide")
-        inspect_pass(0.89, 0.12, "title")
-        inspect_pass(0.51, 0.30, "focus")
-        inspect_pass(0.27, 0.40, "zoom", zoom=2)
+        run_header_passes([
+            (1.0, 0.25, "wide", 1),
+            (0.89, 0.12, "title", 1),
+            (0.51, 0.30, "focus", 1),
+            (0.27, 0.40, "zoom", 2),
+        ])
         if len(title_passes) < 2 or title_passes.isdisjoint({"wide", "title"}):
-            inspect_pass(1.0, 0.0, "strip")
-            inspect_pass(1.0, 0.32, "widezoom", zoom=2)
-            inspect_pass(0.42, 0.38, "close")
+            run_header_passes([
+                (1.0, 0.0, "strip", 1),
+                (1.0, 0.32, "widezoom", 2),
+                (0.42, 0.38, "close", 1),
+            ])
 
         title, reason = resolve_header(top_rows)
         if not title:
@@ -618,7 +664,7 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
         x_norm = float(top_rows[0].source.split("@")[1]) if panel else max(0.16, title.bbox_x - 0.004)
         body_left = max(pane_x, int(math.floor(width * x_norm)))
         body_w = width - body_left
-        body_bottom = int(math.floor(height * 0.885))
+        body_bottom = detect_input_top(width, height, rgba, pane_x, header_h)
         body_h = body_bottom - header_h
         if body_w <= 4 or body_h <= 4:
             if on_skip:
@@ -638,14 +684,17 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
                 tmp_out.unlink(missing_ok=True)
             secure_file(path)
             if crop_only:
-                if abs(bw - width * (1.0 - x_norm)) > 2 or not 0.68 <= bh / height <= 0.87:
+                if abs(bw - width * (1.0 - x_norm)) > 2 or not 0.35 <= bh / height <= 0.87:
                     raise CaptureError("私聊截图裁剪尺寸异常", stage="ocr", code="crop_mismatch")
                 return title, search, x_norm, bh / height
 
-        body_path = path if retain else (tmp_dir / "body.png")
-        if not retain:
-            body_path.write_bytes(body_png)
-        raw_body = windows_ocr.ocr_image_observations(body_path)
+        from . import emoji_vision
+        detected_emojis, masked_body_rgba = emoji_vision.detect_and_mask_emojis(
+            bw, bh, body_rgba, crop_x=body_left, crop_y=header_h, full_width=width, full_height=height
+        )
+        body_ocr_path = tmp_dir / "body-ocr.png"
+        body_ocr_path.write_bytes(encode_png_rgba(bw, bh, masked_body_rgba) if detected_emojis else body_png)
+        raw_body = windows_ocr.ocr_image_observations(body_ocr_path)
         visible = []
         for idx, r in enumerate(raw_body):
             if not r.bbox or not r.text.strip():
@@ -667,6 +716,12 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
                         sequence=idx,
                     )
                 )
+        if detected_emojis:
+            visible = list(
+                emoji_vision.merge_emojis_into_observations(
+                    visible, detected_emojis, source="vision-right-body" if panel else "windows-ocr"
+                )
+            )
         if not visible:
             if on_skip:
                 on_skip("empty_body")
@@ -677,3 +732,87 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
             return None
         rows = ((search,) if search else ()) + (title,) + tuple(visible)
         return OCRText("\n".join(r.text for r in rows), rows)
+
+
+def ocr_group_window_windows(image_path: Path | str) -> tuple[str, float, tuple[OCRObservation, ...]] | None:
+    """Extract (group_name, pane_left, body_observations) from a Windows WeChat group-chat screenshot."""
+    from . import emoji_vision, group_friends, windows_ocr
+
+    path = Path(image_path)
+    try:
+        width, height, rgba = decode_png_rgba(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    pane = detect_chat_pane(width, height, rgba)
+    if not pane:
+        return None
+    pane_x, _, pane_w, header_h = pane
+    _, _, header_rgba = crop_rgba(width, height, rgba, pane_x, 0, pane_w, header_h)
+
+    with tempfile.TemporaryDirectory(prefix="wsa-win-grp-") as folder:
+        tmp_dir = Path(folder)
+        rw, rh, roi_rgba = crop_rgba(pane_w, header_h, header_rgba, 0, 0, pane_w, header_h)
+        cw, ch, padded_rgba, logical_canvas_h = pad_and_zoom_rgba(rw, rh, roi_rgba, padding_ratio=0.25, zoom=1)
+        hdr_path = tmp_dir / "hdr-wide.png"
+        hdr_path.write_bytes(encode_png_rgba(cw, ch, padded_rgba))
+        obs = windows_ocr.ocr_image_observations(hdr_path)
+        pane_left = pane_x / width
+        src_tag = f"right-wide@{pane_left}"
+        top_rows = [
+            OCRObservation(
+                text=r.text,
+                confidence=r.confidence,
+                bbox_x=(pane_x + r.bbox_x * pane_w) / width,
+                bbox_y=1.0 - (1.0 - r.bbox_y) * logical_canvas_h / height,
+                bbox_width=r.bbox_width * pane_w / width,
+                bbox_height=r.bbox_height * logical_canvas_h / height,
+                source=src_tag,
+                sequence=idx,
+            )
+            for idx, r in enumerate(obs)
+            if r.bbox and r.text.strip()
+        ]
+        group_name = group_friends.extract_group_name(top_rows)
+        if not group_name:
+            return None
+
+        body_bottom = detect_input_top(width, height, rgba, pane_x, header_h)
+        body_h = body_bottom - header_h
+        if pane_w <= 4 or body_h <= 4:
+            return None
+        bw, bh, body_rgba = crop_rgba(width, height, rgba, pane_x, header_h, pane_w, body_h)
+        detected_emojis, masked_body_rgba = emoji_vision.detect_and_mask_emojis(
+            bw, bh, body_rgba, crop_x=pane_x, crop_y=header_h, full_width=width, full_height=height
+        )
+        body_ocr_path = tmp_dir / "body-ocr.png"
+        body_ocr_path.write_bytes(encode_png_rgba(bw, bh, masked_body_rgba) if detected_emojis else encode_png_rgba(bw, bh, body_rgba))
+        raw_body = windows_ocr.ocr_image_observations(body_ocr_path)
+        visible = []
+        for idx, r in enumerate(raw_body):
+            if not r.bbox or not r.text.strip():
+                continue
+            mapped_x = (pane_x + r.bbox_x * bw) / width
+            mapped_y = (height - body_bottom + r.bbox_y * bh) / height
+            mapped_w = r.bbox_width * bw / width
+            mapped_h = r.bbox_height * bh / height
+            if mapped_x >= pane_left - 0.001 and 0.115 <= mapped_y < 1.0:
+                visible.append(
+                    OCRObservation(
+                        text=r.text,
+                        confidence=r.confidence,
+                        bbox_x=mapped_x,
+                        bbox_y=mapped_y,
+                        bbox_width=mapped_w,
+                        bbox_height=mapped_h,
+                        source="vision-right-body",
+                        sequence=idx,
+                    )
+                )
+        visible_tuple = tuple(visible)
+        if detected_emojis:
+            visible_tuple = emoji_vision.merge_emojis_into_observations(
+                visible_tuple, detected_emojis, source="vision-right-body"
+            )
+        if not visible_tuple:
+            return None
+        return group_name, pane_left, visible_tuple

@@ -57,6 +57,57 @@ OPTIONS = {
 
 WECHAT_APPS = ("WeChat", "微信")
 MAX_ERROR_BACKOFF_SECONDS = 300
+_FRIEND_CARD_FALLBACK_REASONS = frozenset({"missing_divider", "empty_header", "missing_title", "no_wide_match"})
+
+
+def _try_ingest_friend_card(db, session, policy, frame: Path) -> str | None:
+    """When a foreground WeChat frame is a contact-profile page, import its right-pane friend card."""
+    if not _allowed(db, session, policy):
+        return None
+    from . import friend_card
+    try:
+        res = friend_card.import_friend_card(
+            db,
+            image_file=frame,
+            confirmed=True,
+            confirmation_text=friend_card.IMPORT_CONFIRM,
+        )
+    except (ValueError, CaptureError, OSError):
+        return None
+    return "inserted" if (res.get("created") or res.get("updated")) else "duplicates"
+
+
+def _try_ingest_group_friends(db, session, policy, frame: Path, stamp: str | None = None) -> str | None:
+    """When a foreground WeChat frame is a group chat, capture only known local friends' messages."""
+    if not _allowed(db, session, policy):
+        return None
+    from . import group_friends, ocr as _ocr
+    known_friends = group_friends.load_known_friends(db)
+    if not known_friends:
+        return None
+    try:
+        parsed = _ocr.ocr_group_window(frame)
+    except (ValueError, CaptureError, OSError):
+        return None
+    if not parsed:
+        return None
+    group_name, pane_left, body_obs = parsed
+    msgs = group_friends.extract_group_friend_messages(
+        body_obs, group_name, known_friends, pane_left=pane_left
+    )
+    if not msgs:
+        return None
+    if not _allowed(db, session, policy):
+        return "cancelled"
+    connector = "windows-window-capture" if sys.platform == "win32" else "macos-window-capture"
+    res = group_friends.ingest_group_friend_messages(
+        db, msgs, captured_at=stamp or now_iso(), connector=connector
+    )
+    if res["inserted"] > 0:
+        return "inserted"
+    if res["duplicates"] > 0:
+        return "duplicates"
+    return None
 
 
 def _sanitize_token(value: str | None, fallback: str) -> str:
@@ -418,6 +469,14 @@ def _frame(db, session, policy, previous):
         text = ocr_image(frame, retain=policy["keep_images"], on_skip=reasons.append)
         if text is None:
             reason = reasons[0] if reasons else "unknown"
+            if reason in _FRIEND_CARD_FALLBACK_REASONS:
+                card_outcome = _try_ingest_friend_card(db, session, policy, frame)
+                if card_outcome is not None:
+                    return card_outcome, fingerprint
+            elif reason == "group":
+                grp_outcome = _try_ingest_group_friends(db, session, policy, frame)
+                if grp_outcome is not None:
+                    return grp_outcome, fingerprint
             # Retry unreadable screens on the next tick, even if the PNG is unchanged.
             return "filtered:" + reason, fingerprint if reason in ("group","system") else None
         try:
@@ -465,7 +524,16 @@ def _save_window(db, session, policy):
             reasons = []
             header = ocr_image(frame, crop_only=True, on_skip=reasons.append)
             if not header:
-                return "filtered:" + (reasons[0] if reasons else "missing_title")
+                reason = reasons[0] if reasons else "missing_title"
+                if reason in _FRIEND_CARD_FALLBACK_REASONS:
+                    card_outcome = _try_ingest_friend_card(db, session, policy, frame)
+                    if card_outcome is not None:
+                        return card_outcome
+                elif reason == "group":
+                    grp_outcome = _try_ingest_group_friends(db, session, policy, frame, at.isoformat(timespec="seconds"))
+                    if grp_outcome is not None:
+                        return grp_outcome
+                return "filtered:" + reason
             if not _allowed(db, session, policy):
                 return None
         path = frame_archive.save(db, frame, at)
@@ -497,7 +565,16 @@ def _recognize_saved(db, session, policy, saved):
         text = (recognize_crop(frame, header) if header else
                 ocr_image(frame, retain=False, on_skip=reasons.append))
         if text is None or not str(text).strip():
-            return "filtered:" + (reasons[0] if reasons else "empty_body")
+            reason = reasons[0] if reasons else "empty_body"
+            if not header and reason in _FRIEND_CARD_FALLBACK_REASONS:
+                card_outcome = _try_ingest_friend_card(db, session, policy, frame)
+                if card_outcome is not None:
+                    return card_outcome
+            elif not header and reason == "group":
+                grp_outcome = _try_ingest_group_friends(db, session, policy, frame, stamp)
+                if grp_outcome is not None:
+                    return grp_outcome
+            return "filtered:" + reason
         if not _allowed(db, session, policy):
             return "cancelled"
         from .timeline import repeated_capture

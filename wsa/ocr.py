@@ -584,12 +584,59 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
         scan("body", str(x), "crop")
         with Path(image_path).open("rb") as handle:
             width, height = struct.unpack(">II", handle.read(24)[16:])
-        if abs(width-old_width*(1-x))>2 or not .68 <= height/old_height <= .87:
+        if abs(width-old_width*(1-x))>2 or not .35 <= height/old_height <= .87:
             raise CaptureError("私聊截图裁剪尺寸异常", stage="ocr", code="crop_mismatch")
         return title, search, x, height/old_height
-    body = scan("body", str(x), "retain" if retain else "discard")
+    body_path = Path(image_path)
+    detected_emojis = []
+    masked_tmp = None
+    try:
+        from . import emoji_vision, windows_capture
+        img_w, img_h, img_rgba = windows_capture.decode_png_rgba(body_path.read_bytes())
+        pane = windows_capture.detect_chat_pane(img_w, img_h, img_rgba)
+        if pane:
+            px, _, pw, ph = pane
+            b_left = max(px, int(img_w * x))
+            b_bottom = windows_capture.detect_input_top(img_w, img_h, img_rgba, px, ph)
+            if img_w - b_left > 200 and b_bottom - ph > 120:
+                cw, ch, crop_buf = windows_capture.crop_rgba(img_w, img_h, img_rgba, b_left, ph, img_w - b_left, b_bottom - ph)
+                detected_emojis, masked_crop = emoji_vision.detect_and_mask_emojis(
+                    cw, ch, crop_buf, crop_x=b_left, crop_y=ph, full_width=img_w, full_height=img_h
+                )
+                if detected_emojis:
+                    # Splice masked body region back into a temp copy of the full frame for macos_ocr body pass.
+                    full_masked = bytearray(img_rgba)
+                    for row_idx in range(ch):
+                        dst_off = ((ph + row_idx) * img_w + b_left) * 4
+                        src_off = row_idx * cw * 4
+                        full_masked[dst_off : dst_off + cw * 4] = masked_crop[src_off : src_off + cw * 4]
+                    fd, tmp_name = tempfile.mkstemp(prefix=".wsa-emoji-", suffix=".png", dir=body_path.parent)
+                    os.close(fd)
+                    masked_tmp = Path(tmp_name)
+                    masked_tmp.write_bytes(windows_capture.encode_png_rgba(img_w, img_h, full_masked))
+    except (OSError, ValueError):
+        detected_emojis = []
+        masked_tmp = None
+
+    try:
+        if masked_tmp is not None and not retain:
+            res_masked = _run([str(binary), str(masked_tmp), "body", str(x), "discard"], timeout=OCR_TIMEOUT_SECONDS)
+            if res_masked.returncode:
+                raise CaptureError("私聊区域识别失败", stage="ocr", code="ocr_failed")
+            body = _parse_ocr_output(res_masked.stdout)
+        else:
+            body = scan("body", str(x), "retain" if retain else "discard")
+    finally:
+        if masked_tmp is not None:
+            masked_tmp.unlink(missing_ok=True)
+
     visible = tuple(replace(r, source="vision-right-body") if panel else r for r in body
                     if r.bbox and r.bbox_x >= x-.001 and .115 <= r.bbox_y < (1 if panel else .94))
+    if detected_emojis:
+        from . import emoji_vision
+        visible = emoji_vision.merge_emojis_into_observations(
+            visible, detected_emojis, source="vision-right-body" if panel else "vision"
+        )
     if not visible:
         if on_skip:
             on_skip("empty_body")
@@ -606,13 +653,135 @@ def recognize_crop(path, header):
     from dataclasses import replace
     from .direct import body_looks_like_group
     title, search, left, scale = header
-    body = tuple(replace(r, bbox_x=left+r.bbox_x*(1-left), bbox_width=r.bbox_width*(1-left),
-                         bbox_y=.115+r.bbox_y*scale, bbox_height=r.bbox_height*scale,
-                         source="vision-right-body" if title.source=="vision-right-validated" else r.source)
-                 for r in ocr_image_observations(path) if r.bbox and r.text.strip())
+    crop_path = Path(path)
+    detected_emojis = []
+    masked_tmp = None
+    try:
+        from . import emoji_vision, windows_capture
+        cw, ch, crop_buf = windows_capture.decode_png_rgba(crop_path.read_bytes())
+        raw_emojis, masked_crop = emoji_vision.detect_and_mask_emojis(cw, ch, crop_buf)
+        if raw_emojis:
+            detected_emojis = [
+                emoji_vision.DetectedEmoji(
+                    symbol=e.symbol,
+                    confidence=e.confidence,
+                    bbox_x=left + e.bbox_x * (1 - left),
+                    bbox_y=0.115 + e.bbox_y * scale,
+                    bbox_width=e.bbox_width * (1 - left),
+                    bbox_height=e.bbox_height * scale,
+                )
+                for e in raw_emojis
+            ]
+            fd, tmp_name = tempfile.mkstemp(prefix=".wsa-crop-emoji-", suffix=".png", dir=crop_path.parent)
+            os.close(fd)
+            masked_tmp = Path(tmp_name)
+            masked_tmp.write_bytes(windows_capture.encode_png_rgba(cw, ch, masked_crop))
+    except (OSError, ValueError):
+        detected_emojis = []
+        masked_tmp = None
+
+    try:
+        obs_src = masked_tmp if masked_tmp is not None else crop_path
+        body = tuple(replace(r, bbox_x=left+r.bbox_x*(1-left), bbox_width=r.bbox_width*(1-left),
+                             bbox_y=.115+r.bbox_y*scale, bbox_height=r.bbox_height*scale,
+                             source="vision-right-body" if title.source=="vision-right-validated" else r.source)
+                     for r in ocr_image_observations(obs_src) if r.bbox and r.text.strip())
+    finally:
+        if masked_tmp is not None:
+            masked_tmp.unlink(missing_ok=True)
+
+    if detected_emojis:
+        from . import emoji_vision
+        body = emoji_vision.merge_emojis_into_observations(
+            body, detected_emojis, source="vision-right-body" if title.source == "vision-right-validated" else "vision"
+        )
     if not body:
         return None
     if body_looks_like_group(title.text, body):
         return None
     rows = ((search,) if search else ()) + (title,) + body
     return OCRText("\n".join(r.text for r in rows), rows)
+
+
+def ocr_group_window(image_path: Path | str) -> tuple[str, float, tuple[OCRObservation, ...]] | None:
+    """For a foreground WeChat group-chat window, return (group_name, pane_left, body_observations)."""
+    if platform.system() == "Windows":
+        from . import windows_capture
+        return windows_capture.ocr_group_window_windows(image_path)
+    if platform.system() != "Darwin":
+        return None
+    from dataclasses import replace
+    from . import group_friends
+
+    binary = _macos_ocr_binary()
+
+    def scan(*args):
+        result = _run([str(binary), str(image_path), *args], timeout=OCR_TIMEOUT_SECONDS)
+        if result.returncode:
+            raise CaptureError("群聊区域识别失败", stage="ocr", code="ocr_failed")
+        return _parse_ocr_output(result.stdout)
+
+    top = scan("header")
+    group_name = group_friends.extract_group_name(top)
+    if not group_name:
+        return None
+
+    right_rows = [r for r in top if r.source.startswith("right-") and "@" in r.source]
+    if not right_rows:
+        return None
+    pane_left = float(right_rows[0].source.partition("@")[2])
+    body_path = Path(image_path)
+    detected_emojis = []
+    masked_tmp = None
+    try:
+        from . import emoji_vision, windows_capture
+        img_w, img_h, img_rgba = windows_capture.decode_png_rgba(body_path.read_bytes())
+        pane = windows_capture.detect_chat_pane(img_w, img_h, img_rgba)
+        if pane:
+            px, _, _, ph = pane
+            b_left = max(px, int(img_w * pane_left))
+            b_bottom = windows_capture.detect_input_top(img_w, img_h, img_rgba, px, ph)
+            if img_w - b_left > 200 and b_bottom - ph > 120:
+                cw, ch, crop_buf = windows_capture.crop_rgba(img_w, img_h, img_rgba, b_left, ph, img_w - b_left, b_bottom - ph)
+                detected_emojis, masked_crop = emoji_vision.detect_and_mask_emojis(
+                    cw, ch, crop_buf, crop_x=b_left, crop_y=ph, full_width=img_w, full_height=img_h
+                )
+                if detected_emojis:
+                    full_masked = bytearray(img_rgba)
+                    for row_idx in range(ch):
+                        dst_off = ((ph + row_idx) * img_w + b_left) * 4
+                        src_off = row_idx * cw * 4
+                        full_masked[dst_off : dst_off + cw * 4] = masked_crop[src_off : src_off + cw * 4]
+                    fd, tmp_name = tempfile.mkstemp(prefix=".wsa-grp-emoji-", suffix=".png", dir=body_path.parent)
+                    os.close(fd)
+                    masked_tmp = Path(tmp_name)
+                    masked_tmp.write_bytes(windows_capture.encode_png_rgba(img_w, img_h, full_masked))
+    except (OSError, ValueError):
+        detected_emojis = []
+        masked_tmp = None
+
+    try:
+        if masked_tmp is not None:
+            res_masked = _run([str(binary), str(masked_tmp), "body", str(pane_left), "discard"], timeout=OCR_TIMEOUT_SECONDS)
+            if res_masked.returncode:
+                raise CaptureError("群聊正文识别失败", stage="ocr", code="ocr_failed")
+            body = _parse_ocr_output(res_masked.stdout)
+        else:
+            body = scan("body", str(pane_left), "discard")
+    finally:
+        if masked_tmp is not None:
+            masked_tmp.unlink(missing_ok=True)
+
+    visible = tuple(
+        replace(r, source="vision-right-body")
+        for r in body
+        if r.bbox and r.bbox_x >= pane_left - 0.001 and 0.115 <= r.bbox_y < 1.0
+    )
+    if detected_emojis:
+        from . import emoji_vision
+        visible = emoji_vision.merge_emojis_into_observations(
+            visible, detected_emojis, source="vision-right-body"
+        )
+    if not visible:
+        return None
+    return group_name, pane_left, visible

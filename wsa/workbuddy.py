@@ -46,10 +46,11 @@ def _search(db, operation, payload):
     start = (page-1)*5
     hits = []
     with closing(direct.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
-        from . import crm
+        from . import crm, group_friends
         conn.execute("pragma query_only=on")
         conn.execute("begin")
         hidden = crm.hidden_names(conn)
+        group_map = group_friends.group_source_map(conn)
         if operation == "search_contacts":
             for title, last in conn.execute("""select title,max(captured_at) from allowed
                     join captures on cid=id group by title order by 2 desc"""):
@@ -67,23 +68,40 @@ def _search(db, operation, payload):
                     body = filter_file_fragment_lines(body)
                     if is_file_bubble_body(body):
                         return
-                if not any(key in timeline.normalized(f) for f in (body,item["name"],item["speaker"])):
+                gname = group_map.get(item.get("capture_id"))
+                if not any(key in timeline.normalized(f) for f in (body, item["name"], item["speaker"], gname or "")):
                     return
                 body = redact_text(body)
                 pos = max(0,body.casefold().find(query.strip().casefold())-42)
-                hits.append(dict(item, excerpt=body[pos:pos+180]))
+                hit = dict(item, excerpt=body[pos:pos+180])
+                if gname:
+                    hit["group_name"] = gname
+                hits.append(hit)
 
             zone = "消息" if operation=="search_messages" else "正文"
+            seen_group_cids = set()
             for cid,stamp,name,body,speaker,when in conn.execute("""
                     select c.id,c.captured_at,a.title,d.body,d.speaker,d.message_at
                     from library_documents d join captures c on c.id=d.capture_id
                     join allowed a on a.cid=c.id where d.zone=?
                     and not exists(select 1 from library_dirty where capture_id=c.id)""", (zone,)):
+                seen_group_cids.add(cid)
                 add(dict(capture_id=cid,captured_at=stamp,name=name,body=body,
                          speaker=speaker,message_at=when,inferred=False))
             if zone == "消息":
                 for item in timeline.reconstruct(conn):
                     add(item)
+                if group_map:
+                    for cid,stamp,name,body,speaker,when in conn.execute("""
+                            select c.id,c.captured_at,a.title,d.body,d.speaker,d.message_at
+                            from library_documents d join captures c on c.id=d.capture_id
+                            join allowed a on a.cid=c.id
+                            join capture_group_sources g on g.capture_id=c.id
+                            where d.zone='正文'
+                            and not exists(select 1 from library_dirty where capture_id=c.id)"""):
+                        if cid not in seen_group_cids:
+                            add(dict(capture_id=cid,captured_at=stamp,name=name,body=body,
+                                     speaker=speaker or name,message_at=when,inferred=False))
             hits.sort(key=lambda x:(x["message_at"] or x.get("time_anchor") or x["captured_at"],
                                     x["capture_id"]),reverse=True)
     return dict(items=hits[start:start+5], total=len(hits), page=page, more=start+5<len(hits))

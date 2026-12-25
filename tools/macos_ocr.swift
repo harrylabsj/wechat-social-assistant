@@ -68,6 +68,38 @@ func chatPane(_ image: CGImage) -> CGRect? {
     return CGRect(x: left,y: 0,width: w-left,height: header)
 }
 
+func chatInputTop(_ image: CGImage, left: Int, header: Int) -> Int {
+    let w = image.width, h = image.height
+    let fallback = Int(floor(Double(h) * 0.885))
+    guard w >= 600, h >= 350, let ctx = CGContext(data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return fallback }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    guard let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
+    let step = ctx.bytesPerRow
+    let xs = stride(from: left + 8, to: w - w / 50, by: max(1, w / 300))
+    let minimum = Array(xs).count * 3 / 4
+    let lo = max(header + 40, h * 45 / 100)
+    let hi = min(h - 20, h * 92 / 100)
+    guard lo < hi else { return fallback }
+    var clusterStart = 0
+    var lastHit = 0
+    for y in lo..<hi {
+        var hits = 0
+        for x in xs {
+            let p = y * step + x
+            if abs(Int(data[p]) - Int(data[p - step])) >= 4 { hits += 1 }
+        }
+        if hits >= minimum {
+            if lastHit == 0 || y - lastHit > 6 {
+                clusterStart = y
+            }
+            lastHit = y
+        }
+    }
+    return clusterStart > header + 40 ? clusterStart : fallback
+}
+
 let pane = args.count == 2 ? nil : chatPane(cgImage)
 if args.count == 3 && args[2] == "header" {
     guard let panel = pane else { exit(0) }
@@ -75,8 +107,9 @@ if args.count == 3 && args[2] == "header" {
 } else if args.count == 5 && args[2] == "body",
           let x = Double(args[3]), x >= 0.14 && x <= 0.61, let panel = pane {
     let left = max(panel.minX, floor(width * CGFloat(x)))
+    let inputTop = CGFloat(chatInputTop(cgImage, left: Int(panel.minX), header: Int(panel.height)))
     area = CGRect(x: left, y: panel.height, width: width-left,
-                  height: floor(height*0.885)-panel.height)
+                  height: max(1, inputTop - panel.height))
 } else if args.count != 2 {
     exit(64)
 }

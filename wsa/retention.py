@@ -28,11 +28,16 @@ def install(conn):
         days integer not null, removed integer not null, freed integer not null, failed integer not null)""")
 
 
+def _same_owner(metadata) -> bool:
+    getuid = getattr(os, "getuid", None)
+    return getuid is None or metadata.st_uid == getuid()
+
+
 def _identity(path):
     if not path.is_absolute() or not NAME.fullmatch(path.name) or path.resolve() != path:
         return None
     metadata = path.lstat()
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_uid != os.getuid():
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or not _same_owner(metadata):
         return None
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size
 

@@ -251,3 +251,42 @@ class BridgeSubprocessCrm22Tests(unittest.TestCase):
 
         # Unconfirmed write refused by bridge pre-check.
         req("apply_crm_changes", ok=False, preview_ref=token, selected=["a1"], request_id="req_sub_2")
+
+        # Cross-conversation token reuse is still rejected when explicit session IDs differ.
+        r_diff = subprocess.run(["/bin/bash", str(runner), "apply_crm_changes", "-"], cwd=home,
+                                input=json.dumps(dict(preview_ref=token, selected=["a1"], request_id="req_diff",
+                                                      confirmed=True, confirmation_text="apply reviewed crm changes")),
+                                text=True,
+                                env={"PATH": "/usr/bin:/bin", "HOME": str(home),
+                                     "WORKBUDDY_CONVERSATION_ID": "conv-other"},
+                                capture_output=True, timeout=20)
+        self.assertEqual(json.loads(r_diff.stdout)["code"], "PREVIEW_EXPIRED")
+
+        # WORKBUDDY_SESSION_ID also pairs preview -> apply across subprocesses.
+        def req_session_id(op, ok=True, **args):
+            r = subprocess.run(["/bin/bash", str(runner), op, "-"], cwd=home,
+                               input=json.dumps(args), text=True,
+                               env={"PATH": "/usr/bin:/bin", "HOME": str(home),
+                                    "WORKBUDDY_SESSION_ID": "sess-sub-2"},
+                               capture_output=True, timeout=20)
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj["ok"], ok, (op, obj))
+            return obj.get("data") if ok else obj
+
+        p_now = req_session_id("get_contact_profile", name="张三")
+        pr2 = req_session_id("preview_crm_changes", items=[
+            dict(item_id="c1", name="张三", version=p_now["version"], changes={"company": "测试跨进程"})
+        ])
+        out2 = req_session_id("apply_crm_changes", preview_ref=pr2["preview_ref"], selected=["c1"],
+                              request_id="req_sess_2", confirmed=True,
+                              confirmation_text="apply reviewed crm changes")
+        self.assertEqual(out2["written"], 1)
+
+        # Invalid JSON returns the Chinese JSON error message instead of raw ValueError.
+        bad_json = subprocess.run(["/bin/bash", str(runner), "get_contact_profile", "-"], cwd=home,
+                                  input="{bad json", text=True,
+                                  env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+                                  capture_output=True, timeout=20)
+        bad_obj = json.loads(bad_json.stdout)
+        self.assertFalse(bad_obj["ok"])
+        self.assertEqual(bad_obj["error"], "标准输入需要合法的 JSON 对象。")
