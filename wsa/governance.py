@@ -42,9 +42,7 @@ def apply_overlays(conn, messages):
             if value("text"):
                 e.update(summary=value("text"),body=value("text"),corrected=True)
             if value("time"):
-                e.update(message_at=value("time"),original_stamp=None)
-                speech_time.annotate(e)
-                e["date_source"]="confirmed"
+                speech_time.apply_confirmation(e, value("time"))
             keep.append(e)
         messages[cid]=keep
 

@@ -139,7 +139,6 @@ def _conversation(conn, groups):
                                          anchor_raw, occ, str(row["cid"]))
         seen_ids.add(eid)
         gname = group_by_cid.get(row["cid"])
-        override = overrides.get((row["cid"],eid))
         event = speech_time.annotate(dict(
             capture_id=row["cid"], captured_at=row["captured_at"], source_chat=gname or row["title"],
             group_name=gname, speaker=speaker,
@@ -148,11 +147,9 @@ def _conversation(conn, groups):
             kind=info["kind"], body=summary if info["kind"] in ("text", "quote") else "",
             quote_text=redact_text(info["quote_text"]) if info["quote_text"] else None,
             extractable=info["extractable"], anchor_raw=anchor_raw,
-            time_quality=quality, message_at=override or instant or (row["exact_message_at"] if "exact_message_at" in row.keys() else None),
-            original_stamp=None if override else original, evidence_id=eid,
+            time_quality=quality, message_at=instant or (row["exact_message_at"] if "exact_message_at" in row.keys() else None),
+            original_stamp=original, evidence_id=eid,
         ))
-        if override:
-            event["date_source"] = "confirmed"
         messages[row["cid"]].append(event)
         return summary
 
@@ -164,20 +161,12 @@ def _conversation(conn, groups):
         seen_frames.add(cid)
         if speech_time.old_viewport(batch, at):
             history_frames.add(cid)
-        screen=[]
-        for b in batch:
-            text=_message_text(b.body,by_id[cid]["title"])
-            screen.append(dict(direction=b.direction,summary=redact_text(text or ""),
-                               time_basis=b.anchor[1] if b.anchor else None,
-                               time_anchor=b.anchor[0] if b.anchor else None))
         emitted={}
         for bubble in stream.delta(owner, at, batch):
             if append(by_id[cid], bubble.body, bubble.direction, anchor=bubble.anchor,
                       inferred=True, anchor_raw=bubble.anchor_raw):
-                emitted[id(bubble)] = messages[cid][-1]
-        for idx,b in enumerate(batch):
-            if id(b) in emitted:
-                screen[idx]=emitted[id(b)]
+                emitted[bubble.slots] = messages[cid][-1]
+        screen = speech_time.viewport(batch, emitted)
         overlap_frames.append(((owner,by_id[cid]["title"]),at,screen))
 
     for cid, row in by_id.items():
@@ -228,12 +217,17 @@ def _conversation(conn, groups):
                     line = m_sp.group(2)
                 append(row, line, direction, salt=row["captured_at"])
     from .governance import apply_overlays
-    apply_overlays(conn, messages)
     speech_time.resolve_windows(messages)
     speech_time.enrich_overlaps(overlap_frames)
     for cid, events in messages.items():
         if (cid in seen_frames and by_id[cid]["source"] in ("watch","workbuddy-watch")) or cid in group_by_cid:
             speech_time.estimate_frame(events, by_id[cid]["captured_at"], old_frame=cid in history_frames)
+        for event in events:
+            speech_time.finalize(event)
+            override = overrides.get((cid,event["evidence_id"]))
+            if override:
+                speech_time.apply_confirmation(event,override)
+    apply_overlays(conn, messages)
     return messages
 
 

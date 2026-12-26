@@ -38,7 +38,7 @@ if (SOURCE_ROOT / "macos_ocr.swift").exists() and os.access(PROJECT_ROOT, os.W_O
     BINARY_ROOT = PROJECT_BINARY_ROOT
 else:
     BINARY_ROOT = Path.home() / "Library" / "Caches" / "wechat-social-assistant" / "bin"
-OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v213"
+OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v330"
 FRONTMOST_BINARY = BINARY_ROOT / "macos_frontmost_app"
 FRONTMOST_WINDOW_BINARY = BINARY_ROOT / "macos_frontmost_window"
 

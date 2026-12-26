@@ -11,7 +11,9 @@ from .privacy import redact_text
 def quality(cards, today):
     issues=[]
     coverage=Counter()
-    verified=agree=0
+    verified=agree=hour_samples=hour_hits=0
+    sources, unresolved, checked = Counter(), Counter(), Counter()
+    bounded = 0
     screenshots=0
     for c in cards:
         name=c["name"]
@@ -36,15 +38,36 @@ def quality(cards, today):
             if e["group_name"]:
                 continue
             if e["direction"]=="incoming":
-                screenshots+=int(e.get("date_source") in ("screenshot","screenshot_clock"))
+                source = e["date_source"]
+                sources[source] += 1
+                screenshots += int(source in ("screenshot","screenshot_clock","segment_clock","first_seen"))
                 coverage["exact" if e["message_at"] else "day" if e["message_date"] else
-                         "estimated" if e["estimated_date"] else "unknown"]+=1
-                if e["date_source"]=="confirmed" and e["time_basis"] in ("dated","relative","inferred_year") and e["time_anchor"]:
-                    verified+=1
-                    agree+=int(e["message_date"]==e["time_anchor"][:10])
+                         "estimated" if e["estimated_date"] else "unknown"] += 1
+                prediction = e.get("prediction") or {}
+                if source == "confirmed" and prediction.get("day"):
+                    verified += 1
+                    matched = e["message_date"] == prediction["day"]
+                    agree += int(matched)
+                    checked[prediction["source"]] += 1
+                    if prediction["hour"] is not None and e.get("message_at"):
+                        from datetime import datetime
+                        actual = datetime.fromisoformat(e["message_at"])
+                        captured = datetime.fromisoformat(e["captured_at"])
+                        if captured.tzinfo:
+                            actual = actual.astimezone(captured.tzinfo)
+                        predicted = datetime.fromisoformat(prediction["day"]).replace(hour=prediction["hour"])
+                        hour_samples += 1
+                        hour_hits += int(abs((actual.replace(tzinfo=None)-predicted).total_seconds()) <= 3600)
                 if not e["message_date"]:
-                    flag("time","仅有日期线索" if e["estimated_date"] else "发言日期缺失",e,
-                         estimate=e["estimated_date"],observed=e["capture_date"])
+                    bounds = e.get("date_bounds")
+                    reason = "日期待核验" if e["estimated_date"] else "发言日期缺失"
+                    if not e["estimated_date"]:
+                        unresolved[e.get("date_uncertainty") or "no_marker"] += 1
+                        if bounds:
+                            bounded += 1
+                            reason = "仅有日期范围" if bounds["earliest"] else "仅有日期上限"
+                    flag("time",reason,e,estimate=e["estimated_date"],observed=e["capture_date"],
+                         date_bounds=bounds,date_source=source,date_confidence=e.get("date_confidence"))
             if e["direction"]=="unknown":
                 flag("direction","无法确认发言人方向",e)
             if e["kind"]!="text":
@@ -62,6 +85,9 @@ def quality(cards, today):
     n=sum(coverage.values())
     counts={k:coverage[k] for k in ("exact","day","estimated","unknown")}
     return dict(coverage=dict(**counts,total=n,screenshot_estimated=screenshots,dated_percent=round((n-counts["unknown"])*100/n,1) if n else None,confirmed_percent=round((counts["exact"]+counts["day"])*100/n,1) if n else None,
+                sources=dict(sources),unknown_reasons=dict(unresolved),range_only=bounded,
+                checked_by_source=dict(checked),hour_samples=hour_samples,
+                within_hour_percent=round(hour_hits*100/hour_samples,1) if hour_samples else None,
                 verified_samples=verified,agreement_percent=round(agree*100/verified,1) if verified else None),
                 counts=dict(Counter(i["kind"] for i in issues)),items=issues)
 

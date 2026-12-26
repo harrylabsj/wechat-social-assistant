@@ -28,7 +28,7 @@ _DAY = (r"(?P<relative>今天|昨天|前天|(?:星期|周)[一二三四五六日
 _CLOCK = r"(?P<period>上午|下午|晚上|中午|凌晨)?(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?"
 # Standalone date labels require a full year or a Chinese month/day marker.
 CLOCK = re.compile(r"(?:(?:" + _DAY + r")?" + _CLOCK + r")|"
-                   r"(?P<day_only>(?:\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?|\d{1,2}月\d{1,2}日))")
+                   r"(?P<day_only>(?:今天|昨天|前天|(?:星期|周)[一二三四五六日天]|\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?|\d{1,2}月\d{1,2}日))")
 
 
 def separator(text, at):
@@ -52,6 +52,9 @@ def separator(text, at):
         if m["month"]:
             t = t.replace(year=int(m["year"] or at.year), month=int(m["month"]), day=int(m["day"]))
             if not m["year"] and t > at:
+                if t.date() == at.date():
+                    # A slightly future clock on the same calendar day is not last year.
+                    return None
                 t = t.replace(year=t.year - 1)
             weekday = re.search(r"(?:星期|周)([一二三四五六日天])",normalized(text))
             if weekday and t.weekday() != "一二三四五六日".index(weekday[1].replace("天","日")):
@@ -804,6 +807,21 @@ def _anchored_overlap(old, new):
     return best
 
 
+def _continuation(left, right):
+    """Trim only a unique, long, exact suffix when OCR erased soft line breaks."""
+    if (not left.position or not right.position or left.position[1] >= .48
+            or right.position[1] <= .55 or left.direction == "unknown"
+            or abs(left.position[0] - right.position[0]) > .035):
+        return None
+    a,b = left.body, right.body
+    for size in range(min(len(a)-1, len(b)-1, 1024), 15, -1):
+        prefix = b[:size]
+        if (a.endswith(prefix) and a.count(prefix) == b.count(prefix) == 1
+                and len(set(prefix)) >= 8 and not prefix.endswith(("。","！","？","!","?"))):
+            return b[size:].lstrip()
+    return None
+
+
 class Stream:
     """Bounded per-conversation comparison. Retain raw evidence even for reused bubbles."""
     def __init__(self):
@@ -856,6 +874,10 @@ class Stream:
                     if len(set(tail)) > 1 and tail == [normalized(x) for x in right[:k]]:
                         msg = replace(msg, body="\n".join(right[k:]))
                         break
+                else:
+                    suffix = _continuation(prior[-1], msg)
+                    if suffix:
+                        msg = replace(msg, body=suffix)
             if msg.body:
                 yield msg
 
@@ -877,6 +899,10 @@ class Stream:
                 if len(batch) < len(reference):
                     self.complete[owner] = reference
                 return stationary
+        # An empty OCR pass is not evidence that a chat became empty.
+        if not batch and same_day and old and seconds <= 30:
+            self.previous[owner] = old_at, old
+            return {}
         # Compare the entire preceding viewport, including previously suppressed
         # bubbles. Match each occurrence at most once and keep a newly appended
         # identical reply. A different time anchor always starts a new turn.
@@ -1008,19 +1034,31 @@ def frames(conn, since=None, until=None, watch_only=False):
 
 
 def reconstruct(conn, since=None, until=None, watch_only=False):
-    from .speech_time import annotate, estimate_frame, old_viewport
+    from . import speech_time
+    from .privacy import redact_text
     live = {r[0] for r in conn.execute("select id from captures where source in ('watch','workbuddy-watch')")}
     stream = Stream()
+    screens, batches = [], {}
     for cid, owner, name, at, batch in frames(conn, since, until, watch_only):
-        old = old_viewport(batch, at) if cid in live else False
+        emitted = {}
         for msg in stream.delta(owner, at, batch):
             if is_file_bubble_body(msg.body, getattr(msg, "kind", "text")):
                 continue
-            item = annotate(dict(capture_id=cid, captured_at=at.isoformat(), name=name, direction=msg.direction,
+            item = speech_time.annotate(dict(capture_id=cid, captured_at=at.isoformat(), name=name, direction=msg.direction,
                        speaker=msg.speaker, message_at=None, time_anchor=msg.anchor[0] if msg.anchor else None,
-                       time_basis=msg.anchor[1] if msg.anchor else "unknown", anchor_raw=msg.anchor_raw, body=msg.body, inferred=True))
-            if cid in live:
-                estimate_frame([item],item["captured_at"],old_frame=old)
+                       time_basis=msg.anchor[1] if msg.anchor else "unknown", anchor_raw=msg.anchor_raw, body=msg.body, inferred=True,
+                       summary=redact_text(msg.body), evidence_id=str(msg.slots)))
+            emitted[msg.slots] = item
+        screens.append(((owner,name),at,speech_time.viewport(batch,emitted)))
+        batches[cid] = (list(emitted.values()),speech_time.old_viewport(batch,at))
+    speech_time.enrich_overlaps(screens)
+    for cid,(items,old) in batches.items():
+        if items and cid in live:
+            speech_time.estimate_frame(items,items[0]["captured_at"],old_frame=old)
+        for item in items:
+            speech_time.finalize(item)
+            item.pop("summary")
+            item.pop("evidence_id")
             yield item
 
 

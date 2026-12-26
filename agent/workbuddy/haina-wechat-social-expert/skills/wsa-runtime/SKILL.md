@@ -66,3 +66,10 @@ UNKNOWN_OPERATION 或 INVALID_ARGUMENT 先查命令与参数，只读查询可�
 - 需展开时使用 secretary 的 view=archive。state 可为 all、review、conflict、missing、partial、independent、topics，field 可筛选 company、role、industry、region、context、category、tag；可指定准确 name、page。每页 20 项。只返回相关人的必要字段，不展开无关聊天。可在工作台「存量建档」查看原话及独立卡片。
 - 从历史消息、会话名称、已唯一关联的朋友资料卡整理候选。姓名中的机构和职务只作线索，添加来源不等于工作关系，卡片添加日不能当发言日。独立卡片不得猜测合并。时间来源 overlap 表示短时间内同一私聊的相邻气泡重合，仅用于估算日期。
 - 当用户要补齐正式档案，按姓名、字段、旧值、新值及来源预览。候选提供 candidate_ref 时使用 preview_crm_changes 的 person_ref、candidate_ref，分类或标签使用 person_ref、suggestion_id、decision=accept。优先原样传递该行 person_ref，不用脱敏后的名称定位。一次最多 30 项，不能重复修改同一字段。明确确认后才用 apply_crm_changes，写后重查；拒绝或过期不要重试写入。用户要求统计、检查或预览时绝不修改档案。
+
+## V3.3.0 发言日期与采集核验
+
+- 用户询问历史补全、时间识别率或抽查时，用本专家运行入口调用 secretary，传 {"view":"time_audit"}。此视图每次从可见原始证据重算，不落库。只报告私聊来信汇总，群聊另查。coverage.sources 按来源分列，screenshot_estimated 包含首次出现和末段时分。range_only 属于 unknown，不能加进日期覆盖。verified_samples 为人工对照条数，未对照时不报告准确率。within_hour_percent 仅基于有时分的人工对照。
+- 按需传 state 为 unknown、estimated、sample 或 verified，每页 20 条，page 从 1 开始。sample 按来源轮流抽取，支持 name 或 source 筛选。不要默认披露姓名或原文。date_bounds.latest 只表示日期上限，segment_clock 是混合历史末段的低置信度估算，first_seen 是连续画面观测区间。不得用于确认逾期或推断真实发送时刻。
+- 用户提供日期并核实联系人和消息后，对 reviewable 为真的项目逐条使用 preview_workspace，items 中每项形如 {"kind":"time","name":"联系人","evidence_id":"来自查询","value":"YYYY-MM-DD"}。先预览再经用户确认 apply_workspace，保留批次供 undo。不能用系统推算结果自行确认，也不能依截图覆盖已确认日期。
+- 排查漏采时看 watch_status 的 capture_quality。ocr_skipped 是未识别帧数，empty_streak 是连续空读次数，不能将它们当作丢失的消息数量。工作台只读。

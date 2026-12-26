@@ -193,7 +193,7 @@ def describe(card, timeline, pref, clock):
         origin=next(e for e in reversed(events) if estimated(e)==estimate)
         rec["evidence_id"]=origin["evidence_id"]
         source="聊天分段标记"
-        if origin.get("date_source") in ("screenshot","screenshot_clock"):
+        if origin.get("date_source") in ("screenshot","screenshot_clock","segment_clock","first_seen"):
             source="截图时间"
             rec["time_source"]=origin["date_source"]
         rec["action"] = "verify_date"

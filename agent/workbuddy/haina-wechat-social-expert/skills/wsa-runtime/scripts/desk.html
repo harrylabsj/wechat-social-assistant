@@ -392,8 +392,9 @@ async function detail(name,opt){
    li.dataset.text=(m.summary||"").replace(/\s+/g,"");
    if(m.message_at)li.append(el("time","消息时间："+(m.time_precision==="minute"?new Date(m.message_at).toLocaleString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}):time(m.message_at))));
    else if(m.message_date)li.append(el("time","发言日期："+m.message_date+" · 时分未知"));
-   else if(m.estimated_date&&m.estimated_hour!=null)li.append(el("time","约 "+m.estimated_date+" "+String(m.estimated_hour).padStart(2,"0")+" 时 · "+(m.date_source==="screenshot_clock"?"微信时分与截图推算":"截图时间推算")));
+   else if(m.estimated_date&&m.estimated_hour!=null)li.append(el("time","约 "+m.estimated_date+" "+String(m.estimated_hour).padStart(2,"0")+" 时 · "+(m.date_source==="segment_clock"?"历史画面末段时分，待核验":m.date_source==="first_seen"?"连续画面首次出现":m.date_source==="screenshot_clock"?"微信时分与截图推算":"截图时间推算")));
    else if(m.estimated_date)li.append(el("time","估算日期："+m.estimated_date+(m.date_source==="overlap"?" · 重合画面推断":m.date_source==="bounded"?" · 相邻消息推断":" · 分段标记 "+(m.anchor_raw||""))));
+   else if(m.date_bounds)li.append(el("time",m.date_bounds.earliest?"可能范围 "+m.date_bounds.earliest+" 至 "+m.date_bounds.latest:"不晚于 "+m.date_bounds.latest+" · 日期待核验"));
    else if(m.time_anchor||m.anchor_raw){const label=m.anchor_raw||time(m.time_anchor);li.append(el("time","标记："+label+(m.time_quality==="clock_only"?"（日期未知）":"")))}
    else{li.append(el("time","发言日期未知"))}
    if(m.time_window)li.append(el("small","推定范围 "+time(m.time_window.start)+" 至 "+time(m.time_window.end)));
@@ -605,7 +606,8 @@ async function openMode(key,args={}){
   if(key==="quality"){
    const c=d.coverage;
    tiles(root,[["私聊来信",c.total],["确切日期覆盖",c.confirmed_percent==null?"—":c.confirmed_percent+"%",c.exact+" 条含时间，"+c.day+" 条仅日期"],["估算日期",c.estimated,"其中截图推算 "+c.screenshot_estimated+" 条"],["未知日期",c.unknown]]);
-   root.append(el("small","含估算的日期覆盖率 "+(c.dated_percent==null?"暂无样本":c.dated_percent+"%")+" · 分段日期与人工核验一致率 "+(c.agreement_percent==null?"暂无样本":c.agreement_percent+"%")+" · 样本 "+c.verified_samples+" 条。修正请在专家对话中确认，原始采集保留。"))
+   root.append(el("small","仅有范围 "+(c.range_only||0)+" 条（仍计未知） · 小时误差不超过 1 小时 "+(c.within_hour_percent==null?"暂无样本":c.within_hour_percent+"%")+" · 样本 "+(c.hour_samples||0)+" 条"))
+   root.append(el("small","含估算的日期覆盖率 "+(c.dated_percent==null?"暂无样本":c.dated_percent+"%")+" · 推算日期与人工核验一致率 "+(c.agreement_percent==null?"暂无样本":c.agreement_percent+"%")+" · 样本 "+c.verified_samples+" 条。修正请在专家对话中确认，原始采集保留。"))
   }
   if(key==="brief"){
    tiles(root,[["今日重点",d.actions.length],["活跃机会",d.opportunities],["匹配线索",d.matches],["待确认事项",d.pending_review]]);
@@ -645,7 +647,7 @@ async function openMode(key,args={}){
     }
    }
    if(key==="history")lineItem(root,r.name,({text:"文字更正",exclude:"排除标记",style:"语气偏好",opportunity:"机会跟进",time:"时间更正"})[r.kind]||r.kind,time(r.at),"最新记录 · 可在专家对话中核实后撤销");
-   if(key==="quality")lineItem(root,r.name,issueLabels[r.kind],r.reason,r.estimate?"分段估算 "+r.estimate:r.observed?"采集日 "+r.observed:"").append(evidence(r.name,r.evidence_id));
+   if(key==="quality")lineItem(root,r.name,issueLabels[r.kind],r.reason,r.estimate?"估算 "+r.estimate:r.date_bounds?"不晚于 "+r.date_bounds.latest:r.observed?"采集日 "+r.observed:"").append(evidence(r.name,r.evidence_id));
    if(key==="opportunities"){
     const x=r.signals[r.signals.length-1];
     const bar=lineItem(root,r.name+" · "+r.kind,r.suspended?"需求有变":r.weak_signal?"弱线索 · 不计入活跃":r.stage,r.next_step,[r.company,r.topics.join("、"),"意向推断 "+r.intent,r.reason,r.due?"跟进日 "+r.due:"",r.last_date?"发言日 "+r.last_date:"最近采集 "+r.last_observed].filter(Boolean).join("　"));

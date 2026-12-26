@@ -190,15 +190,61 @@ if args.count == 3 && args[2] == "header" {
         exit(0)
     } catch { exit(66) }
 }
+// Re-read only the center of the approved body. No extra image is persisted.
+func dateRows() -> [OCRObservation] {
+    let strip = CGRect(x: area.width * 0.27, y: 0, width: area.width * 0.46, height: area.height).integral
+    guard let tile = cropped.cropping(to: strip) else { return [] }
+    let w = tile.width * 2, h = tile.height * 2
+    guard w * h <= 24_000_000, let ctx = CGContext(data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return [] }
+    ctx.interpolationQuality = .high
+    ctx.draw(tile, in: CGRect(x: 0, y: 0, width: w, height: h))
+    guard let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return [] }
+    let strideBytes = ctx.bytesPerRow
+    var histogram = [Int](repeating: 0, count: 256)
+    for y in stride(from: 0, to: h, by: 8) {
+        for x in stride(from: 0, to: w, by: 8) { histogram[Int(pixels[y*strideBytes+x])] += 1 }
+    }
+    let background = histogram.indices.max { histogram[$0] < histogram[$1] } ?? 255
+    let lut = (0...255).map { v -> UInt8 in
+        let delta = background < 128 ? v - background : background - v
+        return UInt8(clamping: 255 - delta * 3)
+    }
+    for y in 0..<h {
+        let row = pixels.advanced(by: y * strideBytes)
+        for x in 0..<w { row[x] = lut[Int(row[x])] }
+    }
+    guard let zoom = ctx.makeImage() else { return [] }
+    let scan = VNRecognizeTextRequest()
+    scan.recognitionLevel = .accurate
+    scan.usesLanguageCorrection = false
+    scan.recognitionLanguages = ["zh-Hans","zh-Hant","en-US"]
+    do { try VNImageRequestHandler(cgImage: zoom, options: [:]).perform([scan]) }
+    catch { return [] }
+    return (scan.results ?? []).compactMap { hit -> OCRObservation? in
+        guard let candidate = hit.topCandidates(1).first, candidate.confidence >= 0.5 else { return nil }
+        let token = candidate.string.precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace }
+        guard token.range(of: #"^(?:(?:今天|昨天|前天|(?:周|星期)[一二三四五六日天]|(?:\d{4}[年./-])?\d{1,2}[月./-]\d{1,2}日?(?:(?:周|星期)[一二三四五六日天])?)(?:(?:上午|下午|凌晨|中午|晚上)?\d{1,2}:\d{2}(?::\d{2})?)?|(?:上午|下午|凌晨|中午|晚上)?\d{1,2}:\d{2}(?::\d{2})?)$"#, options:.regularExpression) != nil else { return nil }
+        let b = hit.boundingBox
+        guard abs(b.midX - 0.5) < (candidate.confidence < 0.6 ? 0.04 : 0.09), b.height < 0.065, b.width < 0.95 else { return nil }
+        return OCRObservation(text: token, confidence: candidate.confidence, bbox: BoundingBox(
+            x: (area.minX + strip.minX + b.minX * strip.width) / width,
+            y: (height - area.maxY + b.minY * strip.height) / height,
+            width: b.width * strip.width / width, height: b.height * strip.height / height), source: "vision-date")
+    }
+}
+
+let datesOnly = args.count == 5 && args[4] == "dates"
 let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
 do {
-    try handler.perform([request])
+    if !datesOnly { try handler.perform([request]) }
 } catch {
     fputs("vision ocr failed: \(error)\n", stderr)
     exit(66)
 }
 
-let observations = (request.results ?? [])
+var observations = (request.results ?? [])
     .compactMap { observation -> OCRObservation? in
         guard let candidate = observation.topCandidates(1).first else {
             return nil
@@ -230,6 +276,19 @@ let observations = (request.results ?? [])
         return left.bbox.x < right.bbox.x
     }
 
+if args.count == 5 {
+    for mark in dateRows() {
+        let center = mark.bbox.y + mark.bbox.height / 2
+        // A detected message on this line must never be replaced by a clock.
+        if !observations.contains(where: {
+            abs($0.bbox.y + $0.bbox.height / 2 - center) < max($0.bbox.height, mark.bbox.height) * 0.75
+        }) { observations.append(mark) }
+    }
+    observations.sort {
+        let dy = ($0.bbox.y + $0.bbox.height/2) - ($1.bbox.y + $1.bbox.height/2)
+        return abs(dy) > 0.01 ? dy > 0 : $0.bbox.x < $1.bbox.x
+    }
+}
 let encoder = JSONEncoder()
 for observation in observations {
     guard let data = try? encoder.encode(observation),

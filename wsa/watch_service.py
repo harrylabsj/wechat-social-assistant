@@ -425,6 +425,12 @@ def status(db):
     until = policy.get("pause_until")
     supported = sys.platform in ("darwin", "win32")
     return {"state": state, "diagnosis": _diagnosis(state, info),
+            "capture_quality": {
+                "ocr_skipped": info.get("ocr_skipped", 0),
+                "empty_streak": info.get("empty_streak", 0),
+                "last_gap_at": info.get("last_gap_at"),
+                "needs_review": bool(info.get("ocr_skipped") or info.get("empty_streak",0) >= 3),
+            },
             "login_enabled": supported and login_db() == db,
             "capture_supported": supported, "policy_supported": True,
             "policy_only": not supported, "last_capture": info.get("last_capture"),
@@ -706,6 +712,10 @@ def _report(db, info, log, event):
     if event in {"card_created", "card_updated"}:
         info["last_card_write_at"] = info["last_event_at"]
     result, _, reason = event.partition(":")
+    info["empty_streak"] = info.get("empty_streak", 0) + 1 if reason == "empty_body" else 0
+    if info["empty_streak"] == 3:
+        info["last_gap_at"] = info["last_event_at"]
+        log("ocr_gap", "three empty readings, check visible chat and OCR")
     if reason:
         info["last_filter_reason"] = reason
         info["last_filter_at"] = now_iso()
@@ -820,6 +830,7 @@ def run(db, log):
                                     jobs.append(pool.submit(_recognize_saved, db, info["session"], policy, saved))
                                 else:
                                     info["ocr_skipped"] = info.get("ocr_skipped", 0) + 1
+                                    info["last_gap_at"] = saved[2]
                                     log("ocr_backlog", "snapshot saved without OCR")
                                 info["ocr_pending"] = len(jobs)
                                 _write(db, "service", info)

@@ -13,7 +13,7 @@ Privacy & scope rules:
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import sqlite3
@@ -48,6 +48,7 @@ class GroupFriendMessage:
     group_name: str
     time_anchor_raw: str | None = None
     observations: tuple[OCRObservation, ...] = ()
+    occurrence: int = 1
 
 
 def ensure_group_sources_table(conn: sqlite3.Connection) -> None:
@@ -218,6 +219,29 @@ def extract_group_friend_messages(
     rows = [r for r in observations if r.bbox and (r.text or "").strip()]
     rows.sort(key=lambda r: (-(r.bbox_y + r.bbox_height / 2.0), r.bbox_x))
 
+    # Vision often scores even correctly read small names at 0.3. For a
+    # low-score exact name require corroboration from a second distinct
+    # label/body pair in the same column, never a fuzzy alias or text alone.
+    def label_geometry(label, body):
+        return (label.bbox_height <= body.bbox_height * .80
+                and abs(label.bbox_x - body.bbox_x) <= .018
+                and .002 <= label.bbox_y - body.bbox_y - body.bbox_height <= .032
+                and (body.confidence or 0) >= .8
+                and 1 < len(label.text.strip()) <= 24
+                and not CLOCK.fullmatch(normalized(label.text)))
+
+    small_labels = [label for label, body in zip(rows, rows[1:]) if label_geometry(label, body)]
+
+    def reliable_label(label, body, canonical):
+        if label.confidence is None or label.confidence >= .65:
+            return True
+        if label.confidence < .30 or label.text.strip() != canonical or not label_geometry(label, body):
+            return False
+        return any(other.text.strip() != label.text.strip()
+                   and abs(other.bbox_x - label.bbox_x) <= .018
+                   and abs(other.bbox_height - label.bbox_height) <= .003
+                   and abs(other.bbox_y - label.bbox_y) > .06 for other in small_labels)
+
     # Segment rows into blocks separated by time anchors, right-side outgoing bubbles,
     # system notices, or new sender labels.
     messages: list[GroupFriendMessage] = []
@@ -255,7 +279,7 @@ def extract_group_friend_messages(
         rel_center = (r.bbox_x + r.bbox_width / 2.0 - pane_left) / pane_w
 
         # Centered clock / date separator
-        if CLOCK.fullmatch(normalized(text)) and 0.25 <= rel_center <= 0.75:
+        if CLOCK.fullmatch(normalized(text)) and 0.39 <= rel_center <= 0.61 and r.bbox_width < .24:
             flush()
             current_anchor = text
             continue
@@ -277,18 +301,18 @@ def extract_group_friend_messages(
             # immediately above the first body row.
             following = rows[idx_r + 1] if idx_r + 1 < len(rows) else None
             if (not following or r.bbox_height >= following.bbox_height * .95
+                    or abs(r.bbox_x-following.bbox_x) > .08
+                    or not reliable_label(r, following, matched_friend)
                     or not -.005 <= r.bbox_y - following.bbox_y - following.bbox_height <= .032):
                 matched_friend = None
         if matched_friend:
-            # Avoid treating a bubble line right below the same sender's bubble as a new sender
-            # unless there is a vertical gap or we are not currently inside a bubble.
-            if active_friend is None or (last_y is not None and last_y - r.bbox_y > 0.042):
-                flush()
-                active_friend = matched_friend
-                active_sender_label = text
-                active_sender_x = r.bbox_x
-                last_y = r.bbox_y
-                continue
+            # A verified label closes the previous block even in compact layouts.
+            flush()
+            active_friend = matched_friend
+            active_sender_label = text
+            active_sender_x = r.bbox_x
+            last_y = r.bbox_y
+            continue
 
         # Check if this row looks like an UNKNOWN member's sender label or a new block:
         # 1) Inside a single WeChat chat bubble, wrapped lines are tightly spaced (gap <= 0.016).
@@ -358,6 +382,7 @@ def recent_group_duplicate(conn, person_id, msg, raw_text, stamp):
            where c.person_id=? and g.group_name=? order by c.id desc limit 60""",
         (person_id, msg.group_name),
     )
+    seen = 0
     for row in rows:
         prev_raw, prev_at = row["raw_text"], row["captured_at"]
         if normalized(prev_raw or "") != target_norm:
@@ -365,11 +390,15 @@ def recent_group_duplicate(conn, person_id, msg, raw_text, stamp):
         if now_dt is not None and prev_at:
             try:
                 prev_dt = datetime.fromisoformat(prev_at)
+                if time_anchor_raw and now_dt.date() != prev_dt.date():
+                    continue
                 if abs((now_dt - prev_dt).total_seconds()) > window_seconds:
                     continue
             except (ValueError, TypeError):
                 continue
-        return row
+        seen += 1
+        if seen == msg.occurrence:
+            return row
     return None
 
 
@@ -390,7 +419,11 @@ def ingest_group_friend_messages(
     duplicates = 0
     touched: list[str] = []
 
+    occurrences = {}
     for msg in messages:
+        key = (msg.group_name, msg.person_name, msg.time_anchor_raw, normalized(msg.body))
+        occurrences[key] = occurrences.get(key, 0) + 1
+        msg = replace(msg, occurrence=occurrences[key])
         # Store as attributed transcript under the friend's person_id,
         # tagged in capture_group_sources with msg.group_name so every view knows its origin.
         raw_line = f"{msg.person_name}：{msg.body}"

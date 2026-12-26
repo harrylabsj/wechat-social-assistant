@@ -123,7 +123,7 @@ def report(db, data):
         if month and (e["message_date"] or e["estimated_date"] or "")[:7]!=month:
             continue
         rows.append({k:e.get(k) for k in ("evidence_id","capture_id","direction","message_date","message_at","estimated_date",
-                    "date_source","time_precision","estimated_hour","date_uncertainty","anchor_raw","time_anchor","captured_at","capture_date","group_name","first_seen_at","time_window")})
+                    "date_source","time_precision","estimated_hour","date_uncertainty","anchor_raw","time_anchor","captured_at","capture_date","group_name","first_seen_at","time_window","date_bounds","date_confidence","time_algorithm")})
     def key(r):
         day = r["message_date"] or r["estimated_date"] or ""
         if r["estimated_hour"] is not None:
@@ -135,6 +135,18 @@ def report(db, data):
     return dict(view="message_times",name=name,total=len(rows),page=page,more=len(rows)>page*30,
                 counts={k:counts[k] for k in ("exact","date_only","estimated","unknown")},
                 items=rows[(page-1)*30:page*30])
+
+
+def apply_confirmation(row, value):
+    # Score the blind prediction, never the value that the reviewer supplied.
+    if row.get("date_source") != "confirmed":
+        row["prediction"] = dict(day=row.get("estimated_date"), hour=row.get("estimated_hour"),
+                                 source=row.get("date_source"))
+    row.update(message_at=value, original_stamp=None, estimated_hour=None, time_window=None)
+    row.pop("date_uncertainty", None)
+    row.pop("date_bounds", None)
+    annotate(row)
+    row.update(date_source="confirmed", date_confidence="confirmed")
 
 
 def corrections(conn):
@@ -244,44 +256,169 @@ def resolve_windows(messages):
             left = i
 
 
-def enrich_overlaps(frames):
-    """Use two adjacent matching bubbles in repeated private viewports, never a clock alone."""
-    from collections import Counter, defaultdict
+def viewport(batch, emitted):
+    """Include non-emitted rows for geometry only. Never expose pixel fingerprints."""
+    from .privacy import redact_text
+    rows = []
+    for b in batch:
+        row = emitted.get(b.slots)
+        if row is None:
+            row = dict(direction=b.direction, summary=redact_text(b.body),
+                       time_basis=b.anchor[1] if b.anchor else None,
+                       time_anchor=b.anchor[0] if b.anchor else None)
+        row.update(_ink=b.ink, _position=b.position)
+        rows.append(row)
+    return rows
+
+
+def finalize(row):
+    for key in ("_position", "_ink", "_arrival", "_clock_tail"):
+        row.pop(key, None)
+    row["time_algorithm"] = "3.3.0"
+    row["date_confidence"] = ("confirmed" if row.get("message_date") else
+        "low" if row.get("date_source") in ("screenshot", "segment_clock") else
+        "estimated" if row.get("estimated_date") else "unknown")
+    row.setdefault("first_seen_at", row.get("captured_at"))
+
+
+def _marked_day(row):
+    if row.get("message_date"):
+        return row["message_date"]
+    if row.get("time_basis") in ("relative", "dated", "inferred_year") and row.get("time_anchor"):
+        return row["time_anchor"][:10]
+    return None
+
+
+def _bounds(rows, at):
+    """Use the complete viewport including repeated bubbles suppressed by Stream."""
+    following = None
+    for row in reversed(rows):
+        row["_next_day"] = following
+        if day := _marked_day(row):
+            following = day
+    previous = None
+    clocks = [r["time_anchor"] for r in rows if r.get("time_basis") == "inferred_day" and r.get("time_anchor")]
+    ordered = all(a <= b for a,b in zip(clocks,clocks[1:]))
+    # A clock at the top of a partial scroll is not a current-day tail.
+    bottom = rows[-1].get("_position") if rows else None
+    reaches_bottom = bottom is not None and bottom[1] <= .50
+    for row in rows:
+        following = row.pop("_next_day")
+        day = _marked_day(row)
+        if day:
+            previous = day
+            continue
+        if not row.get("capture_id") or row.get("estimated_date"):
+            continue
+        if previous or following:
+            ceiling = following or at.date().isoformat()
+            if previous and previous > ceiling:
+                row["date_uncertainty"] = "order_conflict"
+                continue
+            row["date_bounds"] = dict(earliest=previous, latest=ceiling)
+            # In a live WeChat view, a final run of clock-only separators
+            # can follow old messages. Never borrow today for an undated prefix.
+            if previous and previous < ceiling and not following and row.get("time_basis") == "inferred_day":
+                if not ordered:
+                    row["date_uncertainty"] = "order_conflict"
+                elif reaches_bottom:
+                    row["_clock_tail"] = True
+
+
+def _matching_keys(rows):
     from .timeline import normalized
-    votes=defaultdict(set)
-    targets={}
-    previous={}
-    for owner,at,rows in frames:
-        keys=[(r["direction"],normalized(r["summary"])) for r in rows]
-        pairs=list(zip(keys,keys[1:]))
-        freq=Counter(pairs)
-        eligible={key:i for i,key in enumerate(pairs) if freq[key]==1 and
-                  all(d in ("incoming","outgoing") and len(t)>=4 and "[" not in t for d,t in key)
-                  and key[0]!=key[1]}
-        if owner in previous:
-            prev_at,prev_rows,prev_keys=previous[owner]
-            if at.date()==prev_at.date() and 0<=(at-prev_at).total_seconds()<=120:
-                for pair in eligible.keys() & prev_keys.keys():
-                    for offset in (0,1):
-                        left=prev_rows[prev_keys[pair]+offset]
-                        right=rows[eligible[pair]+offset]
-                        for src,dst in ((left,right),(right,left)):
-                            if (dst.get("message_date") or dst.get("estimated_date") or not dst.get("evidence_id")
-                                    or src.get("time_basis") not in ("relative","dated","inferred_year")):
-                                continue
-                            anchor=src.get("time_anchor")
-                            if not anchor or anchor[:10]>dst["capture_date"]:
-                                continue
-                            if dst.get("anchor_raw") and (not dst.get("time_anchor") or
-                                    dst["time_anchor"][11:16]!=anchor[11:16]):
-                                continue
-                            key=(dst["capture_id"],dst["evidence_id"])
-                            targets[key]=dst
-                            votes[key].add(anchor[:10])
-        previous[owner]=(at,rows,eligible)
+    from collections import Counter
+    keys = [(r["direction"], normalized(r["summary"])) for r in rows]
+    pairs = list(zip(keys, keys[1:]))
+    freq = Counter(pairs)
+    return {pair: i for i, pair in enumerate(pairs)
+            if freq[pair] == 1 and pair[0] != pair[1]
+            and all(d in ("incoming", "outgoing") and len(t) >= 4 and "[" not in t for d,t in pair)}
+
+
+def _arrival(previous, current, start, at):
+    """Require anchored stationary neighbours, no scrolling and a new bottom bubble."""
+    if not (2 <= len(previous) < len(current) and 0 < (at-start).total_seconds() <= 20
+            and start.date() == at.date() and start.utcoffset() == at.utcoffset()):
+        return
+    old = _matching_keys(previous)
+    new = _matching_keys(current)
+    if not any(i == len(previous)-2 and new.get(k) == i for k,i in old.items()):
+        return
+    for a,b in zip(previous,current):
+        if (a["direction"] != b["direction"] or a["summary"] != b["summary"]
+                or a.get("time_anchor") != b.get("time_anchor")
+                or not a.get("_position") or not b.get("_position")
+                or max(abs(x-y) for x,y in zip(a["_position"],b["_position"])) > .008
+                or (a.get("_ink") and b.get("_ink") != a["_ink"])):
+            return
+    for row in current[len(previous):]:
+        if (not row.get("_position") or row["_position"][1] >= previous[-1]["_position"][1]
+                or row.get("anchor_raw") or row["direction"] == "unknown"
+                or row.get("message_date") or row.get("estimated_date")):
+            continue
+        row["_arrival"] = dict(start=start.isoformat(), end=at.isoformat())
+
+
+def enrich_overlaps(frames):
+    """Vote across bounded same-chat windows, requiring stronger evidence after a gap."""
+    from collections import defaultdict, deque
+    votes = defaultdict(set)
+    targets = {}
+    history = defaultdict(lambda: deque(maxlen=12))
+    for owner, at, rows in frames:
+        _bounds(rows, at)
+        eligible = _matching_keys(rows)
+        prior = history[owner]
+        if prior:
+            then, old, keys = prior[-1]
+            _arrival(old, rows, then, at)
+            # Scrolling up moves the same two bubbles down in Vision coordinates.
+            # Do not project the capture date onto the newly revealed history.
+            for pair in keys.keys() & eligible.keys():
+                if not 0 <= (at-then).total_seconds() <= 120:
+                    break
+                positions = [(old[keys[pair]+k].get("_position"), rows[eligible[pair]+k].get("_position"))
+                             for k in (0,1)]
+                if all(a and b and a[1]-b[1] > .045 for a,b in positions):
+                    for row in rows:
+                        if not row.get("estimated_date") and not row.get("message_date"):
+                            row["date_uncertainty"] = "history_scroll"
+                    break
+        for prev_at, previous, pairs in prior:
+            elapsed = (at-prev_at).total_seconds()
+            if prev_at.date()!=at.date() or not 0 <= elapsed <= 1800:
+                continue
+            for pair in eligible.keys() & pairs.keys():
+                i,j = pairs[pair],eligible[pair]
+                if elapsed > 120 and not all(
+                        rows[j+k].get("_ink") and rows[j+k]["_ink"] == previous[i+k].get("_ink")
+                        for k in (0,1)):
+                    continue
+                for k in (0,1):
+                    a,b = previous[i+k],rows[j+k]
+                    for src,dst in ((a,b),(b,a)):
+                        day = _marked_day(src)
+                        if not day or not dst.get("evidence_id") or dst.get("message_date") or dst.get("estimated_date"):
+                            continue
+                        if day > dst["capture_date"]:
+                            continue
+                        if dst.get("anchor_raw") and (not dst.get("time_anchor") or not src.get("time_anchor")
+                                or dst["time_anchor"][11:16] != src["time_anchor"][11:16]):
+                            continue
+                        key = (dst["capture_id"],dst["evidence_id"])
+                        targets[key] = dst
+                        votes[key].add(day)
+        prior.append((at,rows,eligible))
     for key,days in votes.items():
-        if len(days)==1:
-            targets[key].update(estimated_date=next(iter(days)),date_source="overlap",time_precision="segment")
+        row = targets[key]
+        bounds = row.get("date_bounds", {})
+        day = min(days)
+        if (len(days) != 1 or (bounds.get("earliest") or "") > day
+                or bounds.get("latest", day) < day or row.get("date_uncertainty")):
+            row["date_uncertainty"] = "overlap_conflict"
+        else:
+            row.update(estimated_date=day,date_source="overlap",time_precision="segment")
 
 
 def estimate_frame(rows, captured_at, *, old_frame=False):
@@ -298,7 +435,13 @@ def estimate_frame(rows, captured_at, *, old_frame=False):
     for row in rows:
         if row.get("message_date") or row.get("message_at") or row.get("estimated_date"):
             continue
-        if old_frame:
+        if row.get("date_uncertainty"):
+            continue
+        if row.get("_arrival") and not old_frame:
+            row.update(estimated_date=today, estimated_hour=captured.hour, date_source="first_seen",
+                       time_precision="hour", time_window=row["_arrival"])
+            continue
+        if old_frame and not row.get("_clock_tail"):
             row["date_uncertainty"] = "mixed_history"
             continue
         raw = row.get("anchor_raw")
@@ -325,7 +468,10 @@ def estimate_frame(rows, captured_at, *, old_frame=False):
                 if captured - approx > timedelta(hours=2):
                     row["date_uncertainty"] = "clock_conflict"
                     continue
-            source = "screenshot_clock"
+            if row.get("_clock_tail") and approx.date().isoformat() < row["date_bounds"]["earliest"]:
+                row["date_uncertainty"] = "clock_conflict"
+                continue
+            source = "segment_clock" if row.get("_clock_tail") else "screenshot_clock"
         else:
             if captured.hour < 2:
                 row["date_uncertainty"] = "midnight"
@@ -340,3 +486,35 @@ def old_viewport(batch, at):
     """Inspect even duplicate bubbles that Stream.delta may discard."""
     return any(b.anchor and b.anchor[1] in ("relative","dated","inferred_year")
                and b.anchor[0][:10] != at.date().isoformat() for b in batch)
+
+
+def audit_sample(cards, args):
+    """Stable, source-stratified review queue. No raw transcript in the queue."""
+    from collections import defaultdict
+    from hashlib import sha256
+    from itertools import zip_longest
+    state = args["state"]
+    if state not in ("unknown", "estimated", "verified", "sample"):
+        raise ValueError("请选择 unknown、estimated、verified 或 sample。")
+    buckets = defaultdict(list)
+    for card in cards:
+        if args.get("name") and args["name"] != card["name"]:
+            continue
+        for e in card["timeline"]:
+            if e.get("group_name") or e["direction"] != "incoming":
+                continue
+            source = e["date_source"]
+            if args.get("source") and args["source"] != source:
+                continue
+            if e["message_date"]:
+                if state != "verified" or source != "confirmed":
+                    continue
+            elif state != "sample" and state != ("estimated" if e["estimated_date"] else "unknown"):
+                continue
+            row = {k:e.get(k) for k in ("evidence_id","capture_date","date_source","estimated_date",
+                "estimated_hour","message_date","date_bounds","date_uncertainty","date_confidence","prediction")}
+            row.update(name=card["name"], reviewable=not card.get("identity_warning") and e["kind"]=="text")
+            buckets[source].append(row)
+    ordered = [sorted(buckets[key], key=lambda r:sha256(r["evidence_id"].encode()).digest())
+               for key in sorted(buckets)]
+    return [row for group in zip_longest(*ordered) for row in group if row]

@@ -124,4 +124,11 @@ capture_friend_cards 开启时（默认开启），自动识别右侧资料区�
 - 当用户要补齐正式档案，按姓名、字段、旧值、新值及来源预览。候选提供 candidate_ref 时使用 preview_crm_changes 的 person_ref、candidate_ref，分类或标签使用 person_ref、suggestion_id、decision=accept。优先原样传递该行 person_ref，不用脱敏后的名称定位。一次最多 30 项，不能重复修改同一字段。明确确认后才用 apply_crm_changes，写后重查；拒绝或过期不要重试写入。用户要求统计、检查或预览时绝不修改档案。
 
 ### 截图时间估算
-优先使用已核实的消息时间、明确发言日期和微信日期标记。实时采集缺少日期且无旧记录冲突时，用截图时间戳推算至小时。date_source 为 screenshot_clock 表示微信时分搭配截图日期，screenshot 表示仅用截图小时。显示 estimated_date、estimated_hour，标为估算，原始 captured_at 保留。跨午夜两小时内能明确匹配前晚的时分按前日估算；无法判定就保留未知。手动导入和回看旧记录不按今天补日期。coverage.screenshot_estimated 是估算总数的子集，dated_percent 表示含估算的日期覆盖率，不能称为准确率。不得用截图推算时间确认承诺截止日。
+优先使用已核实的消息时间、明确发言日期和微信日期标记。实时采集缺少日期时，先核对是否在翻阅历史。按返回的日期来源解释估算。date_source 为 screenshot_clock 表示微信时分搭配截图日期，screenshot 表示仅用截图小时。显示 estimated_date、estimated_hour，标为估算，原始 captured_at 保留。跨午夜两小时内能明确匹配前晚的时分按前日估算；无法判定就保留未知。手动导入和回看旧记录不按今天补日期。coverage.screenshot_estimated 是估算总数的子集，dated_percent 表示含估算的日期覆盖率，不能称为准确率。不得用截图推算时间确认承诺截止日。
+
+## V3.3.0 发言日期与采集核验
+
+- 用户询问历史补全、时间识别率或抽查时，用本专家运行入口调用 secretary，传 {"view":"time_audit"}。此视图每次从可见原始证据重算，不落库。只报告私聊来信汇总，群聊另查。coverage.sources 按来源分列，screenshot_estimated 包含首次出现和末段时分。range_only 属于 unknown，不能加进日期覆盖。verified_samples 为人工对照条数，未对照时不报告准确率。within_hour_percent 仅基于有时分的人工对照。
+- 按需传 state 为 unknown、estimated、sample 或 verified，每页 20 条，page 从 1 开始。sample 按来源轮流抽取，支持 name 或 source 筛选。不要默认披露姓名或原文。date_bounds.latest 只表示日期上限，segment_clock 是混合历史末段的低置信度估算，first_seen 是连续画面观测区间。不得用于确认逾期或推断真实发送时刻。
+- 用户提供日期并核实联系人和消息后，对 reviewable 为真的项目逐条使用 preview_workspace，items 中每项形如 {"kind":"time","name":"联系人","evidence_id":"来自查询","value":"YYYY-MM-DD"}。先预览再经用户确认 apply_workspace，保留批次供 undo。不能用系统推算结果自行确认，也不能依截图覆盖已确认日期。
+- 排查漏采时看 watch_status 的 capture_quality。ocr_skipped 是未识别帧数，empty_streak 是连续空读次数，不能将它们当作丢失的消息数量。工作台只读。

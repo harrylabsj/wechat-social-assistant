@@ -26,7 +26,7 @@ def snapshot(db,now=None):
 def query(db,args,*,now=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id"},"resources":{"query"},
+    allowed={"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id"},"resources":{"query"},
              "matches":set(),"network":{"start","end"},"report":{"period","day"},"draft":{"name","scene","topic"},
              "brief":set(),"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
@@ -48,6 +48,14 @@ def query(db,args,*,now=None):
                     open_tasks=sum(t["status"]=="open" and not t.get("group_name") for c in cards for t in c["tasks"]))
     def output(rows,**more):
         return dict(view=view,page=page,total=len(rows),items=rows[(page-1)*20:page*20],more=len(rows)>page*20,**more)
+    if view=="time_audit":
+        from .speech_time import audit_sample
+        coverage=insights.quality(cards,clock.date())["coverage"]
+        if args.get("state","summary")=="summary":
+            if set(args)-{"view","state","page"}:
+                raise ValueError("汇总不支持联系人或来源过滤，请使用抽样。")
+            return dict(view=view,coverage=coverage,algorithm="3.3.0")
+        return output(audit_sample(cards,args),coverage=coverage,algorithm="3.3.0")
     if view=="quality":
         result=insights.quality(cards,clock.date())
         rows=result.pop("items")
