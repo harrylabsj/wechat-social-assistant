@@ -13,7 +13,7 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 
 以下关于前台、进程启动和实际截屏的说明适用于 macOS 与 Windows。
 
-采集范围包括一对一私聊、群聊中已存在本地数据库的联系人（朋友）发言，以及朋友资料页（含微信号）。顶部标题含括号人数的窗口为群聊：群聊本身不建联系人、陌生群成员发言跳过，仅采集本地已有联系人在群内的发言并标记来源群聊名称（`group_name`），展示这些对话时也需注明来自哪个群聊。系统页、未知页均跳过，不读左栏。截图时间不等于发言时间，误识别时请提醒用户核对。
+采集服务启动后，默认采集一对一私聊、群聊中已知好友发言和朋友资料页（含电话、微信号及头像）。capture_group_friends 和 capture_friend_cards 默认均开启，可通过 watch_config 分别关闭。启动前用 watch_status 核对并说明实际范围，保留用户已关闭的设置。顶部标题含括号人数的窗口为群聊：群聊本身不建联系人、陌生群成员发言跳过，仅采集本地已有联系人在群内的发言并标记来源群聊名称（`group_name`），展示这些对话时也需注明来自哪个群聊。系统页、未知页均跳过，不读左栏。截图时间不等于发言时间，误识别时请提醒用户核对。
 
 “过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查文字入库次数用 recent_captures，截图次数查 watch_status.saved_frames。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
 
@@ -28,7 +28,9 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 
 ### 采集诊断
 
-用 watch_status 查看 last_result、last_filter_reason 与 last_filter_at。background_app（微信不在前台）、screen_locked（系统锁屏）、no_visible_window（微信在前台但无可见窗口，窗口恢复后自动继续）与 window_switched（采集期间窗口切换）均属于正常跳过，不计入 errors。group 表示群聊窗口中当前画面无本地已知好友发言（若有已知好友发言会自动采集并标记来源群聊），system 表示系统界面。empty_header（未定位右侧会话区或标题为空）、missing_divider、missing_title、weak_title、missing_search、ambiguous_title、ambiguous_marker、no_wide_match、conflicting_title 为标题证据不足，empty_body 为正文识别为空。证据不足会在下一个采集周期重试。真实异常会记录 last_error_stage、last_error_reason、last_error_at、consecutive_errors、backoff_until 与恢复时间 recovered_at，并对连续真实异常自动退避重试。原因仅对应最后一次过滤，结合时间报告。unchanged 仅表示画面相同，不能当成已入库。不得推测缺少权限、关闭群聊过滤或直接读取原图。
+先读 watch_status 的 diagnosis.summary 和 code。区分服务是否运行、最近一次处理结果和真正写入。last_text_insert_at、last_text_source 和 last_card_write_at 指本次服务的最近新增文字及资料卡写入，不是发言时间。private_inserted 统计新增私聊采集记录，group_inserted 统计新增好友群发言，分别用 private_duplicates 和 group_duplicates 查看重复记录。saved_frames 是留图次数。error_unconfirmed 表示上次异常后尚未确认恢复，结合 diagnosis.unresolved_stages 中尚待核实的阶段和时间说明，不能仅因已保存截图就宣称 OCR 恢复。
+
+用 watch_status 查看 last_result、last_filter_reason 与 last_filter_at。background_app（微信不在前台）、screen_locked（系统锁屏）、no_visible_window（微信在前台但无可见窗口，窗口恢复后自动继续）与 window_switched（采集期间窗口切换）均属于正常跳过，不计入 errors。group 表示群聊未产生可入库的好友发言，需核对开关与好友匹配情况，system 表示系统界面。empty_header（未定位右侧会话区或标题为空）、missing_divider、missing_title、weak_title、missing_search、ambiguous_title、ambiguous_marker、no_wide_match、conflicting_title 为标题证据不足，empty_body 为正文识别为空。证据不足会在下一个采集周期重试。真实异常会记录 last_error_stage、last_error_reason、last_error_at、consecutive_errors、backoff_until 与恢复时间 recovered_at，并对连续真实异常自动退避重试。原因仅对应最后一次过滤，结合时间报告。unchanged 仅表示画面相同，不能当成已入库。不得推测缺少权限、关闭群聊过滤或直接读取原图。
 
 ### 完整窗口定时存档
 

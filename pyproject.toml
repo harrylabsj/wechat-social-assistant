@@ -1,6 +1,6 @@
 [project]
 name = "wechat-social-assistant"
-version = "2.2.9"
+version = "3.0.0"
 description = "Local-first WeChat relationship memory assistant."
 readme = "README.md"
 license = "Apache-2.0"

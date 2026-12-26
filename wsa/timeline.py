@@ -23,10 +23,12 @@ def normalized(text):
     return "".join(unicodedata.normalize("NFKC", text).split()).casefold()
 
 
-CLOCK = re.compile(
-    r"(?:(?P<relative>今天|昨天|前天|(?:星期|周)[一二三四五六日天])|"
-    r"(?:(?P<year>\d{4})[年./-])?(?P<month>\d{1,2})[月./-](?P<day>\d{1,2})日?)?"
-    r"(?P<period>上午|下午|晚上|中午|凌晨)?(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?")
+_DAY = (r"(?P<relative>今天|昨天|前天|(?:星期|周)[一二三四五六日天])|"
+        r"(?:(?P<year>\d{4})[年./-])?(?P<month>\d{1,2})[月./-](?P<day>\d{1,2})日?(?:(?:星期|周)[一二三四五六日天])?")
+_CLOCK = r"(?P<period>上午|下午|晚上|中午|凌晨)?(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?"
+# Standalone date labels require a full year or a Chinese month/day marker.
+CLOCK = re.compile(r"(?:(?:" + _DAY + r")?" + _CLOCK + r")|"
+                   r"(?P<day_only>(?:\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?|\d{1,2}月\d{1,2}日))")
 
 
 def separator(text, at):
@@ -34,17 +36,26 @@ def separator(text, at):
     m = CLOCK.fullmatch(normalized(text))
     if not m:
         return None
+    if m["day_only"]:
+        parsed = separator(m["day_only"]+" 00:00", at)
+        return (parsed[0][:10],parsed[1]) if parsed else None
     hour, minute, second = int(m["h"]), int(m["m"]), int(m["s"] or 0)
     if m["period"]:
         if not 1 <= hour <= 12:
             return None
-        hour = hour % 12 + (12 if m["period"] in ("下午", "晚上", "中午") else 0)
+        if m["period"] == "中午":
+            hour = hour if hour >= 11 else hour + 12
+        else:
+            hour = hour % 12 + (12 if m["period"] in ("下午", "晚上") else 0)
     try:
         t = at.replace(hour=hour, minute=minute, second=second, microsecond=0)
         if m["month"]:
             t = t.replace(year=int(m["year"] or at.year), month=int(m["month"]), day=int(m["day"]))
             if not m["year"] and t > at:
                 t = t.replace(year=t.year - 1)
+            weekday = re.search(r"(?:星期|周)([一二三四五六日天])",normalized(text))
+            if weekday and t.weekday() != "一二三四五六日".index(weekday[1].replace("天","日")):
+                return None
             kind = "dated" if m["year"] else "inferred_year"
         elif m["relative"]:
             day = m["relative"]
@@ -430,7 +441,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                     if mk is not None:
                         cur_mark, cur_raw = mk, obj.text.strip()
                     else:
-                        cur_raw = obj.text.strip()
+                        cur_mark, cur_raw = None, obj.text.strip()
                 else:
                     clock_assign[obj] = (cur_mark, cur_raw)
             px_out = []
@@ -995,9 +1006,10 @@ def reconstruct(conn, since=None, until=None, watch_only=False):
         for msg in stream.delta(owner, at, batch):
             if is_file_bubble_body(msg.body, getattr(msg, "kind", "text")):
                 continue
-            yield dict(capture_id=cid, captured_at=at.isoformat(), name=name, direction=msg.direction,
+            from .speech_time import annotate
+            yield annotate(dict(capture_id=cid, captured_at=at.isoformat(), name=name, direction=msg.direction,
                        speaker=msg.speaker, message_at=None, time_anchor=msg.anchor[0] if msg.anchor else None,
-                       time_basis=msg.anchor[1] if msg.anchor else "unknown", body=msg.body, inferred=True)
+                       time_basis=msg.anchor[1] if msg.anchor else "unknown", anchor_raw=msg.anchor_raw, body=msg.body, inferred=True))
 
 
 def recent(db, data):
@@ -1044,6 +1056,13 @@ def recent(db, data):
                     body=body, time_anchor=msg_at, message_at=msg_at,
                     group_name=group_map[cid], inferred=False,
                 ))
+    from .speech_time import annotate, group_mark
+    for r in rows:
+        if r.get("group_name") and not r.get("message_at"):
+            anchor, marker = group_mark(r.get("body"), r["captured_at"])
+            if anchor:
+                r.update(time_anchor=anchor[0],time_basis=anchor[1],anchor_raw=marker)
+        annotate(r)
     result = dict(start=start.isoformat(), end=end.isoformat(), total=len(rows),
                   unknown_time=sum(not r["time_anchor"] for r in rows))
     if not summary:

@@ -1,0 +1,105 @@
+"""WorkBuddy social secretary. All queries here are read-only."""
+from contextlib import closing
+from datetime import date, datetime
+from pathlib import Path
+import sqlite3
+
+from . import governance, insights, maintenance, opportunities
+from .contact_directory import read_directory
+
+
+def snapshot(db,now=None):
+    clock=now or datetime.now().astimezone()
+    path=Path(db).resolve()
+    directory=read_directory(path,maintenance_at=clock,full=True)
+    cards=directory["crm"]["contacts"]
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as conn:
+        conn.execute("pragma query_only=on")
+        conn.execute("begin")
+        history=governance.ledger(conn)
+        visible={t["task_id"] for c in cards for t in c["tasks"] if not t.get("group_name")}
+        events=[(tid,at) for tid,at in conn.execute("select task_id,created_at from commitment_events where action='complete'")
+                if tid in visible]
+    return cards,history,events
+
+
+def query(db,args,*,now=None):
+    clock=now or datetime.now().astimezone()
+    view=args.get("view","brief")
+    allowed={"quality":{"kind"},"opportunities":{"stage","name","id"},"resources":{"query"},
+             "matches":set(),"network":{"start","end"},"report":{"period","day"},"draft":{"name","scene","topic"},
+             "brief":set(),"history":set()}
+    if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
+        raise ValueError("不支持的秘书视图或参数。")
+    page=args.get("page",1)
+    if type(page) is not int or not 1<=page<=100000 or any(
+            not isinstance(v,str) or not v.strip() or len(v)>120 for k,v in args.items() if k!="page"):
+        raise ValueError("请核对页码和查询条件。")
+    cards,history,events=snapshot(db,clock)
+    def output(rows,**more):
+        return dict(view=view,page=page,total=len(rows),items=rows[(page-1)*20:page*20],more=len(rows)>page*20,**more)
+    if view=="quality":
+        result=insights.quality(cards,clock.date())
+        rows=result.pop("items")
+        if "kind" in args:
+            rows=[r for r in rows if r["kind"]==args["kind"]]
+        return output(rows,**result)
+    if view=="history":
+        from . import direct
+        titles={title:c["name"] for c in cards for title in c.get("source_chats",[])}
+        with closing(sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True)) as conn:
+            conn.execute("pragma query_only=on")
+            owners={cid:titles[title] for cid,_,title in direct.visible(conn) if title in titles}
+        return output(sorted([dict(batch=v["batch"],name=owners[cid],kind=kind,at=v["at"],target=ref)
+                              for (cid,ref,kind),v in history.items() if cid in owners],key=lambda r:r["at"],reverse=True))
+    if view=="draft":
+        card=next((c for c in cards if c["name"]==args.get("name")),None)
+        if not card:
+            raise ValueError("请核对联系人全名。")
+        return insights.draft(card,history,args.get("scene","回复"),args.get("topic",""))
+    if view=="network":
+        graph=insights.graph(cards)
+        if "start" in args or "end" in args:
+            return dict(view=view,path=insights.route(graph,args.get("start"),args.get("end")))
+        return output(graph["edges"],nodes=graph["nodes"][:30],industries=graph["industries"],circles=graph["circles"][:15])
+    opps=opportunities.discover(cards,history)
+    if view=="opportunities":
+        if args.get("stage") and args["stage"] not in governance.STAGES:
+            raise ValueError("阶段无效。")
+        return output([o for o in opps if all(o[k]==v for k,v in args.items() if k in ("name","id","stage"))])
+    pool=opportunities.resources(cards)
+    if view=="resources":
+        return output(opportunities.match(pool,args["query"]) if args.get("query") else pool)
+    if view=="report":
+        day=date.fromisoformat(args["day"]) if args.get("day") else clock.date()
+        if day>clock.date() or day.year<1901:
+            raise ValueError("日期超出可查询范围。")
+        return insights.report(cards,opps,events,args.get("period","week"),day)
+    matches=opportunities.pairings(opps,pool)
+    if view=="matches":
+        return output(matches)
+    digest=maintenance.daily_followup_digest(db,now=clock)
+    picks=[]
+    used=set()
+    eligible={c["name"] for c in cards if opportunities.eligible(c)}
+    def pick(kind,name,text,**kw):
+        if name in eligible and name not in used and len(picks)<5:
+            used.add(name)
+            picks.append(dict(kind=kind,name=name,text=text,**kw))
+    for r in digest["fulfillment_reviews"]:
+        pick("核实履约",r["name"],r["hint"]["label"],task_id=r["task_id"])
+    for r in digest["top_actions"]:
+        pick("跟进",r["name"],r["why_now"],task_id=r.get("task_id"))
+    active=[o for o in opps if o["active"]]
+    for r in active:
+        if r["name"] not in used and (not r["due"] or r["due"]<=clock.date().isoformat()):
+            pick("核对机会",r["name"],r["next_step"],opportunity=r["id"])
+            break
+    for r in digest["maintenance_picks"]:
+        pick("维护",r["name"],r["reason"],draft=r["draft"])
+    for r in digest["maintenance_checks"]:
+        pick("核实日期",r["name"],r["reason"])
+    return dict(view=view,generated_at=clock.isoformat(),actions=picks,opportunities=len(active),
+                matches=len(matches),pairing=matches[0] if matches else None,
+                pending_review=sum(t["status"]=="candidate" for c in cards for t in c["tasks"]),
+                sent=False)

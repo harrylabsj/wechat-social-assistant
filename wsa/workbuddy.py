@@ -13,7 +13,7 @@ from .library import Library
 from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
-OPERATIONS = (*SHARED, "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
+OPERATIONS = (*SHARED, "secretary", "preview_workspace", "apply_workspace", "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
              "set_contact_visibility", "list_hidden_contacts", "link_contacts", "list_contact_links",
              "daily_followup_digest", "maintenance_due",
              "list_crm_suggestions", "preview_crm_changes", "apply_crm_changes", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
@@ -73,21 +73,26 @@ def _search(db, operation, payload):
                     return
                 body = redact_text(body)
                 pos = max(0,body.casefold().find(query.strip().casefold())-42)
-                hit = dict(item, excerpt=body[pos:pos+180])
+                from .speech_time import annotate, group_mark
+                if gname and not item.get("message_at"):
+                    anchor, marker = group_mark(body,item["captured_at"])
+                    if anchor:
+                        item.update(time_anchor=anchor[0],time_basis=anchor[1],anchor_raw=marker)
+                hit = annotate(dict(item, excerpt=body[pos:pos+180]))
                 if gname:
                     hit["group_name"] = gname
                 hits.append(hit)
 
             zone = "消息" if operation=="search_messages" else "正文"
             seen_group_cids = set()
-            for cid,stamp,name,body,speaker,when in conn.execute("""
-                    select c.id,c.captured_at,a.title,d.body,d.speaker,d.message_at
+            for cid,stamp,name,body,speaker,when,original in conn.execute("""
+                    select c.id,c.captured_at,a.title,d.body,d.speaker,d.message_at,d.stamp
                     from library_documents d join captures c on c.id=d.capture_id
                     join allowed a on a.cid=c.id where d.zone=?
                     and not exists(select 1 from library_dirty where capture_id=c.id)""", (zone,)):
                 seen_group_cids.add(cid)
                 add(dict(capture_id=cid,captured_at=stamp,name=name,body=body,
-                         speaker=speaker,message_at=when,inferred=False))
+                         speaker=speaker,message_at=when,original_stamp=original,inferred=False))
             if zone == "消息":
                 for item in timeline.reconstruct(conn):
                     add(item)
@@ -215,22 +220,45 @@ def _dispatch(db, operation, args):
     if {"db_path","db","agent","agent_id","requester","url","command","path","session_scope"}.intersection(data):
         raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
     direct.guard(db, operation, data)
+    if operation == "secretary":
+        from . import secretary
+        return redact_payload(secretary.query(db,data))
+    if operation in ("preview_workspace","apply_workspace"):
+        from . import governance
+        if operation=="apply_workspace":
+            _confirm(data,governance.CONFIRM)
+        return redact_payload(governance.review(db,data,apply=operation=="apply_workspace"))
+    if operation in ("prepare_followup", "review_draft") and isinstance(data.get("name"),str) and db.is_file():
+        from .contact_directory import read_directory
+        card = read_directory(db, name=data["name"])["contact"]
+        if card and any(t["status"] == "open" and (
+                t.get("group_name") or t.get("review_warning") or
+                (t.get("lifecycle_hint") or {}).get("action") in
+                ("suggest_complete","suggest_cancel","suggest_reschedule","suggest_recheck"))
+                for t in card["tasks"]):
+            raise ValueError("有待核对的履约线索或群聊事项，请先核实再生成跟进草稿。")
     if operation in ("preview_friend_card", "import_friend_card", "list_friend_cards", "get_friend_card", "update_friend_card"):
-        from . import friend_card
+        from . import friend_card, crm_review
+        card_scope = "friend-card:" + SESSION_SCOPE.get()
         if operation == "preview_friend_card":
             if set(data) != {"image_file"}:
                 raise ValueError("资料卡预览只接受 image_file。")
             result = friend_card.parse_friend_profile_image(data["image_file"])
+            digest = friend_card.preview_digest(db, result)
+            result["preview_ref"], result["expires_at"] = crm_review._encode(db, card_scope, {"items": [digest]})
             image_sha = result.pop("_image_sha256", None)
             fname = result.pop("_image_name", "")
             result.pop("_avatar_geom", None)
             result["source_image_name"] = fname
             result["image_sha256"] = image_sha
         elif operation == "import_friend_card":
-            if set(data) != {"image_file", "confirmed", "confirmation_text"}:
+            if set(data) != {"image_file", "preview_ref", "confirmed", "confirmation_text"}:
                 raise ValueError("资料卡导入参数不正确。")
             _confirm(data, friend_card.IMPORT_CONFIRM)
-            result = friend_card.import_friend_card(db, image_file=data["image_file"], confirmed=True, confirmation_text=friend_card.IMPORT_CONFIRM)
+            review = crm_review._decode_token(db, card_scope, data["preview_ref"])
+            result = friend_card.import_friend_card(
+                db, image_file=data["image_file"], expected_digest=review["items"][0],
+                confirmed=True, confirmation_text=friend_card.IMPORT_CONFIRM)
         elif operation == "list_friend_cards":
             allowed_keys = {"query", "region", "tag", "page", "page_size"}
             if set(data) - allowed_keys:
@@ -241,6 +269,8 @@ def _dispatch(db, operation, args):
                             "confirmed", "confirmation_text"}
             if set(data) - allowed_keys or not {"card_id", "patch", "confirmed", "confirmation_text"} <= set(data):
                 raise ValueError("资料卡更新参数不正确。")
+            if not data.get("expected_updated_at"):
+                raise ValueError("请先读取资料卡并提供 source.updated_at。")
             _confirm(data, friend_card.UPDATE_CONFIRM)
             result = friend_card.update_friend_card(
                 db, card_id=data["card_id"], patch=data["patch"],
@@ -318,8 +348,24 @@ def _dispatch(db, operation, args):
     elif operation=="feedback":
         from .feedback import record_feedback
         _confirm(data,"record local feedback")
-        if set(data)-{"person_name","action","until_at"} or not all(isinstance(data.get(k),str) for k in ("person_name","action")):
+        if data.get("action") in ("confirm_message_time","clear_message_time"):
+            from .speech_time import correct
+            return correct(db,data)
+        if set(data)-{"person_name","action","until_at","contacted_on"} or not all(isinstance(data.get(k),str) for k in ("person_name","action")):
             raise ValueError("联系人反馈参数无效。")
+        if data["action"]=="contacted":
+            from datetime import date
+            day=data.pop("contacted_on",None)
+            if not isinstance(day,str) or len(day)!=10 or date.fromisoformat(day).isoformat()!=day or date.fromisoformat(day)>date.today():
+                raise ValueError("请确认不晚于今天的联系日期 YYYY-MM-DD。")
+            data["note"]=day
+        if "contacted_on" in data or ("until_at" in data and data["action"]!="snooze"):
+            raise ValueError("日期参数与当前反馈不匹配。")
+        if data["action"] in ("contacted","clear_contacted"):
+            from .contact_directory import read_directory
+            visible = read_directory(db,name=data["person_name"])["contact"]
+            if not visible or (data["action"]=="contacted" and (visible["identity_warning"] or visible["alias_candidates"])):
+                raise ValueError("请先核对联系人身份。")
         entry=record_feedback(db,**data)
         return {"id":entry.id,"action":entry.action,"until_at":entry.until_at}
     else:
@@ -328,6 +374,19 @@ def _dispatch(db, operation, args):
         if operation=="update_handoff" and data.get("assignee")==WRITER:
             raise ValueError("本机撰稿请使用 review_draft。")
         result=service.call(operation,data)
+        if operation == "list_commitments" and result.get("items"):
+            from .contact_directory import read_directory
+            tasks = {t["task_id"]: t for t in read_directory(db)["crm"]["tasks"]}
+            for item in result["items"]:
+                task = tasks.get(item["id"])
+                if task:
+                    for field in ("commitment_kind", "commitment_label", "suggested_actor", "due_basis",
+                                  "lifecycle_hint", "group_name", "review_warning"):
+                        if field in task:
+                            item[field] = task[field]
+                    if task.get("group_name") or task.get("review_warning") or (
+                            task.get("lifecycle_hint") and task["lifecycle_hint"]["action"] != "suggest_complete"):
+                        item["hint"] = None
         if operation in watch_service.TOOLS:
             for key in ("database","captures_dir","pid","brief_at"):
                 result.pop(key,None)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
@@ -75,6 +76,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         from wsa.contact_directory import read_directory
+        from wsa import care
         srv = self.server
         host = f"127.0.0.1:{srv.server_port}"
         if self.headers.get_all("Host") != [host] or self.headers.get("Origin", "http://"+host) != "http://"+host:
@@ -102,14 +104,29 @@ class Handler(BaseHTTPRequestHandler):
             wal_path = Path(str(db_path) + "-wal")
             st_db = db_path.stat()
             st_wal = wal_path.stat() if wal_path.is_file() else None
-            db_sig = (st_db.st_mtime_ns, st_db.st_size, st_wal.st_mtime_ns if st_wal else 0, st_wal.st_size if st_wal else 0)
-            if self.path == "/directory":
+            clock = datetime.now().astimezone()
+            db_sig = (int(clock.timestamp() // 60), st_db.st_mtime_ns, st_db.st_size, st_wal.st_mtime_ns if st_wal else 0, st_wal.st_size if st_wal else 0)
+            if self.path == "/insights":
+                from urllib.parse import unquote
+                from wsa import secretary
+                from wsa.privacy import redact_payload
+                raw = self.headers.get("X-WSA-Query", "")
+                if len(raw)>4096:
+                    return self.send(400,{"error":"查询条件太长。"})
+                try:
+                    args=json.loads(unquote(raw))
+                    if not isinstance(args,dict):
+                        raise ValueError("请核对查询条件。")
+                    result=redact_payload(secretary.query(srv.db,args,now=clock))
+                except ValueError as err:
+                    return self.send(400,{"error":str(err)[:120]})
+            elif self.path == "/directory":
                 with srv.lock:
                     cached = srv.dir_cache if srv.dir_cache and srv.dir_cache[0] == db_sig else None
                 if cached is not None:
                     result = cached[1]
                 else:
-                    data = read_directory(srv.db)
+                    data = read_directory(srv.db, maintenance_at=clock)
                     crm = data["crm"]
                     # The landing page has no private transcript, note or evidence payload.
                     with srv.lock:
@@ -119,10 +136,19 @@ class Handler(BaseHTTPRequestHandler):
                             ref = existing.get(card["name"]) or secrets.token_hex(12)
                             names[ref] = card["name"]
                             card["ref"] = ref
-                            for field in ("timeline","notes","tasks","next_action","context","next_followup"):
+                            plan = card["maintenance"]
+                            card["maintenance"] = care.public(plan)
+                            stamp = plan.get("last_contact_at")
+                            if stamp:
+                                card["maintenance"]["last_day"] = stamp[:10]
+                                card["maintenance"]["estimated"] = plan["time_is_estimated"]
+                            for field in ("timeline","notes","tasks","next_action","context","next_followup","profile_candidates","alias_candidates","portrait"):
                                 card.pop(field,None)
                         for task in crm["tasks"]:
                             task.pop("evidence",None)
+                            if task.get("lifecycle_hint"):
+                                task["lifecycle_hint"] = {k: task["lifecycle_hint"][k] for k in
+                                                          ("action", "label", "proposed_due")}
                         srv.names = names
                         result = dict(crm=crm, generated_at=data["generated_at"],
                                       capabilities=data.get("capabilities", []), state="ready" if (crm["contacts"] or crm.get("friend_cards")) else "no_data")
@@ -138,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                 if cached_p and cached_p[0] == db_sig:
                     result = cached_p[1]
                 else:
-                    result = read_directory(srv.db, name=person_name)
+                    result = read_directory(srv.db, name=person_name, portrait_provider="rules", maintenance_at=clock)
                     if not result.get("contact"):
                         return self.send(404, {"code": "no_match", "error": "该联系人当前不可访问。"})
                     with srv.lock:

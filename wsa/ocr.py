@@ -716,7 +716,7 @@ def ocr_group_window(image_path: Path | str) -> tuple[str, float, tuple[OCRObser
     from dataclasses import replace
     from . import group_friends
 
-    binary = _macos_ocr_binary()
+    binary = ensure_ocr_helper()
 
     def scan(*args):
         result = _run([str(binary), str(image_path), *args], timeout=OCR_TIMEOUT_SECONDS)

@@ -92,7 +92,7 @@ def suggest_contact(card: dict, fields: dict, tags: list[str], *,
     out = []
     seen = set()
     events = [e for e in card.get("timeline", [])
-              if e.get("kind", "text") in ("text", "quote") and e.get("extractable", True)
+              if not e.get("group_name") and e.get("kind", "text") in ("text", "quote") and e.get("extractable", True)
               and (e.get("summary") or "").strip()]
 
     def emit(field, value, matched_events, reason, score, *, conflicts=None):
@@ -282,7 +282,7 @@ def directory_suggestions(db, *, name=None, conn=None, cards=None, provider=None
             if prov in ("ollama",):
                 from . import local_extract
                 text_evs = [e for e in card.get("timeline", [])
-                            if e.get("kind", "text") in ("text", "quote") and e.get("extractable", True)][:10]
+                            if not e.get("group_name") and e.get("kind", "text") in ("text", "quote") and e.get("extractable", True)][:10]
                 contexts = [{"evidence_id": e.get("evidence_id"), "text": e.get("summary", "")} for e in text_evs]
                 mres = local_extract.classify_profile(contexts, provider=prov)
                 by_eid = {e.get("evidence_id"): e for e in text_evs}

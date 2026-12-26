@@ -30,6 +30,92 @@ class ServiceTests(unittest.TestCase):
     def call(self, name, **opts):
         return service.control(self.db, name, approval(name, **opts))
 
+    def test_capture_scopes_default_on_and_persist_independently(self):
+        def scopes():
+            state = service.status(self.db)
+            return state["capture_group_friends"], state["capture_friend_cards"]
+
+        self.assertEqual(scopes(), (True, True))
+        self.call("watch_config", capture_group_friends=False)
+        self.assertEqual(scopes(), (False, True))
+        self.call("watch_config", capture_friend_cards=False)
+        self.assertEqual(scopes(), (False, False))
+        self.call("watch_config", capture_group_friends=True)
+        self.assertEqual(scopes(), (True, False))
+        self.call("watch_config", capture_friend_cards=True)
+        self.assertEqual(scopes(), (True, True))
+
+    def test_status_distinguishes_writes_duplicates_and_saved_frames(self):
+        self.db.parent.mkdir()
+        info = dict(session="synthetic", inserted=0, duplicates=0, filtered=0, saved_frames=8, ocr_pending=1)
+        log = Mock()
+        with patch.object(service, "_live", return_value=info):
+            def diagnosis():
+                return service.status(self.db)["diagnosis"]
+
+            self.assertEqual(diagnosis()["code"], "ocr_pending")
+            self.assertIsNone(diagnosis()["last_text_insert_at"])
+            info["ocr_pending"] = 0
+            for event in ("inserted", "group:3:2", "duplicates", "group:0:1", "card_created", "card_updated"):
+                service._report(self.db, info, log, event)
+            before = diagnosis()
+            self.assertEqual(before["last_text_source"], "group")
+            self.assertEqual((before["private_inserted"], before["private_duplicates"]), (1, 1))
+            self.assertEqual((before["group_inserted"], before["group_duplicates"]), (3, 3))
+            self.assertEqual((info["inserted"], info["duplicates"]), (2, 2))
+            with patch.object(service, "now_iso", return_value="later"):
+                service._report(self.db, info, log, "card_unchanged")
+                service._report(self.db, info, log, "filtered:background_app")
+            after = diagnosis()
+            self.assertEqual(after["code"], "background_app")
+            self.assertEqual(after["last_event_at"], "later")
+            for key in ("last_text_insert_at", "last_card_write_at"):
+                self.assertTrue(before[key])
+                self.assertEqual(after[key], before[key])
+
+    def test_group_ocr_error_requires_group_evidence_before_recovery(self):
+        self.db.parent.mkdir()
+        info = dict(errors=0, inserted=0, duplicates=0, filtered=0)
+        log = Mock()
+        with patch.object(service, "_allowed", return_value=True), \
+             patch("wsa.group_friends.load_known_friends", return_value={"张三": "张三"}), \
+             patch("wsa.ocr.ocr_group_window", side_effect=service.CaptureError("private detail")):
+            with self.assertRaises(service.CaptureError) as error:
+                service._try_ingest_group_friends(self.db, "test", {}, self.root / "frame.png")
+        service._record_error(self.db, info, log, error.exception, stage="ocr")
+        self.assertEqual(info["last_error_stage"], "group_ocr")
+        service._mark_recovered(self.db, info, log, "saved")
+        for event in ("filtered:background_app", "filtered:group", "inserted", "card_created"):
+            service._report(self.db, info, log, event)
+            self.assertEqual(service._diagnosis("running", info)["code"], "error_unconfirmed")
+        self.assertEqual(service._diagnosis("paused", info)["code"], "paused")
+        self.assertNotIn("recovered_at", info)
+        service._record_error(self.db, info, log, service.ScreenPermissionError("private detail"), stage="capture")
+        service._mark_recovered(self.db, info, log, "saved")
+        self.assertEqual(list(service._diagnosis("running", info)["unresolved_stages"]), ["group_ocr"])
+        service._report(self.db, info, log, "group:0:1")
+        self.assertTrue(info["recovered_at"])
+        self.assertEqual(service._diagnosis("running", info)["code"], "duplicates")
+        self.assertNotIn("private detail", str(info) + str(log.call_args_list))
+
+    def test_card_failure_is_not_cleared_by_saved_frame_or_private_chat(self):
+        self.db.parent.mkdir()
+        log = Mock()
+        info = dict(errors=0, inserted=0)
+        with patch.object(service, "_allowed", return_value=True), \
+             patch("wsa.friend_card.import_friend_card", side_effect=service.CaptureError("private detail")):
+            with self.assertRaises(service.CaptureError) as error:
+                service._try_ingest_friend_card(self.db, "test", {}, self.root / "frame.png")
+        service._record_error(self.db, info, log, error.exception, stage="ocr")
+        self.assertEqual(info["last_error_stage"], "card_ocr")
+        service._mark_recovered(self.db, info, log, "saved")
+        service._report(self.db, info, log, "inserted")
+        self.assertEqual(info["consecutive_errors"], 0)
+        self.assertEqual(service._diagnosis("running", info)["code"], "error_unconfirmed")
+        service._report(self.db, info, log, "card_unchanged")
+        self.assertEqual(info["consecutive_errors"], 0)
+        self.assertIsNone(service._diagnosis("running", info)["last_card_write_at"])
+
     def test_default_interval_and_explicit_overrides(self):
         self.assertEqual(service.status(self.db)["interval_seconds"], 10)
         save_watch_interval(self.db, 60)
@@ -328,13 +414,14 @@ sys.exit(cli.main())
         ocr.side_effect = skip_missing_divider
         with patch("wsa.friend_card.import_friend_card", return_value={"created": True, "updated": False}) as imp:
             result, key = service._frame(self.db, "test", policy, None)
-            self.assertEqual(result, "inserted")
+            self.assertEqual(result, "card_created")
             self.assertIsNotNone(key)
             imp.assert_called_once()
+            self.assertIsInstance(imp.call_args.kwargs["image_file"], str)
 
         with patch("wsa.friend_card.import_friend_card", return_value={"created": False, "updated": False}):
             result2, _ = service._frame(self.db, "test", policy, None)
-            self.assertEqual(result2, "duplicates")
+            self.assertEqual(result2, "card_unchanged")
 
         # Non-friend-card pages fall back cleanly to filtered:missing_divider.
         with patch("wsa.friend_card.import_friend_card", side_effect=ValueError("not a friend card")):

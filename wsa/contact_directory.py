@@ -36,13 +36,14 @@ def _eligible(conn, path):
     rows = conn.execute("""
         select a.cid,a.title,c.captured_at,c.source,d.body,p.name as owner,c.person_id as person_id,
                coalesce(t.name,a.title) as display_name, coalesce(l.primary_id,c.person_id) as resolved_person_id,
-               l.member_id as link_member_id, l.primary_id as link_primary_id, i.interaction_at
+               l.member_id as link_member_id, l.primary_id as link_primary_id, i.interaction_at, mt.message_at as exact_message_at
           from allowed a join captures c on c.id=a.cid
           join people p on p.id=c.person_id
           join library_documents d on d.capture_id=c.id and d.zone='正文'
           left join contact_links l on l.member_id=c.person_id
           left join people t on t.id=l.primary_id
           left join capture_interactions i on i.capture_id=c.id
+          left join message_times mt on mt.capture_id=c.id
          where trim(d.body)!=''
            and not exists(select 1 from library_dirty where capture_id=c.id)
            and not exists(select 1 from library_documents x where x.capture_id=c.id and x.zone='待确认')
@@ -84,10 +85,23 @@ def conversation_events(conn, groups):
 
 def _conversation(conn, groups):
     """Keep capture order and, within each frame, top-to-bottom bubble order."""
-    from . import group_friends
+    from . import group_friends, speech_time
     from .timeline import frames, Stream
     by_id = {r["cid"]: r for rows in groups.values() for r in rows}
     group_by_cid = group_friends.group_source_map(conn)
+    overrides = speech_time.corrections(conn)
+    history = defaultdict(list)
+    for cid,body,speaker,instant,stamp in conn.execute("""
+            select capture_id,body,speaker,message_at,stamp from library_documents
+            where zone='消息' and stamp!='' and message_at is not null order by capture_id,slot"""):
+        if cid in by_id:
+            history[cid].append((body,speaker,instant,stamp))
+    group_marks = {}
+    if group_by_cid:
+        for cid,raw,at in conn.execute("""select c.id,c.raw_text,c.captured_at from captures c
+                join capture_group_sources g on g.capture_id=c.id"""):
+            if cid in by_id:
+                group_marks[cid] = speech_time.group_mark(raw,at)
     stream = Stream()
     seen_frames = set()
     messages = defaultdict(list)
@@ -95,7 +109,7 @@ def _conversation(conn, groups):
     id_counters = defaultdict(int)
     seen_ids = set()
 
-    def append(row, text, direction, *, anchor=None, inferred=False, anchor_raw=None, salt=""):
+    def append(row, text, direction, *, anchor=None, inferred=False, anchor_raw=None, salt="", instant=None, original=None):
         body = _message_text(text, row["title"])
         if not body:
             return None
@@ -108,6 +122,8 @@ def _conversation(conn, groups):
             return None
         sp_name = (row["display_name"] if "display_name" in row.keys() else row["title"]) or row["title"]
         speaker = {"incoming": sp_name, "outgoing": "我", "unknown": "发送者待确认"}[direction]
+        if not anchor and row["cid"] in group_marks:
+            anchor, anchor_raw = group_marks[row["cid"]]
         basis = anchor[1] if anchor else "unknown"
         quality = "clock_only" if basis == "inferred_day" else basis
         summary = redact_text(info["summary"])
@@ -122,17 +138,21 @@ def _conversation(conn, groups):
                                          anchor_raw, occ, str(row["cid"]))
         seen_ids.add(eid)
         gname = group_by_cid.get(row["cid"])
-        messages[row["cid"]].append(dict(
-            captured_at=row["captured_at"], source_chat=gname or row["title"],
+        override = overrides.get((row["cid"],eid))
+        event = speech_time.annotate(dict(
+            capture_id=row["cid"], captured_at=row["captured_at"], source_chat=gname or row["title"],
             group_name=gname, speaker=speaker,
             direction=direction, inferred=inferred, summary=summary,
             time_anchor=anchor[0] if anchor else None, time_basis=basis,
             kind=info["kind"], body=summary if info["kind"] in ("text", "quote") else "",
             quote_text=redact_text(info["quote_text"]) if info["quote_text"] else None,
             extractable=info["extractable"], anchor_raw=anchor_raw,
-            time_quality=quality, message_at=None,
-            evidence_id=eid,
+            time_quality=quality, message_at=override or instant or (row["exact_message_at"] if "exact_message_at" in row.keys() else None),
+            original_stamp=None if override else original, evidence_id=eid,
         ))
+        if override:
+            event["date_source"] = "confirmed"
+        messages[row["cid"]].append(event)
         return summary
 
     for cid, owner, _, at, batch in frames(conn):
@@ -146,13 +166,18 @@ def _conversation(conn, groups):
     for cid, row in by_id.items():
         if cid in seen_frames:
             continue
+        if history.get(cid):
+            for body,speaker,instant,stamp in history[cid]:
+                direction = "incoming" if speaker==row["title"] else "outgoing" if speaker=="我" else "unknown"
+                append(row,body,direction,instant=instant,original=stamp,salt=instant)
+            continue
         # No usable geometry (manual entries, reviewed text, legacy records).
         # Never infer authorship from a pronoun or the owner of a capture.
         cleaned_body = _message_text(row["body"], row["title"])
         if row["source"] in ("manual", "dashboard-text"):
             for line in cleaned_body.splitlines():
                 direction = "unknown"
-                match = re.match(r"^\s*(我|" + re.escape(row["title"]) + r")\s*[:：]\s*(.+)$", line)
+                match = re.match(r"^\s*(我|对方|" + re.escape(row["title"]) + r")\s*[:：]\s*(.+)$", line)
                 if match:
                     direction = "outgoing" if match[1] == "我" else "incoming"
                     line = match[2]
@@ -184,10 +209,16 @@ def _conversation(conn, groups):
                     direction = "outgoing" if m_sp.group(1) == "我" else "incoming"
                     line = m_sp.group(2)
                 append(row, line, direction, salt=row["captured_at"])
+    from .governance import apply_overlays
+    apply_overlays(conn, messages)
+    speech_time.resolve_windows(messages)
     return messages
 
 
-def _directory(conn, path, now, requested):
+def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
+    from . import care
+    if maintenance_at is not None:
+        preferences = care.preferences(conn, maintenance_at)
     metadata = _crm_enrichment_map(conn)
     groups_all = defaultdict(list)
     for row in _eligible(conn, path):
@@ -202,15 +233,18 @@ def _directory(conn, path, now, requested):
     if "wechat_id" in people_cols:
         for pid, wid in conn.execute("select id, wechat_id from people where wechat_id is not null and trim(wechat_id)!=''"):
             people_wechat_ids[int(pid)] = wid
-    from . import friend_card as _fc, group_friends as _gf
+    from . import friend_card as _fc, group_friends as _gf, portrait, profile_advisor
     group_by_cid = _gf.group_source_map(conn)
     friend_cards_all, _ = _fc.directory_friend_cards(conn)
     cards_meta = []
     for name, rows in groups_all.items():
         fields = metadata.get(name, {})
-        cards_meta.append(dict(name=name, remark=fields.get("remark") or "",
+        wid = fields.get("wechat_id") or next((people_wechat_ids[r["person_id"]] for r in rows
+                                               if r["person_id"] in people_wechat_ids), "")
+        cards_meta.append(dict(name=name, wechat_id=wid, remark=fields.get("remark") or "",
                               person_ids={r["person_id"] for r in rows},
                               resolved_person_ids={(r["resolved_person_id"] if "resolved_person_id" in r.keys() else r["person_id"]) for r in rows}))
+    aliases = portrait.identities(cards_meta, friend_cards_all)
     card_to_contact = _fc.match_friend_cards_to_contacts(friend_cards_all, cards_meta)
     card_pub_by_id = {c["card_id"]: c for c in friend_cards_all}
     contact_card_map = {}
@@ -235,13 +269,14 @@ def _directory(conn, path, now, requested):
         manual = any(r["source"] in ("manual", "dashboard-text") and r["cid"] not in group_by_cid for r in rows)
         all_group = bool(ids) and all(cid in group_by_cid for cid in ids)
         timeline = [ev for row in reversed(rows) for ev in messages[row["cid"]]]
+        all_events = timeline
         preview_texts = [
             (f"[群聊：{e['group_name']}] {e['summary']}" if e.get("group_name") else e["summary"])
             for e in timeline if e["kind"] in ("text", "quote") and e["summary"]
         ]
         preview = ("；".join(preview_texts[-2:])[:160] if preview_texts else "暂无可展示的私聊摘要")
         total = len(timeline)
-        if requested is None:
+        if requested is None and not full:
             timeline = [dict(ev, summary=ev["summary"][:160]) for ev in timeline[-12:]]
         times = [parse_datetime(r["interaction_at"]) for r in rows if r["interaction_at"]]
         last = max(times, default=None)
@@ -262,6 +297,12 @@ def _directory(conn, path, now, requested):
         tag_list = crm.tags(fields.get("tags",""))
         _fc_match = contact_card_map.get(name)
         db_wechat_id = next((people_wechat_ids[pid] for pid in person_ids if pid in people_wechat_ids), "")
+        identifiers = {str(v).strip().casefold() for v in
+                       [fields.get("wechat_id"), (_fc_match or {}).get("wechat_id"),
+                        *(people_wechat_ids.get(r["person_id"]) for r in rows)] if v}
+        if len(identifiers) > 1:
+            identity_warn = True
+            _fc_match = None
         resolved_wechat_id = (fields.get("wechat_id") or "").strip() or db_wechat_id or ((_fc_match.get("wechat_id") or "") if _fc_match else "")
         field_values = {field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}
         if resolved_wechat_id:
@@ -281,6 +322,15 @@ def _directory(conn, path, now, requested):
                           **field_values))
         if _fc_match is not None:
             cards[-1]["friend_card"] = _fc_match
+        card = cards[-1]
+        card["alias_candidates"] = aliases.get(name, [])
+        cleared = profile_advisor.cleared_fields(conn, name)
+        card["profile_candidates"] = portrait.dossier(card, all_events, cleared)
+        card["review_count"] = len(card["profile_candidates"]) + len(card["alias_candidates"])
+        if maintenance_at is not None:
+            card["maintenance"] = care.describe(card, all_events, preferences.get(name, {}), maintenance_at)
+        if requested and _fc_match and not identity_warn:
+            card["card_changes"] = portrait.card_changes(conn, _fc_match["card_id"])
     unknown_interaction = sum(1 for c in cards if not c["interaction_known"])
     stats = dict(contacts=len(cards), interactions=count, captures=count, active_7d=active,
                  active_7d_confirmed=active, interaction_unknown_count=unknown_interaction, followups=followups)
@@ -292,7 +342,7 @@ def _directory(conn, path, now, requested):
                 outreach=[])
 
 
-def read_directory(db, *, name=None):
+def read_directory(db, *, name=None, portrait_provider=None, maintenance_at=None, full=False):
     """An unlisted name never becomes accessible by guessing a detail URL."""
     path = Path(db).resolve()
     token = direct.ACTIVE.set(True)
@@ -301,9 +351,15 @@ def read_directory(db, *, name=None):
             conn.row_factory = sqlite3.Row
             conn.execute("pragma query_only=on")
             conn.execute("begin")
-            result = _directory(conn, path, datetime.now().astimezone(), name)
+            result = _directory(conn, path, datetime.now().astimezone(), name, maintenance_at=maintenance_at, full=full)
     finally:
         direct.ACTIVE.reset(token)
     if name is None:
         return result
-    return {"policy": POLICY, "contact": next((r for r in result["crm"]["contacts"] if r["name"]==name), None)}
+    card = next((r for r in result["crm"]["contacts"] if r["name"] == name), None)
+    if card and portrait_provider is not None:
+        from . import portrait
+        from .maintenance import _blocked_names
+        card["outreach_paused"] = name in _blocked_names(path, datetime.now().astimezone())
+        card["portrait"] = portrait.build(card, portrait_provider)
+    return {"policy": POLICY, "contact": card}

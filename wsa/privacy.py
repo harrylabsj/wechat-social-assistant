@@ -83,6 +83,17 @@ def redact_payload(value: Any, *, key: str | None = None) -> Any:
         return [redact_payload(item, key=key) for item in value]
     if isinstance(value, tuple):
         return [redact_payload(item, key=key) for item in value]
+    # Generated references must round-trip verbatim, even when a digest contains a
+    # phone-like run of digits. Do not exempt arbitrary text or user identifiers.
+    if isinstance(value, str):
+        if key in {"candidate_ref", "hint_ref", "evidence_version", "version", "batch"} and re.fullmatch(r"[0-9a-f]{24}", value):
+            return value
+        if key in {"primary_message", "evidence_id", "evidence_ref", "evidence_refs"} and re.fullmatch(r"m_[0-9a-f]{24}", value):
+            return value
+        if key in {"id","opportunity","target","opportunities"} and re.fullmatch(r"opp_[0-9a-f]{18}",value):
+            return value
+        if key == "preview_ref" and re.fullmatch(r"pv1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}", value):
+            return value
     if isinstance(value, str) and key in {"raw_text", "fields_json", "aliases_json"} and value.lstrip().startswith(("{", "[")):
         try:
             return json.dumps(redact_payload(json.loads(value)), ensure_ascii=False)

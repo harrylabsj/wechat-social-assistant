@@ -8,8 +8,9 @@ import re
 import sqlite3
 import sys
 
-VERSION = "2.2.9"
+VERSION = "3.0.0"
 READ = {
+    "secretary", "preview_workspace",
     "open_workbench",
     "query_crm", "get_contact_profile", "list_hidden_contacts", "list_contact_links", "list_crm_suggestions", "preview_crm_changes",
     "daily_followup_digest", "maintenance_due",
@@ -19,6 +20,7 @@ READ = {
     "recent_messages", "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
+    "apply_workspace",
     "update_contact_profiles", "set_contact_visibility", "link_contacts", "scan_crm_tasks", "apply_crm_changes", "import_friend_card", "update_friend_card",
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",
     "record_brief_feedback", "update_memory_card", "update_commitment", "review_draft",

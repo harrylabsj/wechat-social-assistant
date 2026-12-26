@@ -17,7 +17,7 @@ from .store import PROFILE_SCHEMA, connect, now_iso
 
 CONFIRM = "update contact profiles"
 VISIBILITY_CONFIRM = "update contact visibility"
-FIELDS = {"category":40, "notes":2000, "company":100, "role":80, "context":160, "priority":8, "next_followup":160, "cadence_days":4, "wechat_id":64}
+FIELDS = {"category":40, "notes":2000, "company":100, "role":80, "industry":60, "region":60, "context":160, "priority":8, "next_followup":160, "cadence_days":4, "wechat_id":64}
 HIDDEN_KEYS = ("hidden", "hidden_at", "hidden_reason")
 PRIORITIES = ("核心", "重要", "普通")
 MANUAL = ("manual", "dashboard-text")
@@ -300,11 +300,14 @@ def suggestions(card):
 
 def get(db,data):
     from .contact_directory import read_directory
-    if set(data)-{"name","suggest","history"} or not isinstance(data.get("name"),str) or any(
-            type(data[k]) is not bool for k in ("suggest","history") if k in data):
+    if set(data)-{"name","suggest","history","portrait","provider"} or not isinstance(data.get("name"),str) or any(
+            type(data[k]) is not bool for k in ("suggest","history","portrait") if k in data):
         raise ValueError("请指定一位联系人。")
     name=data["name"]
-    card=read_directory(db,name=name)["contact"]
+    if "provider" in data and (not data.get("portrait") or not isinstance(data["provider"], str)):
+        raise ValueError("仅动态画像支持指定本地模型。")
+    provider = data.get("provider","rules") if data.get("portrait") else None
+    card=read_directory(db,name=name,portrait_provider=provider)["contact"]
     if not card:
         raise ValueError("没有匹配的有效私聊档案。")
     with closing(direct.connect(db.as_uri()+"?mode=ro",uri=True)) as conn:
@@ -312,6 +315,12 @@ def get(db,data):
         fields,version,events=_load(conn,name)
     result=dict(name=name,version=version,fields={k:fields.get(k,"") for k in FIELDS},
                 tags=tags(fields.get("tags","")),tasks=card["tasks"])
+    if data.get("portrait"):
+        result["portrait"] = card["portrait"]
+        result["profile_candidates"] = card["profile_candidates"]
+        result["alias_candidates"] = card["alias_candidates"]
+        result["aliases"] = card["source_chats"]
+        result["friend_card_ref"] = (card.get("friend_card") or {}).get("card_id")
     if data.get("suggest"):
         from . import profile_advisor
         with closing(direct.connect(db.resolve().as_uri()+"?mode=ro",uri=True)) as rconn:
@@ -344,22 +353,30 @@ def dimensions(cards):
 
 def query(db,data):
     from .contact_directory import read_directory
-    if set(data)-{"view","category","tag","incomplete","status","actor","page","name_query","assignee","joint"}:
+    from .fulfillment import KINDS, SIGNALS
+    if data.get("view") == "message_times":
+        from .speech_time import report
+        return report(db, data)
+    if set(data)-{"view","category","tag","incomplete","status","actor","page","name_query","assignee","joint","kind","signal","task_id"}:
         raise ValueError("不支持的筛选条件。")
     view=data.get("view","contacts")
     page=data.get("page",1)
-    if view not in ("contacts","categories","tags","tasks") or type(page) is not int or page<1:
+    if view not in ("contacts","categories","tags","tasks","profiles") or type(page) is not int or page<1:
         raise ValueError("视图或页码不正确。")
     if type(data.get("incomplete",False)) is not bool:
         raise ValueError("incomplete 必须为布尔值。")
-    if any(not isinstance(v,str) for k,v in data.items() if k not in ("page","incomplete","joint")):
+    if "task_id" in data and (type(data["task_id"]) is not int or data["task_id"]<1):
+        raise ValueError("请核对待办编号。")
+    if any(not isinstance(v,str) for k,v in data.items() if k not in ("page","incomplete","joint","task_id")):
         raise ValueError("筛选值须为文字。")
     if data.get("actor","all") not in ("me","other","unknown","all") or data.get("status","all") not in ("candidate","open","done","ignored","today","overdue","all"):
         raise ValueError("待办筛选值无效。")
     assignee = data.get("assignee", "all")
     if assignee not in ("me", "other", "unknown", "all") or ("joint" in data and type(data["joint"]) is not bool):
         raise ValueError("待办参与人或约见筛选值无效。")
-    if view!="tasks" and ("actor" in data or "status" in data or "assignee" in data or "joint" in data):
+    if data.get("kind","all") not in (*KINDS,"all") or data.get("signal","all") not in (*SIGNALS,"any","all"):
+        raise ValueError("待办类型或履约线索筛选值无效。")
+    if view!="tasks" and set(data).intersection({"actor","status","assignee","joint","kind","signal","task_id"}):
         raise ValueError("请在待办视图筛选责任人和状态。")
     crm=read_directory(db)["crm"]
     cards=[c for c in crm["contacts"]
@@ -369,13 +386,28 @@ def query(db,data):
            and _key(data.get("name_query","")) in _key(c["name"])]
     if view=="contacts":
         items=[{k:c[k] for k in ("name","category","tag_list","priority","missing_fields","open_count","candidate_count")} for c in cards]
+    elif view=="profiles":
+        items = [dict(name=c["name"], fields=[i["field"] for i in c["profile_candidates"]],
+                      changes=sum(i["conflict"] for i in c["profile_candidates"]),
+                      aliases=c["alias_candidates"], warning=c["identity_warning"])
+                 for c in cards if c["profile_candidates"] or c["alias_candidates"] or c["identity_warning"]]
     elif view=="tasks":
         names={c["name"] for c in cards}
         items=[t for t in crm["tasks"] if t["name"] in names
                and data.get("status","all") in (t["status"],t["stage"],"all")
                and data.get("actor",t["actor"]) in (t["actor"],"all")
                and (assignee == "all" or (t["actor"] != "unknown" and t["actor"] == assignee) or (t["actor"] == "unknown" and t.get("followup_actor") == assignee))
-               and ("joint" not in data or t.get("joint", False) == data["joint"])]
+               and ("joint" not in data or t.get("joint", False) == data["joint"])
+               and data.get("task_id",t["task_id"]) == t["task_id"]
+               and data.get("kind","all") in ("all",t["commitment_kind"])
+               and (data.get("signal","all")=="all" or
+                    (t["lifecycle_hint"] and data["signal"] in ("any",t["lifecycle_hint"]["action"])))]
+        if "task_id" in data and items:
+            with closing(direct.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
+                events = reader.execute("""select action,revision,actor,due,title,created_at
+                    from commitment_events where task_id=? order by revision desc limit 20""",(data["task_id"],))
+                items[0]["history"] = [dict(action=r[0],revision=r[1],actor=r[2],due=r[3],
+                                            title=redact_text(r[4]),at=r[5]) for r in events]
     else:
         items=dimensions(cards)[view]
     return dict(view=view,total=len(items),page=page,more=len(items)>page*20,items=items[(page-1)*20:page*20])
@@ -408,7 +440,7 @@ def _canonical_actor(evidence, direction, joint=False):
 
 
 def task_view(conn, groups, messages, today):
-    from . import crm22, group_friends, task_extract
+    from . import crm22, group_friends, fulfillment
     by_capture = {r["cid"]: name for name, rows in groups.items() for r in rows}
     group_by_cid = group_friends.group_source_map(conn)
     has_meta = crm22.has_tables(conn)
@@ -443,7 +475,9 @@ def task_view(conn, groups, messages, today):
         row, cids = task_rows[tid]
         if row["status"] != "candidate" or not cids:
             continue
-        key = (by_capture.get(cids[0], row["owner"]), _norm(row["title"] or row["evidence"]))
+        key = (by_capture.get(cids[0], row["owner"]), _norm(row["title"] or row["evidence"]),
+               group_by_cid.get(cids[0]), row["due"], row["captured_at"][:10],
+               meta_map[tid]["followup_actor"] if tid in meta_map else "unknown")
         if not key[1]:
             continue
         keep = seen_candidate.get(key)
@@ -491,37 +525,29 @@ def task_view(conn, groups, messages, today):
         if stage == "open" and due and not hist:
             stage = "overdue" if due < today else "today" if due == today else "open"
 
-        lifecycle = None
-        if row["status"] in ("candidate", "open") and not hist:
-            src_eids = {e["evidence_id"] for e in pool}
-            last_src_pos = max((idx for idx, e in enumerate(contact_events) if e["evidence_id"] in src_eids), default=-1)
-            seen_text_after = 0
-            for e in contact_events[last_src_pos + 1:]:
-                if e.get("kind", "text") not in ("text", "quote") or not e.get("extractable", True):
-                    continue
-                seen_text_after += 1
-                hm = task_extract.lifecycle_match(row["title"], row["evidence"], e["summary"],
-                                                  joint=joint, is_next_message=(seen_text_after == 1))
-                if hm:
-                    lifecycle = dict(action=hm["action"], evidence_ref=e.get("evidence_id"), excerpt=hm["excerpt"][:100])
-                    break
-
         prog = progress_map.get(tid, {})
         task_group = next((group_by_cid[c] for c in source_cids if c in group_by_cid), None)
+        if task_group or len({e["direction"] for e in matched}) > 1:
+            followup = "unknown"
+            dir0 = "unknown"
+        kind = fulfillment.classify(dir0, followup, joint, task_group)
         item_dict = dict(task_id=tid, revision=row["revision"], name=name,
-                           lifecycle_hint=lifecycle,
+                           commitment_kind=kind, commitment_label=fulfillment.KINDS[kind], direction=dir0,
                            title=redact_text(row["title"]), evidence=redact_text(row["evidence"]), actor=row["actor"],
                            suggested_actor=followup, status=row["status"], stage=stage, due=due,
                            progress_status=prog.get("progress_status", ""),
                            progress_note=redact_text(prog.get("progress_note", "")),
                            progress_updated_at=prog.get("progress_updated_at"),
                            joint=joint, historical_review=hist, followup_actor=followup,
-                           due_basis=m["due_basis"] if m else "unknown",
+                           due_basis=("confirmed" if row["revision"] and due else
+                                      m["due_basis"] if m and due else "unknown"),
                            primary_message=primary,
                            captured_at=row["captured_at"], capture_id=source_cids[0])
         if task_group:
             item_dict["group_name"] = task_group
+        item_dict["lifecycle_hint"] = fulfillment.followup(item_dict, contact_events)
         result.append(item_dict)
+    fulfillment.disambiguate(result)
     order = ["overdue", "today", "open", "candidate", "done", "ignored"]
     result.sort(key=lambda t: (order.index(t["stage"]), t["due"] or "9999-12-31", -t["task_id"]))
     return result
@@ -529,9 +555,16 @@ def task_view(conn, groups, messages, today):
 
 def _merge_duplicate_candidates(conn):
     """Merge only duplicate candidate rows with identical owner and clause; keep one row."""
+    from . import group_friends, crm22
+    group_map = group_friends.group_source_map(conn)
+    actors = dict(conn.execute("select task_id,followup_actor from crm22_task_meta")) if crm22.has_tables(conn) else {}
     groups = {}
-    for r in conn.execute("select id,owner_id,evidence,title from commitments where status='candidate' order by id"):
-        key = (r[1], _norm(r[3] or r[2]))
+    for r in conn.execute("""select t.id,t.owner_id,t.evidence,t.title,t.due,s.capture_id,c.captured_at
+                              from commitments t join commitment_sources s on s.task_id=t.id
+                              join captures c on c.id=s.capture_id where t.status='candidate'
+                              and t.revision=0 and s.capture_id=(select min(capture_id) from commitment_sources
+                                  where task_id=t.id) group by t.id order by t.id"""):
+        key = (r[1], _norm(r[3] or r[2]), r[4], group_map.get(r[5]), r[6][:10], actors.get(r[0]))
         groups.setdefault(key, []).append(r[0])
     merged = 0
     for ids in groups.values():
@@ -545,13 +578,13 @@ def _merge_duplicate_candidates(conn):
             merged += 1
     # Second pass: same owner, overlapping source capture, and clause containment
     # (legacy full-sentence candidate vs cleaned specific-clause candidate).
-    cand = [r for r in conn.execute("select id,owner_id,title,evidence from commitments where status='candidate' order by id")]
+    cand = [r for r in conn.execute("select id,owner_id,title,evidence,due from commitments where status='candidate' and revision=0 order by id")]
     for i, a in enumerate(cand):
         still = conn.execute("select 1 from commitments where id=? and status='candidate'", (a[0],)).fetchone()
         if not still:
             continue
         for b in cand[i + 1:]:
-            if b[1] != a[1]:
+            if b[1] != a[1] or b[4] != a[4] or actors.get(a[0]) != actors.get(b[0]):
                 continue
             if not conn.execute("select 1 from commitments where id=? and status='candidate'", (b[0],)).fetchone():
                 continue
@@ -619,7 +652,7 @@ def scan(db):
             if bubble_pixels.has_layouts(conn):
                 bubble_pixels.backfill(conn, db)
             # Rebuild ordinals together; ignore-on-conflict would retain stale IDs.
-            conn.execute("delete from crm22_sources where extractor='v2.2.0'")
+            conn.execute("delete from crm22_sources where extractor in ('v2.2.0','speech-v26')")
 
         for cid in sorted(ids):
             commitments.sync(conn, cid, add_only=True, model_items=model_items_by_cid.get(cid))
@@ -630,7 +663,7 @@ def scan(db):
                         message_id=e["evidence_id"], owner_id=owner_of_cid[cid], kind=e["kind"],
                         direction=e["direction"], confidence=None, anchor_raw=e.get("anchor_raw"),
                         time_anchor=e.get("time_anchor"), time_basis=e.get("time_basis") or "unknown",
-                        message_at=e.get("message_at")))
+                        message_at=e.get("message_at") or e.get("message_date")))
                 crm22.index_messages(conn, cid, items)
 
         if has_crm:

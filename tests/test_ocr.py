@@ -29,6 +29,22 @@ from wsa.ocr import (
 )
 
 
+class GroupWindowTests(unittest.TestCase):
+    def test_darwin_group_header_and_body_use_installed_helper(self):
+        from wsa import ocr
+        header = OCRObservation("项目群 (12)", .99, .30, .96, .10, .02, source="right-wide@0.28")
+        body = OCRObservation("张三", .99, .34, .81, .05, .02, source="vision-right-body")
+        with tempfile.TemporaryDirectory() as folder, patch.object(ocr.platform, "system", return_value="Darwin"), \
+                patch.object(ocr, "ensure_ocr_helper", return_value=Path("/test/ocr")) as helper, \
+                patch.object(ocr, "_run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run, \
+                patch.object(ocr, "_parse_ocr_output", side_effect=[(header,), (body,)]):
+            frame = Path(folder) / "test.png"
+            self.assertEqual(ocr.ocr_group_window(frame), ("项目群", .28, (body,)))
+            helper.assert_called_once_with()
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                ["/test/ocr", str(frame), "header"], ["/test/ocr", str(frame), "body", "0.28", "discard"]])
+
+
 class FrontmostAppTests(unittest.TestCase):
     @patch("wsa.ocr.time.sleep")
     @patch("wsa.connectors.text_connector")

@@ -26,6 +26,10 @@ import unicodedata
 
 from .store import now_iso
 
+class CardConflict(ValueError):
+    """A recognized profile needs manual identity review."""
+
+
 IMPORT_CONFIRM = "import friend card"
 UPDATE_CONFIRM = "update friend card"
 SCHEMA_FORMAT = 1
@@ -589,6 +593,12 @@ def _tables_exist(conn) -> bool:
 
 
 def _link_person_id(conn, parsed) -> int | None:
+    wx = parsed.get("wechat_id")
+    has_wx = any(r[1] == "wechat_id" for r in conn.execute("pragma table_info(people)"))
+    if wx and has_wx:
+        matches = conn.execute("select id from people where wechat_id=?", (wx,)).fetchall()
+        if matches:
+            return int(matches[0][0]) if len(matches) == 1 else None
     names = {n for n in (parsed.get("nickname"), parsed.get("remark")) if n}
     if not names:
         return None
@@ -596,7 +606,12 @@ def _link_person_id(conn, parsed) -> int | None:
     for name in names:
         for r in conn.execute("select id from people where name=?", (name,)).fetchall():
             found.add(int(r[0] if not isinstance(r, dict) else r["id"]))
-    return next(iter(found)) if len(found) == 1 else None
+    if len(found) != 1:
+        return None
+    pid = next(iter(found))
+    if wx and has_wx and conn.execute("select wechat_id from people where id=?", (pid,)).fetchone()[0]:
+        return None
+    return pid
 
 
 def _public_snapshot(parsed: dict) -> dict:
@@ -779,8 +794,37 @@ def _audit_snapshot(row_d: dict) -> dict:
     return pub
 
 
+def _card_row(conn, parsed):
+    wx = parsed.get("wechat_id")
+    key = "wx:" + wx if wx else "nick:" + parsed["nickname"]
+    row = conn.execute("select * from contact_friend_cards where dedupe_key=?", (key,)).fetchone()
+    if row is None and wx:
+        row = conn.execute("select * from contact_friend_cards where wechat_id=?", (wx,)).fetchone()
+    return _row_dict(row) if row is not None else None
+
+
+def _review_digest(db, parsed, image_sha, row, person_id):
+    state = [str(Path(db).resolve()), image_sha, _public_snapshot(parsed), person_id,
+             row and row["card_id"], row and row["updated_at"]]
+    return hashlib.sha256(json.dumps(state, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def preview_digest(db, parsed):
+    path = Path(db).resolve()
+    row = person_id = None
+    if path.is_file():
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("begin")
+            if _tables_exist(conn):
+                row = _card_row(conn, parsed)
+            person_id = _link_person_id(conn, parsed)
+    return _review_digest(db, parsed, parsed["_image_sha256"], row, person_id)
+
+
 def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_text: str = "",
-                       ocr_runner=None, photo_provider=None) -> dict:
+                       ocr_runner=None, photo_provider=None, expected_digest=None,
+                       automatic=False, still_allowed=None) -> dict:
     """OCR a friend profile screenshot and upsert the personal card in WSA storage.
 
     Explicit confirmation required. Adds contact_friend_card* tables/columns only
@@ -808,6 +852,12 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
     photo_bytes, photo_mime = (photo_res if photo_res else (None, None))
     photo_sha = hashlib.sha256(photo_bytes).hexdigest() if photo_bytes else ""
 
+    if automatic and (not still_allowed or not still_allowed()):
+        return {"cancelled": True}
+    if automatic and not parsed.get("wechat_id"):
+        raise CardConflict("资料卡缺少可核对的微信号。")
+    if expected_digest and hashlib.sha256(Path(image_file).read_bytes()).hexdigest() != image_sha:
+        raise ValueError("图片已变化，请重新预览。")
     if created_new_db:
         from . import store
         store.init_db(dbp)
@@ -822,15 +872,36 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             for ddl in CARD_DDL:
                 conn.execute(ddl)
             _ensure_card_columns(conn)
-            row = conn.execute("select * from contact_friend_cards where dedupe_key=?", (dedupe_key,)).fetchone()
-            if row is None and parsed.get("wechat_id"):
-                row = conn.execute("select * from contact_friend_cards where wechat_id=?", (parsed["wechat_id"],)).fetchone()
-            row_d = _row_dict(row) if row is not None else None
+            row_d = _card_row(conn, parsed)
             stamp = _next_stamp(row_d.get("updated_at") if row_d else None)
 
             person_id = _link_person_id(conn, parsed)
-            if person_id is None and row_d and row_d.get("person_id") is not None:
+            if expected_digest is not None and expected_digest != _review_digest(dbp, parsed, image_sha, row_d, person_id):
+                raise ValueError("截图、识别结果或联系人已变化，请重新预览。")
+            if row_d and row_d.get("person_id") is not None:
+                if person_id and person_id != row_d["person_id"]:
+                    raise CardConflict("资料卡关联人冲突，请人工核对。")
                 person_id = row_d["person_id"]
+                if any(r[1] == "wechat_id" for r in conn.execute("pragma table_info(people)")):
+                    linked = conn.execute("select wechat_id from people where id=?", (person_id,)).fetchone()
+                    if linked and linked[0] and linked[0] != snap.get("wechat_id"):
+                        raise CardConflict("联系人微信号冲突，请人工核对。")
+            if automatic and not still_allowed():
+                conn.rollback()
+                return {"cancelled": True}
+            if automatic and not row_d and conn.execute(
+                "select 1 from contact_friend_cards where nickname=? or (remark<>'' and remark=?)",
+                (snap["nickname"], snap["remark"]),
+            ).fetchone():
+                conn.rollback()
+                return {"conflict": True}
+            if automatic and person_id is None and conn.execute(
+                "select 1 from people where name in (?, ?)", (snap["nickname"], snap["remark"])
+            ).fetchone():
+                conn.rollback()
+                return {"conflict": True}
+            if row_d and (row_d.get("wechat_id") or "") != (snap.get("wechat_id") or ""):
+                raise CardConflict("资料卡微信号冲突，请人工核对。")
 
             tags_json = json.dumps(snap["tags"], ensure_ascii=False)
             extra_json = json.dumps(snap["extra"], ensure_ascii=False)
@@ -902,6 +973,20 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
                 photo_mime=eff_photo_mime, photo_sha256=eff_photo_sha, photo_blob=eff_photo_bytes,
                 source_image_sha256=image_sha, source_image_name=image_name, updated_at=stamp,
             )
+            if automatic:
+                # Background OCR can fill blanks only. Never replace reviewed values or the avatar.
+                prior_changes = set()
+                for event in conn.execute(
+                        "select changed_fields from contact_friend_card_events where card_id=? and action='update'",
+                        (card_id,)):
+                    prior_changes.update(json.loads(event[0]))
+                for key in list(mapping):
+                    if (key not in {"region", "phone", "signature", "source_info", "added_date"}
+                            or row_d.get(key) or key in prior_changes or not mapping[key]):
+                        mapping[key] = row_d.get(key)
+                if all(mapping[k] == row_d.get(k) for k in mapping):
+                    conn.rollback()
+                    return dict(card_id=card_id, created=False, updated=False, changed_fields=[])
             new_row = dict(row_d, **mapping)
             before_audit = _audit_snapshot(row_d)
             after_audit = _audit_snapshot(new_row)

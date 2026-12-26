@@ -117,11 +117,15 @@ def _brief(conn, now):
                            capture_id=capture,event_at=at,draft=draft,actor=actor,due=due,
                            tone=preference,priority=priority))
 
+    from .group_friends import group_source_map
+    group_ids = group_source_map(conn)
     # Unconfirmed candidates are a review count, never a reason to contact anyone.
     counts["review"] = conn.execute("select count(*) from commitments where status='candidate'").fetchone()[0]
     for task in conn.execute("""select t.*,
           (select max(capture_id) from commitment_sources where task_id=t.id) as capture_id
           from commitments t where status='open' order by due is null,due,id"""):
+        if task["capture_id"] in group_ids:
+            continue
         due = task["due"]
         mine = task["actor"] == "me"
         late = bool(due and due < result["date"])

@@ -29,6 +29,58 @@ class GroupFriendsTests(unittest.TestCase):
             "confirmation_text": crm.VISIBILITY_CONFIRM,
         })
 
+    def test_dedupe_is_scoped_and_source_write_atomic(self):
+        stamp = now_iso()
+        body = "怎么用这个软件？"
+
+        def private():
+            return ingest_capture(self.db, raw_text="张三：" + body, contact_hint="张三",
+                                  source="manual", captured_at=stamp)
+
+        def group(name):
+            msg = group_friends.GroupFriendMessage("张三", "张三", body, name)
+            return group_friends.ingest_group_friend_messages(self.db, [msg], captured_at=stamp)
+
+        private_id = private().capture_id
+        for name in ("群甲", "群乙"):
+            self.assertEqual(group(name)["inserted"], 1)
+        self.assertEqual(group("群甲")["duplicates"], 1)
+        self.assertEqual(private().capture_id, private_id)
+        with connect(self.db) as conn:
+            sources = group_friends.group_source_map(conn)
+            self.assertNotIn(private_id, sources)
+            self.assertCountEqual(sources.values(), ["群甲", "群乙"])
+            conn.execute("""create trigger reject_source before insert on capture_group_sources
+                            begin select raise(abort, 'test rollback'); end""")
+            count = conn.execute("select count(*) from captures").fetchone()[0]
+        import sqlite3
+        with self.assertRaises(sqlite3.IntegrityError):
+            group("群丙")
+        with connect(self.db) as conn:
+            self.assertEqual(conn.execute("select count(*) from captures").fetchone()[0], count)
+
+    def test_read_only_provenance_check(self):
+        from tools.check_group_sources import check
+        self.assertEqual(check(self.db)["suspect_count"], 0)
+        with connect(self.db) as conn:
+            group_friends.ensure_group_sources_table(conn)
+            conn.execute("insert into capture_group_sources values(1, '群甲')")
+        result = check(self.db)
+        self.assertEqual(result["needs_review"], [{"capture_id": 1, "reason": "source_backend_mismatch"}])
+        self.assertEqual(result["modified"], 0)
+        self.assertNotIn("张三", str(result))
+        self.assertEqual(check(self.db), result)
+
+    def test_alias_collision_and_hidden_card_are_skipped(self):
+        with connect(self.db) as conn:
+            conn.execute("create table contact_friend_cards(person_id integer, nickname text, remark text)")
+            conn.execute("insert into contact_friend_cards select id, '同名', name from people")
+            conn.execute("update contact_friend_cards set nickname='隐身别名' where remark='王五'")
+        known = group_friends.load_known_friends(self.db)
+        self.assertNotIn("同名", known)
+        self.assertNotIn("隐身别名", known)
+        self.assertEqual(known["张三"], "张三")
+
     def test_extract_group_name_from_header_passes(self):
         top = [
             OCRObservation("AI蓝军(128)", 0.99, 0.30, 0.96, 0.12, 0.02, source="right-wide@0.28"),
@@ -104,10 +156,11 @@ class GroupFriendsTests(unittest.TestCase):
         recent = workbuddy.call(self.db, "recent_messages", {})["items"]
         self.assertTrue(any(r["name"] == "张三" and r.get("group_name") == "AI蓝军" for r in recent))
 
-        # daily_followup_digest preserves group_name in bubbles
+        # Group evidence stays searchable but must not drive a private follow-up.
         digest = maintenance.daily_followup_digest(self.db, {"days": 14})
         zs_thread = next(t for t in digest["recent_active_threads"] if t["name"] == "张三")
-        self.assertTrue(any(b.get("group_name") == "AI蓝军" for b in zs_thread["recent_messages"]))
+        self.assertFalse(any(b.get("group_name") for b in zs_thread["recent_messages"]))
+        self.assertNotIn("AI蓝军", str(digest["top_actions"]))
 
     def test_watch_service_try_ingest_group_friends_fallback(self):
         frame = Path(self.folder.name) / "group.png"
@@ -123,7 +176,7 @@ class GroupFriendsTests(unittest.TestCase):
                 patch("wsa.ocr.ocr_group_window", return_value=("产品共创群", 0.28, body_obs)):
             self.assertIsNone(watch_service._try_ingest_group_friends(self.db, "sess", disabled_policy, frame, now_iso()))
             outcome = watch_service._try_ingest_group_friends(self.db, "sess", default_policy, frame, now_iso())
-        self.assertEqual(outcome, "inserted")
+        self.assertEqual(outcome, "group:1:0")
         zs_detail = read_directory(self.db, name="张三")["contact"]
         self.assertTrue(any(e.get("group_name") == "产品共创群" for e in zs_detail["timeline"]))
 

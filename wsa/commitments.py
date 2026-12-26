@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import date, datetime, timedelta
+import calendar
 import hashlib
 import json
 from pathlib import Path
@@ -87,6 +88,14 @@ def due_date(text, event):
         except ValueError:
             return None
     if anchor and anchor.year < 9999:
+        month_end = re.search(r"(下月|下个月|本月|这个月|月)(?:底|末)",text)
+        if month_end:
+            month = anchor.month + int(month_end[1].startswith("下"))
+            year = anchor.year + int(month == 13)
+            month = 1 if month == 13 else month
+            return date(year, month, calendar.monthrange(year, month)[1]).isoformat()
+        if re.search(r"下下(?:周|星期)", text):
+            return None
         for word, offset in (("大后天",3),("后天",2),("明天",1),("今天",0),("今晚",0)):
             if word in text:
                 return (anchor + timedelta(days=offset)).isoformat()
@@ -241,6 +250,10 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
                 bubble_units = None
 
     model_by_capture = list(model_items or [])
+    has_groups = conn.execute("select 1 from sqlite_master where name='capture_group_sources'").fetchone()
+    group = conn.execute("select group_name from capture_group_sources where capture_id=?",
+                         (capture_id,)).fetchone() if has_groups else None
+    channel = group[0] if group else None
 
     for row in rows:
         slot, body, speaker, when, stamp, occurrence, owner, name, captured, interaction, source = tuple(row)
@@ -297,23 +310,27 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
             return dict(joint=0, historical=0, followup_actor=task_extract.actor_for_clause(clause, u_dir),
                         due_basis=basis, due=due)
 
-        for u_text, u_dir, anchor_day in units:
-            m = task_extract.analyze_turn(u_text, u_dir, event, anchor_day=anchor_day, review_day=today_iso)
-            unit_had_new = False
-            if m["outcome"] in ("candidate", "historical_review") and m["title"]:
-                meta = dict(joint=int(m["joint"]), historical=int(m["outcome"] == "historical_review"),
-                            followup_actor=m["executor"] if m["executor"] in ("me", "other") else "unknown",
-                            due_basis=m["due_basis"], due=m["due"])
-                _add_entry(m["title"], meta)
-                unit_had_new = True
-            # Preserve legacy promise phrasing only when it is clean and non-duplicative.
-            for pc in promises(u_text):
-                if task_extract.is_noise_statement(pc) or task_extract.NEGATION.search(pc):
+        # Split independent sentences without splitting conditional clauses or quoted text.
+        for text, u_dir, anchor_day in units:
+            if task_extract.INJECTION.search(text) or task_extract.THIRD_PARTY.search(text):
+                continue
+            for u_text in task_extract.action_sentences(text):
+                m = task_extract.analyze_turn(u_text, u_dir, event, anchor_day=anchor_day, review_day=today_iso)
+                if m["outcome"] in ("candidate", "historical_review") and m["title"]:
+                    meta = dict(joint=int(m["joint"]), historical=int(m["outcome"] == "historical_review"),
+                                followup_actor=m["executor"] if m["executor"] in ("me", "other") else "unknown",
+                                due_basis=m["due_basis"], due=m["due"])
+                    _add_entry(m["title"], meta)
+                if m["outcome"] in ("conditional", "untrusted", "reschedule_signal", "done_signal") or task_extract.NEGATION.search(u_text):
                     continue
-                nc = _norm_text(pc)
-                if any(nc and (nc in p or p in nc) for p in seen_norm):
-                    continue
-                _add_entry(pc, _fallback_meta(pc, u_dir))
+                # Preserve legacy promise phrasing only when it is clean and non-duplicative.
+                for pc in promises(u_text):
+                    if task_extract.is_noise_statement(pc) or task_extract.NEGATION.search(pc):
+                        continue
+                    nc = _norm_text(pc)
+                    if any(nc and (nc in p or p in nc) for p in seen_norm):
+                        continue
+                    _add_entry(pc, _fallback_meta(pc, u_dir))
 
         # Model-assisted validated items (precomputed outside write transaction).
         for ev_item, m_res in model_by_capture:
@@ -329,6 +346,8 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
         for clause, meta in entries:
             identity = [owner, when, speaker, occurrence, clause, 1,
                         None if stamp else capture_id]
+            if channel and stamp:
+                identity.append(channel)
             digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
             tid_row = conn.execute("select id from commitments where fingerprint=?", (digest,)).fetchone()
             tid = tid_row[0] if tid_row else None
@@ -337,14 +356,24 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
             if tid is None:
                 # Merge identical candidate evidence from nearby frames of the same person.
                 if direct.acceptable(name) and source in ("manual", "dashboard-text", "workbuddy-watch", "verified:workbuddy-watch", "watch"):
-                    cand_dups = conn.execute("""select t.id,t.title from commitments t
-                        where t.owner_id=? and t.status='candidate' and exists(
-                            select 1 from commitment_sources s2 join captures c2 on c2.id=s2.capture_id
-                            where s2.task_id=t.id and abs(julianday(c2.captured_at)-julianday(?))<=2.0)""",
-                        (owner, captured)).fetchall()
+                    cand_dups = conn.execute("""select t.id,t.title,s2.capture_id from commitments t
+                        join commitment_sources s2 on s2.task_id=t.id
+                        join captures c2 on c2.id=s2.capture_id
+                        where t.owner_id=? and t.status='candidate' and t.due is ?
+                            and abs(julianday(c2.captured_at)-julianday(?))<=2.0""",
+                        (owner, due_val, captured)).fetchall()
                     nc_clause = _norm_text(clause)
-                    for dup_id, dup_title in cand_dups:
-                        if _norm_text(dup_title) == nc_clause:
+                    for dup_id, dup_title, dup_cid in cand_dups:
+                        if has_meta:
+                            actor_row = conn.execute("select followup_actor from crm22_task_meta where task_id=?",
+                                                     (dup_id,)).fetchone()
+                            if actor_row and actor_row[0] != meta["followup_actor"]:
+                                continue
+                        if _norm_text(dup_title) != nc_clause:
+                            continue
+                        other = conn.execute("select group_name from capture_group_sources where capture_id=?",
+                                             (dup_cid,)).fetchone() if has_groups else None
+                        if (other[0] if other else None) == channel:
                             tid = dup_id
                             break
 
@@ -375,6 +404,11 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
 def _completion_hint(conn, item):
     if not item["event_at"]:
         return None
+    from .group_friends import group_source_map
+    group_ids = group_source_map(conn)
+    if group_ids and any(r[0] in group_ids for r in conn.execute(
+            "select capture_id from commitment_sources where task_id=?", (item["id"],))):
+        return None
     objects = set(OBJECTS.findall(item["evidence"]))
     if not objects:
         return None
@@ -383,6 +417,8 @@ def _completion_hint(conn, item):
         order by julianday(m.message_at) desc limit 100""",
         (item["owner_id"],item["speaker"],item["event_at"]))
     for cid, at, body in rows:
+        if cid in group_ids:
+            continue
         for part in re.split(r"[。；;！!\n]",body):
             if (FINISHED.search(part) and objects.intersection(OBJECTS.findall(part))
                     and not re.search(r"[?？]|没有|尚未|还没|是否|未完成|未发",part)):
@@ -442,6 +478,16 @@ def list_tasks(db, *, status="all", query="", page=1, as_of=None):
     return result
 
 
+def validate_transition(action, state, actor, progress):
+    if action in ("progress","update") and (state == "open" or action == "progress") and actor not in ("me", "other"):
+        raise ValueError("进行中的待办需明确责任人。")
+    expected = {"complete":"done", "ignore":"cancelled", "reopen":"not_started"}
+    if progress is not None and action in expected and progress != expected[action]:
+        raise ValueError("进展与待办状态不一致。")
+    if progress in ("done", "cancelled") and action not in ("complete","ignore"):
+        raise ValueError("完成或取消请分别使用 complete 或 ignore。")
+
+
 def update_task(db, *, task_id, revision, action, confirmed=False, confirmation_text="",
                 actor=None, due=None, title=None, progress_status=None, progress_note=None):
     from .store import connect, now_iso
@@ -484,6 +530,7 @@ def update_task(db, *, task_id, revision, action, confirmed=False, confirmation_
         owner = actor if actor is not None else row["actor"]
         if action == "reopen":
             owner = "unknown"
+        validate_transition(action, row["status"], owner, status_val)
         text = title.strip() if title else row["title"]
         now = now_iso()
         prev_prog = load_progress_map(conn).get(int(task_id), {})

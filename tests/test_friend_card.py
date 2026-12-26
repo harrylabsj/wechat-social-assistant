@@ -209,19 +209,72 @@ class ImportStorageTests(unittest.TestCase):
         self.assertIsNone(out["card"])
         self.assertTrue(out["ambiguous"])
         self.assertEqual(len(out["candidates"]), 2)
+        from wsa.group_friends import load_known_friends
+        self.assertNotIn("小林演示", load_known_friends(self.db))
+
+    def test_watch_default_real_import_and_manual_field_protection(self):
+        from unittest.mock import patch
+        from wsa import watch_service as watch
+        store.init_db(self.db)
+        with patch.object(watch, "_allowed", return_value=True), patch(
+                "wsa.ocr.ocr_image_observations", return_value=sample_obs()) as ocr, patch.object(
+                friend_card, "extract_avatar_photo", return_value=None):
+            policy = watch._policy(self.db)
+            self.assertTrue(policy["capture_friend_cards"])
+            disabled = dict(policy, capture_friend_cards=False)
+            self.assertIsNone(watch._try_ingest_friend_card(self.db, "test", disabled, self.img))
+            ocr.assert_not_called()
+            self.assertEqual(watch._try_ingest_friend_card(self.db, "test", policy, self.img), "card_created")
+            card = friend_card.get_friend_card(self.db, wechat_id="wx_demo_1024")["card"]
+            friend_card.update_friend_card(self.db, card_id=card["card_id"], patch={"region": "手动地区"},
+                                           confirmed=True, confirmation_text=friend_card.UPDATE_CONFIRM)
+            self.assertEqual(watch._try_ingest_friend_card(self.db, "test", policy, self.img), "card_unchanged")
+            self.assertEqual(friend_card.get_friend_card(self.db, card_id=card["card_id"])["card"]["region"], "手动地区")
+            friend_card.update_friend_card(self.db, card_id=card["card_id"], patch={"region": ""},
+                                           confirmed=True, confirmation_text=friend_card.UPDATE_CONFIRM)
+            self.assertEqual(watch._try_ingest_friend_card(self.db, "test", policy, self.img), "card_unchanged")
+            self.assertFalse(friend_card.get_friend_card(self.db, card_id=card["card_id"])["card"]["region"])
+
+    def test_preview_rejects_file_ocr_and_version_changes(self):
+        from unittest.mock import patch
+        store.init_db(self.db)
+        with patch("wsa.ocr.ocr_image_observations", return_value=sample_obs()) as ocr, patch.object(
+                friend_card, "extract_avatar_photo", return_value=None):
+            request = {"image_file": str(self.img)}
+            prev = workbuddy.call(self.db, "preview_friend_card", request)
+            args = dict(request, preview_ref=prev["preview_ref"], confirmed=True,
+                        confirmation_text=friend_card.IMPORT_CONFIRM)
+            token = workbuddy.SESSION_SCOPE.set("another-conversation")
+            try:
+                with self.assertRaises(ValueError):
+                    workbuddy.call(self.db, "import_friend_card", args)
+            finally:
+                workbuddy.SESSION_SCOPE.reset(token)
+            original = self.img.read_bytes()
+            self.img.write_bytes(original + b"x")
+            with self.assertRaises(ValueError):
+                workbuddy.call(self.db, "import_friend_card", args)
+            self.img.write_bytes(original)
+            ocr.return_value = sample_obs(region="新地区")
+            with self.assertRaises(ValueError):
+                workbuddy.call(self.db, "import_friend_card", args)
+            ocr.return_value = sample_obs()
+            self.assertTrue(workbuddy.call(self.db, "import_friend_card", args)["created"])
+            with self.assertRaises(ValueError):
+                workbuddy.call(self.db, "import_friend_card", args)
 
     def test_workbuddy_ops_with_mocked_ocr(self):
         from unittest.mock import patch
         with patch("wsa.friend_card.parse_friend_profile_image") as m:
             m.side_effect = lambda path, ocr_runner=None: dict(
-                friend_card.parse_friend_profile_observations(self.runner()(None)), _image_sha256="a" * 64, _image_name=Path(path).name)
+                friend_card.parse_friend_profile_observations(self.runner()(None)), _image_sha256=friend_card.hashlib.sha256(Path(path).read_bytes()).hexdigest(), _image_name=Path(path).name)
             prev = workbuddy.call(self.db, "preview_friend_card", {"image_file": str(self.img)})
             self.assertEqual(prev["wechat_id"], "wx_demo_1024")
             self.assertFalse(self.db.exists())
             with self.assertRaises(ValueError):
                 workbuddy.call(self.db, "import_friend_card", {"image_file": str(self.img)})
             res = workbuddy.call(self.db, "import_friend_card", {
-                "image_file": str(self.img), "confirmed": True, "confirmation_text": friend_card.IMPORT_CONFIRM})
+                "image_file": str(self.img), "preview_ref": prev["preview_ref"], "confirmed": True, "confirmation_text": friend_card.IMPORT_CONFIRM})
             self.assertTrue(res["created"])
             self.assertEqual(workbuddy.call(self.db, "list_friend_cards", {})["total"], 1)
             got = workbuddy.call(self.db, "get_friend_card", {"query": "小林演示"})
@@ -274,7 +327,7 @@ class DeskFriendCardHttpTests(unittest.TestCase):
         self.assertEqual(db.read_bytes(), before)
         # Merged contact + card layout contract
         self.assertNotIn('friend_cards:"资料卡"', page)
-        self.assertIn('const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办"}', page)
+        self.assertIn('const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办",care:"维护"}', page)
         self.assertIn("friendCardTopSection", page)
         self.assertIn("展开全部 ▾", page)
         self.assertIn("收起全部 ▴", page)
@@ -475,6 +528,7 @@ class ExtendedFieldStorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             workbuddy.call(self.db, "update_friend_card", {"card_id": cid, "patch": {"memo": "x", "confirmed": True, "confirmation_text": friend_card.UPDATE_CONFIRM, "db_path": "/tmp/x"}})
         out = workbuddy.call(self.db, "update_friend_card", {
+            "expected_updated_at": r["card"]["source"]["updated_at"],
             "card_id": cid, "patch": {"relationship": "供应商", "ai_summary": "张三为供应商对接人。"},
             "summary_source": "workbuddy_ai", "summary_basis": {"message_count": 0, "note": "仅资料卡"},
             "confirmed": True, "confirmation_text": friend_card.UPDATE_CONFIRM})

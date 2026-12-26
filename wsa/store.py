@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
@@ -546,10 +546,15 @@ def ingest_capture(
     perception_status: str = "completed",
     message_at: str | None = None,
     distinct: bool = False,
+    group_message=None,
+    _transaction=None,
     layout_frame: Path | None = None,
     layout_crop: tuple[float, float] | None = None,
 ) -> IngestResult:
-    init_db(db_path)
+    if _transaction is None:
+        init_db(db_path)
+    elif not _transaction.in_transaction:
+        raise ValueError("导入事务尚未开启。")
     captured_at = captured_at or now_iso()
     if interaction_at is _AUTO_INTERACTION:
         interaction_at = captured_at
@@ -598,27 +603,48 @@ def ingest_capture(
     )
     current_time = now_iso()
     if message_at:
-        message_at = datetime.fromisoformat(message_at).astimezone().isoformat(timespec="seconds")
+        from .speech_time import precision
+        if not isinstance(message_at,str):
+            raise ValueError("请提供 ISO 格式的消息日期或时间。")
+        parsed_at = datetime.fromisoformat(message_at)
+        accuracy = precision(message_at)
+        message_at = (parsed_at.date().isoformat() if accuracy == "day" else
+                      parsed_at.astimezone().isoformat(timespec=accuracy+"s"))
         if interaction_at is not None:
             interaction_at = message_at
     content = raw_text if pending else parsed.clean_text
     digest = _hash_text(content)
-    with connect(db_path) as conn:
-        conn.execute("begin immediate")
+    with (connect(db_path) if _transaction is None else nullcontext(_transaction)) as conn:
+        if _transaction is None:
+            conn.execute("begin immediate")
         person_id = _ensure_person(conn, parsed.contact_name, current_time)
         # Re-reading the same screen is common. A later occurrence is a new
         # event even when its text is identical. No existing hash is rewritten.
-        latest = conn.execute(
-            """select c.*, m.message_at from captures c
-               left join message_times m on m.capture_id=c.id
-               where c.person_id=? order by c.id desc limit 1""", (person_id,)
+        from . import group_friends
+        if group_message is not None:
+            if message_at or not group_message.group_name.strip() or group_message.person_name != parsed.contact_name:
+                raise ValueError("群聊来源或联系人不匹配。")
+            group_friends.ensure_group_sources_table(conn)
+        has_groups = conn.execute(
+            "select 1 from sqlite_master where type='table' and name='capture_group_sources'"
         ).fetchone()
+        private_only = (" and not exists (select 1 from capture_group_sources g where g.capture_id=c.id)"
+                        if has_groups else "")
+        latest = None
         existing = None
+        if group_message is not None:
+            existing = group_friends.recent_group_duplicate(conn, person_id, group_message, raw_text, captured_at)
+        else:
+            latest = conn.execute(
+                """select c.*, m.message_at from captures c
+                   left join message_times m on m.capture_id=c.id where c.person_id=?"""
+                + private_only + " order by c.id desc limit 1", (person_id,)
+            ).fetchone()
         if message_at:
             digest = _hash_text(digest + "|" + message_at)
             existing = conn.execute(
                 """select c.* from captures c join message_times m on m.capture_id=c.id
-                   where c.person_id=? and m.message_at=? and c.clean_text=? order by c.id desc limit 1""",
+                   where c.person_id=? and m.message_at=? and c.clean_text=?""" + private_only + " order by c.id desc limit 1",
                 (person_id, message_at, parsed.clean_text),
             ).fetchone()
         elif latest and not latest["message_at"]:
@@ -644,7 +670,8 @@ def ingest_capture(
         if not existing and conn.execute(
             "select 1 from captures where person_id=? and text_hash=?", (person_id, text_hash)
         ).fetchone():
-            text_hash = _hash_text(f"{digest}|{captured_at}|{latest['id']}")
+            last_id = conn.execute("select max(id) from captures").fetchone()[0]
+            text_hash = _hash_text(f"{digest}|{captured_at}|{last_id}")
         if existing:
             image_attached = False
             if image_path and _should_attach_duplicate_image(existing["image_path"]):
@@ -694,7 +721,7 @@ def ingest_capture(
             reviewed = conn.execute(
                 "select 1 from ocr_reviews r join ocr_observations o on o.id=r.observation_id where o.capture_id = ? limit 1", (existing["id"],)
             ).fetchone()
-            if reviewed or pending:
+            if reviewed or pending or group_message is not None:
                 if image_attached:
                     messages.refresh(conn, existing["id"])
                 return IngestResult(
@@ -727,7 +754,8 @@ def ingest_capture(
             _ensure_group_speakers(conn, parsed.contact_name, parsed.lines, interaction_at, current_time)
             bubble_pixels.save_layout(conn, existing["id"], boxes)
             messages.refresh(conn, existing["id"])
-            conn.commit()
+            if _transaction is None:
+                conn.commit()
             return IngestResult(
                 capture_id=int(existing["id"]),
                 person_id=person_id,
@@ -760,6 +788,9 @@ def ingest_capture(
             ),
         )
         capture_id = int(cursor.lastrowid)
+        if group_message is not None:
+            conn.execute("insert into capture_group_sources(capture_id, group_name) values(?, ?)",
+                         (capture_id, group_message.group_name))
         retention.register(conn, capture_id, image_path, created_by_app)
         conn.execute("insert into capture_interactions values(?,?)", (capture_id, interaction_at))
         if message_at and not pending:
@@ -783,7 +814,8 @@ def ingest_capture(
         _ensure_group_speakers(conn, parsed.contact_name, parsed.lines, interaction_at, current_time)
         bubble_pixels.save_layout(conn, capture_id, boxes)
         messages.refresh(conn, capture_id, new=True)
-        conn.commit()
+        if _transaction is None:
+            conn.commit()
 
     return IngestResult(
         capture_id=capture_id,

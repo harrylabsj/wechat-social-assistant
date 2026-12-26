@@ -23,7 +23,7 @@ small,.muted,time{color:var(--sub);font-size:12px}.pill{padding:2px 8px;border-r
 #compat{margin-bottom:10px;padding:8px 12px;border-radius:8px;background:#fff0e5;color:var(--rust);font-size:12px}
 #panes{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(310px,1fr);gap:14px;align-items:start}
 .panel{background:white;border:1px solid var(--edge);border-radius:15px;min-width:0;overflow-wrap:anywhere}
-#browse{padding:0 16px 8px}nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-bottom:1px solid var(--edge);gap:0}
+#browse{padding:0 16px 8px}nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border-bottom:1px solid var(--edge);gap:0}
 nav button,nav button[aria-pressed=true]{border:0;border-radius:0;border-bottom:3px solid transparent;padding:13px 2px 10px;background:none;font-weight:600;font-size:13px;color:var(--sub)}
 nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
 #search{width:100%;background:var(--paper);padding:10px 12px;border-radius:9px;border:1px solid var(--edge);margin:12px 0 8px}
@@ -42,6 +42,7 @@ nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
 dl{display:grid;grid-template-columns:auto 1fr;gap:8px 14px}dt{color:var(--sub)}dd,.msg p{white-space:pre-wrap;overflow-wrap:anywhere}
 .task{display:grid;gap:6px;padding:12px 0;text-align:left;width:100%;border:0;border-radius:8px;background:transparent}
 .task:hover{background:#f4f8f6}.task+.task{border-top:1px solid var(--edge)}
+.signal{border-left:3px solid #b57920;background:#fff6e6;color:#684007;padding:9px 12px;border-radius:6px;display:grid;gap:4px}.signal p{margin:0;overflow-wrap:anywhere}.signal small{color:#845a21}
 .task-actions{display:flex;gap:6px;flex-wrap:wrap}
 .msg{display:flex;flex-direction:column;align-items:flex-start;margin:13px 0;gap:4px;padding:4px;border-radius:8px}
 .msg p{border-radius:3px 12px 12px 12px;background:#f1f3f1;max-width:92%;padding:8px 11px}
@@ -52,12 +53,29 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 [hidden]{display:none!important}
 @media(max-width:760px){#panes{display:block}#detail{display:none;position:static;max-height:none}main.focus #detail{display:block}main.focus #browse,main.focus #metrics{display:none}main.focus .subbar{display:none}#metrics{gap:6px}.metric{padding:9px 8px}.metric b{font-size:21px}.metric small{font-size:11px}h1{font-size:19px}header{margin-bottom:12px}#browse{padding:0 10px}#search{font-size:16px}.entry{gap:9px}.avatar{width:30px;height:30px}#detail{padding:14px}}
 @media(max-width:385px){#metrics{grid-template-columns:repeat(2,1fr)}}
+.proposal{padding:12px 0;border-bottom:1px solid var(--edge);overflow-wrap:anywhere}
+.proposal small{display:block;margin:5px 0}
+.proposal p{margin:6px 0}
+.proposal button{margin-top:6px}
+#modes{margin:14px 0;gap:5px}#modes button{padding:7px 11px;font-weight:600}
+#insights{padding:20px 24px}#insights h2{margin-bottom:14px}#insights h3{margin:0}
+#insights .tools{margin:10px 0}#insights select,#insights input{max-width:100%;padding:9px;border:1px solid var(--edge);border-radius:8px;font:inherit}
+#insights input{min-width:0}#insights .insight{padding:17px 0 8px;border-bottom:1px solid var(--edge)}
+#insights p{margin:9px 0;line-height:1.6}#insights summary{color:var(--teal);cursor:pointer}
+#insights svg{width:100%;max-height:390px;background:var(--paper);border-radius:12px}
+.facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:16px 0}
+.facts>div{padding:14px;background:var(--paper);border-radius:12px}
+.facts strong{display:block;font-size:24px;line-height:1.55;color:var(--teal)}
+@media(max-width:680px){.facts{grid-template-columns:repeat(2,minmax(0,1fr))}#insights{padding:14px}#modes button{font-size:12px;padding:6px 8px}}
 </style></head>
 <body><main id="app">
 <header><div><h1>人脉工作台</h1><small id="stamp">正在读取社交人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="clear-filters" type="button">清空筛选</button><button id="refresh" type="button">刷新</button></div></header>
 <div class="subbar"><span id="scope">范围：有效私聊</span><span id="active-line">已确认活跃 — 人 · 时间未知 — 人</span><span id="fc-count">已收录资料卡 — 张</span><span>修改请返回对话</span></div>
 <p id="error" role="alert"></p>
 <p id="compat" hidden></p>
+<div class="tools" id="modes" aria-label="工作台功能"></div>
+<button id="back-mode" hidden>返回</button>
+<section class="panel" id="insights" hidden aria-live="polite"></section>
 <div id="metrics"></div>
 <div id="panes"><section class="panel" id="browse"><nav aria-label="人脉视图" id="tabs"></nav>
 <input id="search" type="search" autocomplete="off" placeholder="搜索姓名、公司、已确认标签或摘要" aria-label="搜索当前视图">
@@ -69,14 +87,31 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 <script nonce="__NONCE__">
 "use strict";
 const nonce=document.currentScript.nonce, $=id=>document.getElementById(id);
-const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办"};
+const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办",care:"维护"};
+const careLabels={all:"全部",action:"今日可维护",cooling:"间隔偏长",important:"核心与重要",soon:"即将到期",estimated:"日期待确认",review:"先核实",exempt:"暂停维护"};
+function careMatch(r,k){
+ const m=r.maintenance;if(!m)return false;
+ if(k==="all")return true;
+ if(k==="important")return m.health_state!=="exempt"&&["核心","重要"].includes(r.priority);
+ if(k==="action")return ["cooling","due"].includes(m.health_state);
+ if(k==="soon")return m.health_state==="due_soon";
+ if(k==="estimated")return m.action==="verify_date"&&["cooling","due"].includes(m.due_state);
+ if(k==="review")return ["review","unknown_time"].includes(m.health_state);
+ return m.health_state===k
+}
+function careOrder(r){
+ const m=r.maintenance;
+ if(careMatch(r,"action"))return 0;
+ if(careMatch(r,"estimated"))return 1;
+ return ({due_soon:2,review:3,unknown_time:4,healthy:5,exempt:6})[m.health_state]??7
+}
 const states={all:"全部状态",candidate:"待确认",open:"待办进行中",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
 const progressLabels={not_started:"未开始",in_progress:"推进中",waiting:"等待对方",blocked:"已阻塞",done:"已完成",cancelled:"已取消"};
 const actors={all:"全部参与人",me:"我来办",other:"等对方",unknown:"责任人待确认"};
-const buckets={pending:"待确认",mine:"待我处理",other:"等待对方",joint:"双方约定",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
+const buckets={review:"履约待核实",promises:"我的承诺",theirs:"对方承诺",requests:"对方请求",pending:"待确认",mine:"待我处理",other:"等待对方",joint:"双方约定",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
 const timeBasis={dated:"完整日期",inferred_year:"推断年份",relative:"相对日期",inferred_day:"当日时分推断",clock_only:"仅时分·日期未知",unknown:"时间未知"};
 const kindNames={voice:"语音",image:"图片",file:"文件",sticker:"贴图",quote:"引用回复",system:"系统",unknown:"未知"};
-let crm,capabilities=[],view="contacts",bucket=null,taskBucket=null,statusKey="all",actor="all",missing=false,current="",serial=0,savedScroll=0;
+let crm,capabilities=[],view="contacts",bucket=null,taskBucket=null,statusKey="all",actor="all",missing=false,review=false,current="",serial=0,savedScroll=0;
 const people=new Map(),entryButtons=new Map();
 function el(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n}
 function pill(s,cls=""){return el("span",s,"pill "+cls)}
@@ -84,9 +119,9 @@ function button(s,fn,pressed){const b=el("button",s);b.type="button";b.onclick=f
 function time(s){return s?new Date(s).toLocaleString("zh-CN",{hour12:false}):"—"}
 function empty(s){return el("p",s,"empty")}
 function hasCap(c){return capabilities.includes(c)}
-async function load(path){
+async function load(path,args){
  let r;
- try{r=await fetch(path,{headers:{"X-WSA-Desk":nonce},cache:"no-store"})}
+ try{r=await fetch(path,{headers:{"X-WSA-Desk":nonce,...(args?{"X-WSA-Query":encodeURIComponent(JSON.stringify(args))}:{})},cache:"no-store"})}
  catch(e){const err=Error("读取失败：无法连接本机工作台服务，请刷新或重新打开。");err.code="read_failed";throw err}
  let body={};try{body=await r.json()}catch(e){}
  if(!r.ok){const codes={no_match:"无匹配：该联系人当前不可访问。",unbound:"未绑定：尚未绑定资料库，请在对话中检查。",forbidden:"权限不足：系统拒绝读取资料库。",version_too_old:"版本过旧或结构不兼容：请在对话中处理升级。",read_failed:"读取失败：暂时无法读取资料。"};const err=Error(body.error||codes[body.code]||"读取失败");err.code=body.code||"read_failed";throw err}
@@ -102,17 +137,25 @@ function closeDetail(restore){
 }
 let savedTriggerName="";
 function resetFilters(){
- view="contacts";bucket=null;taskBucket=null;statusKey=actor="all";missing=false;$("search").value="";savedTriggerName="";closeDetail(false);renderNav();renderList()
+ view="contacts";bucket=null;taskBucket=null;statusKey=actor="all";missing=false;review=false;$("search").value="";savedTriggerName="";closeDetail(false);renderNav();renderList()
 }
 function renderNav(){
  const tabs=$("tabs"),f=$("filters"),bk=$("buckets");tabs.replaceChildren();f.replaceChildren();bk.replaceChildren();
- for(const [k,v] of Object.entries(views)){const label=v;tabs.append(button(label,()=>{view=k;bucket=null;taskBucket=null;missing=false;actor=statusKey="all";$("search").value="";closeDetail(false);renderNav();renderList()},view===k))}
+ for(const [k,v] of Object.entries(views)){const label=v;tabs.append(button(label,()=>{view=k;bucket=null;taskBucket=null;missing=false;review=false;actor=statusKey="all";$("search").value="";closeDetail(false);renderNav();renderList()},view===k))}
  $("search").placeholder=view==="contacts"?"搜索姓名、微信号、地区、标签或资料卡摘要":"搜索姓名、公司、已确认标签或摘要";
  if(view==="contacts"){
   f.append(button("资料待补全",()=>{missing=!missing;renderNav();renderList()},missing));
+  const n=crm.contacts.filter(r=>r.review_count||r.identity_warning).length;
+  f.append(button("建档待核对 · "+n,()=>{review=!review;renderNav();renderList()},review));
   for(const cat of crm.categories.slice(0,8)){f.append(button(cat.label+"·"+cat.count,()=>{bucket=bucket===cat?null:cat;renderNav();renderList()},bucket===cat))}
+ }else if(view==="care"){
+  for(const [k,label] of Object.entries(careLabels)){
+   const count=crm.contacts.filter(c=>careMatch(c,k)).length;
+   f.append(button(label+" · "+count,()=>{statusKey=k;renderNav();renderList()},statusKey===k))
+  }
+  bk.append(el("small","间隔根据可用私聊记录计算。估算日期须先核实，提醒不会自动发送。"))
  }else if(view==="tasks"){
-  if(taskBucket==="joint"||hasCap("crm22.task_meta"))for(const [k,v] of Object.entries(buckets)){if(k==="joint"&&!hasCap("crm22.task_meta"))continue;bk.append(button(v,()=>{taskBucket=taskBucket===k?null:k;renderList()},taskBucket===k))}
+  if(taskBucket==="joint"||hasCap("crm22.task_meta"))for(const [k,v] of Object.entries(buckets)){if(k==="joint"&&!hasCap("crm22.task_meta"))continue;bk.append(button(v,()=>{taskBucket=taskBucket===k?null:k;renderNav();renderList()},taskBucket===k))}
   f.append(select(states,statusKey,"状态筛选",v=>statusKey=v),select(actors,actor,"参与人筛选",v=>actor=v));
  }else{
   f.append(button("全部",()=>{bucket=null;renderNav();renderList()},bucket===null));
@@ -129,15 +172,29 @@ function taskInfo(t,onLocate){
  }
  if(t.group_name)tags.append(pill("来自群聊："+t.group_name,"good"));
  if(t.joint)tags.append(pill("双方约定","good"));
- tags.append(pill("参与执行："+(actors[effActor(t)]||"待确认")));
+ if(t.commitment_label&&!t.joint&&!t.group_name)tags.append(pill(t.commitment_label));
+ const owner=t.actor&&t.actor!=="unknown"?"已确认":"推测";
+ tags.append(pill(effActor(t)==="unknown"?"责任人待核实":owner+" · "+actors[effActor(t)]));
  if(t.historical_review)tags.append(pill("历史约见·待核对","warn"));
- n.append(tags,el("b",t.title),el("small",(t.due?"截止 "+t.due+(t.due_basis&&t.due_basis!=="unknown"?"（推算日期）":""):"未定期限")));
+ const basis={explicit_date:"原文日期",relative_day:"相对日期推算",weekday:"星期推算",month_end:"月底推算",confirmed:"已核对"};
+ n.append(tags,el("b",t.title),el("small",t.due?"截止 "+t.due+" · "+(basis[t.due_basis]||"日期待核对"):"未定期限"));
+ if(t.review_warning)n.append(el("small",t.review_warning));
+ const hint=t.lifecycle_hint;
+ if(hint){
+  const box=el("div",null,"signal");
+  box.append(el("strong",hint.label+" · 待核实"),el("small",hint.proposed_due?"建议日期 "+hint.proposed_due:"尚未更改待办"));
+  if(onLocate)box.append(el("p",hint.excerpt),el("small","采集于 "+time(hint.captured_at)));
+  n.append(box)
+ }
  if(t.progress_note)n.append(el("p","进展备注："+t.progress_note));
  if(t.evidence&&t.evidence!==t.title)n.append(el("p",t.evidence,"muted"));
- if(onLocate){const act=el("div",null,"task-actions");act.append(button("定位证据",()=>onLocate(t)));n.append(act)}
+ if(onLocate){const act=el("div",null,"task-actions");act.append(button("定位证据",()=>onLocate(t)));if(hint)act.append(button("定位后续消息",()=>onLocate({primary_message:hint.evidence_ref})));n.append(act)}
  return n
 }
 function matchTask(t,q){
+ if(taskBucket==="review"&&!t.lifecycle_hint&&!t.review_warning)return false;
+ const kind={promises:"my_promise",theirs:"their_promise",requests:"their_request"}[taskBucket];
+ if(kind&&(t.commitment_kind!==kind||!["candidate","open"].includes(t.status)))return false;
  if(taskBucket==="pending"&&t.status!=="candidate")return false;
  if(taskBucket==="mine"&&!(effActor(t)==="me"&&(t.status==="candidate"||t.status==="open")))return false;
  if(taskBucket==="other"&&!(effActor(t)==="other"&&(t.status==="candidate"||t.status==="open")))return false;
@@ -236,10 +293,12 @@ function renderList(){
  const root=$("results"),q=$("search").value.trim().toLowerCase(),tasks=view==="tasks";root.replaceChildren();entryButtons.clear();
  const matches=(tasks?crm.tasks:crm.contacts).filter(r=>{
   if(tasks)return matchTask(r,q);
+  if(view==="care"&&!careMatch(r,statusKey))return false;
   const tagsText=(r.tag_list||[]).join(" "),fcText=r.friend_card?cardText(r.friend_card):"";
-  return (!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.wechat_id||"",r.company,tagsText,r.summary||"",fcText].join(" ").toLowerCase().includes(q)
+  return (!review||r.review_count||r.identity_warning)&&(!bucket||bucket.members.includes(r.name))&&(!missing||r.missing_fields.length)&&[r.name,r.wechat_id||"",r.company,r.role,r.industry,r.region,tagsText,r.summary||"",fcText].join(" ").toLowerCase().includes(q)
  });
- const extraCards=(view==="contacts"&&!bucket&&!missing)?unlinkedCards().filter(fc=>!q||cardText(fc).includes(q)):[];
+ if(view==="care")matches.sort((a,b)=>careOrder(a)-careOrder(b)||b.maintenance.score-a.maintenance.score);
+ const extraCards=(view==="contacts"&&!bucket&&!missing&&!review)?unlinkedCards().filter(fc=>!q||cardText(fc).includes(q)):[];
  $("count").textContent=tasks?("共 "+matches.length+" 项"):("共 "+(matches.length+extraCards.length)+" 位"+(extraCards.length?("（含 "+extraCards.length+" 张独立资料卡）"):""));
  if(!matches.length&&!extraCards.length)root.append(empty(q?"无匹配：换个关键词试试":"尚无数据：当前条件下暂无记录"));
  for(const row of matches){
@@ -249,15 +308,26 @@ function renderList(){
   const rph=!tasks&&row.friend_card?fcPhoto(row.friend_card,36):null;
   if(!tasks)b.append(rph||el("span",Array.from(row.name)[0],"avatar"));
   info.append(el("b",row.name));
-  if(tasks){b.onclick=()=>{savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name,{locate:row})};info.append(taskInfo(row))}
+  if(view==="care"){
+   const m=row.maintenance,pills=el("span",null,"chips");
+   pills.append(pill(m.label,careOrder(row)<=1?"warn":"good"));
+   if(row.priority)pills.append(pill(row.priority));
+   if(m.action==="draft")pills.append(pill("有草稿","good"));
+   const timing=m.days_since_last==null?"":(m.action==="verify_date"?"估算约 ":"距上次联系 ")+m.days_since_last+" 天 · ";
+   info.append(pills,el("small",timing+(m.cadence_days?"周期 "+m.cadence_days+" 天":"免维护")));
+   if(m.next_due_date&&m.action!=="verify_date")info.append(el("small","计划维护日 "+m.next_due_date))
+  }else if(tasks){b.onclick=()=>{savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name,{locate:row})};info.append(taskInfo(row))}
   else{
    const pills=el("span",null,"chips");pills.append(pill(row.category||"未分类","good"));
+   if(row.review_count)pills.append(pill("建档待核对 "+row.review_count,"warn"));
    if(row.friend_card)pills.append(pill("资料卡","good"));
    for(const t of row.tag_list)pills.append(pill("#"+t));
    if(row.priority)pills.append(pill(row.priority));
    if(row.candidate_count)pills.append(pill(row.candidate_count+" 项待确认","warn"));
    if(row.open_count)pills.append(pill(row.open_count+" 项进行中","good"));
-   info.append(pills,el("span",row.summary,"preview"),el("small","最近互动 "+(row.last_interaction_at?time(row.last_interaction_at):"时间未知")));
+   const timing=row.maintenance||{};
+   const last=timing.last_day?(timing.estimated?"分段日期估算 ":"最近互动 ")+timing.last_day:("最近互动 "+(row.last_interaction_at?time(row.last_interaction_at):"时间未知"));
+   info.append(pills,el("span",row.summary,"preview"),el("small",last));
   }
   b.append(info,el("span","›","arrow"));root.append(b)
  }
@@ -301,10 +371,16 @@ async function detail(name,opt){
   dl.append(el("dt","主分类"),el("dd",c.category||"未分类"));
   const tagText=(c.tag_list||[]).join("、");
   dl.append(el("dt","长期标签"),el("dd",tagText||"无标签"));
-  for(const [key,label] of Object.entries({wechat_id:"微信号",priority:"重要程度",company:"公司",role:"职务",context:"认识渠道",next_followup:"下次跟进",notes:"备注"})){
+  for(const [key,label] of Object.entries({wechat_id:"微信号",priority:"重要程度",company:"公司",role:"职务",industry:"行业",region:"地区",context:"认识渠道",next_followup:"下次跟进",notes:"备注"})){
    if(c[key])dl.append(el("dt",label),el("dd",c[key]))
   }
   profile.append(dl);root.append(profile);
+  const incoming=c.timeline.filter(m=>m.direction==="incoming"&&!m.group_name);
+  const exact=incoming.filter(m=>m.message_at).length,dayOnly=incoming.filter(m=>m.message_date&&!m.message_at).length,estimated=incoming.filter(m=>m.estimated_date).length;
+  const coverage=section("私聊来信时间 · "+incoming.length+" 条");
+  coverage.append(el("p","有时分 "+exact+" · 仅日期 "+dayOnly+" · 分段估算 "+estimated+" · 日期未知 "+(incoming.length-exact-dayOnly-estimated)));
+  coverage.append(el("small","仅统计可辨识的对方来信。可在对话中核实某条原话的发言日期。"));
+  root.append(coverage);
   const conv=section("谈话时间线 · "+c.timeline.length+" 条");
   conv.append(el("small","分段标记与采集时间分开显示；仅见时分或回看历史时不推断当天日期。"));
   const stream=el("ol"),timelineNodes=[];
@@ -314,8 +390,13 @@ async function detail(name,opt){
    const li=el("li",null,"msg "+side+(media?" media":""));
    if(m.evidence_id)li.dataset.eid=m.evidence_id;
    li.dataset.text=(m.summary||"").replace(/\s+/g,"");
-   if(m.time_anchor||m.anchor_raw){const label=m.anchor_raw||time(m.time_anchor);li.append(el("time","标记："+label+(m.time_quality==="clock_only"?"（日期未知）":"")))}
-   else{li.append(el("time","时间标记未知"))}
+   if(m.message_at)li.append(el("time","消息时间："+(m.time_precision==="minute"?new Date(m.message_at).toLocaleString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}):time(m.message_at))));
+   else if(m.message_date)li.append(el("time","发言日期："+m.message_date+" · 时分未知"));
+   else if(m.estimated_date)li.append(el("time","估算日期："+m.estimated_date+(m.date_source==="bounded"?" · 相邻消息推断":" · 分段标记 "+(m.anchor_raw||""))));
+   else if(m.time_anchor||m.anchor_raw){const label=m.anchor_raw||time(m.time_anchor);li.append(el("time","标记："+label+(m.time_quality==="clock_only"?"（日期未知）":"")))}
+   else{li.append(el("time","发言日期未知"))}
+   if(m.time_window)li.append(el("small","推定范围 "+time(m.time_window.start)+" 至 "+time(m.time_window.end)));
+   if(m.capture_date)li.append(el("small","采集日 "+m.capture_date+(m.corrected?" · 已核对文字":"")));
    const spHead=el("div",null,"chips");
    spHead.append(el("strong",m.speaker+(media?"（"+(kindNames[m.kind]||"媒体")+"）":"")));
    if(m.group_name)spHead.append(pill("来自群聊："+m.group_name,"good"));
@@ -331,6 +412,63 @@ async function detail(name,opt){
    locateHint.hidden=true;
    node.scrollIntoView({block:"center",behavior:"smooth"});node.classList.add("highlight");setTimeout(()=>node.classList.remove("highlight"),2600)
   };
+  const sourceLink=(block,item)=>{
+   if(!item.evidence_id)return;
+   if(item.source==="朋友资料卡"){block.append(el("small","来自上方资料卡"));return}
+   if(timelineNodes.some(n=>n.dataset.eid===item.evidence_id)){
+    block.append(button("定位原话",()=>locate({primary_message:item.evidence_id})))
+   }
+  };
+  if(c.maintenance){
+   const m=c.maintenance,plan=section("关系维护 · "+m.label);
+   plan.append(el("p",m.reason));
+   if(m.next_due_date)plan.append(el("small",(m.time_is_estimated?"估算日期，待核实 · ":"计划维护日 · ")+m.next_due_date));
+   if(m.usual_gap_days)plan.append(el("p","近期有效互动日的典型间隔为 "+m.usual_gap_days+" 天。"));
+   for(const change of m.feedback_effects)plan.append(el("p",change,"muted"));
+   if(m.draft){
+    const draft=el("div",null,"proposal");
+    draft.append(el("strong","问候草稿 · 未发送"),el("p",m.draft));
+    plan.append(draft)
+   }
+   if(m.action==="check_context")plan.append(el("small","缺少合适话题，暂不拟稿。"));
+   if(m.evidence_id)sourceLink(plan,m);
+   if(m.action==="verify_date"||m.health_state==="unknown_time")plan.append(el("p","可在专家对话中确认上次实际联系的日期。","muted"));
+   root.append(plan)
+  }
+  if(c.review_count){
+   const reviewPanel=section("建档待核对");
+   reviewPanel.append(el("small","下列内容尚未写入正式档案。请在专家对话中确认或更正。"));
+   for(const a of c.alias_candidates||[])reviewPanel.append(el("p",a.name+" · "+a.reason));
+   for(const it of c.profile_candidates||[]){
+    const row=el("div",null,"proposal");
+    row.append(el("strong",it.label+" · "+it.value),el("small",it.source+" · 采集于 "+time(it.captured_at)));
+    if(it.current)row.append(el("p","现有档案："+it.current));
+    for(const h of it.history||[])row.append(el("small","较早记录："+h.value+" · "+time(h.captured_at)));
+    sourceLink(row,it);reviewPanel.append(row)
+   }
+   root.append(reviewPanel)
+  }
+  if(c.portrait){
+   const p=c.portrait,block=section("动态人脉画像");
+   block.append(el("small",p.identity_warning?"身份待核对，已暂停分析。":p.evidence_count?
+    "本地规则 · 最近 "+p.evidence_count+" 条可用私聊来信 · 采集至 "+time(p.last_incoming_at):"暂无可用的私聊来信，不推断关系。"));
+   const line=(label,value,item)=>{
+    const row=el("div",null,"proposal");row.append(el("strong",label),el("p",value));sourceLink(row,item);block.append(row)
+   };
+   if(p.last_private_capture_at)block.append(el("p","最近私聊采集 · "+time(p.last_private_capture_at)+(p.last_direction==="incoming"?" · 对方来信":" · 我方发出")));
+   for(const change of p.card_changes||[])block.append(el("p",time(change.changed_at)+" · 资料卡更新："+change.fields.join("、")));
+   if(p.outreach_paused)block.append(pill("已暂停主动联系","warn"));
+   if(p.stage)line("沟通阶段 · 推断",p.stage.label,p.stage);
+   if(p.need)line("需求线索 · 原话",p.need.excerpt,p.need);
+   if(p.topics.length){const chips=el("div",null,"chips");for(const t of p.topics)chips.append(button(t.label,()=>locate({primary_message:t.evidence_id})));block.append(chips)}
+   if(p.next_step)line(p.next_step.source,p.next_step.text+(p.next_step.due?" · "+p.next_step.due:""),p.next_step);
+   if(p.evidence_count&&!p.stage&&!p.need&&!p.topics.length){
+    block.append(el("p","暂未识别出明确需求或合作阶段。"));
+    const last=p.key_messages[p.key_messages.length-1];
+    if(last)line("最近来信",last.excerpt,last)
+   }
+   root.append(block)
+  }
   if(!c.tasks.length)tasks.append(el("small","暂无关联待办"));
   c.tasks.forEach(t=>tasks.append(taskInfo(t,locate)));
   root.append(tasks);
@@ -348,14 +486,164 @@ function renderMetrics(data){
   ["tasks","待办",crm.tasks.filter(t=>t.status!=="done"&&t.status!=="ignored").length,`候选 ${crm.tasks.filter(t=>t.status==="candidate").length} · 完成 ${crm.tasks.filter(t=>t.status==="done").length}`]
  ];
  for(const [key,label,val,sub] of mdefs){
-  const m=button("",()=>{if(view!==key){view=key;bucket=null;taskBucket=null;missing=false;statusKey=actor="all";$("search").value="";closeDetail(false);renderNav();renderList()}window.scrollTo(0,0)});
+  const m=button("",()=>{if(view!==key){view=key;bucket=null;taskBucket=null;missing=false;review=false;statusKey=actor="all";$("search").value="";closeDetail(false);renderNav();renderList()}window.scrollTo(0,0)});
   m.className="metric"+(view===key?" active":"");m.append(el("b",val!=null?String(val):"—"),el("small",label),el("small",sub));$("metrics").append(m)
  }
  const active=st.active_7d!=null?st.active_7d:crm.contacts.filter(c=>c.last_interaction_at).length;
- const unknown=st.interaction_unknown_count!=null?st.interaction_unknown_count:crm.contacts.filter(c=>!c.last_interaction_at).length;
- $("active-line").textContent=`已确认活跃 ${active} 人 · 时间未知 ${unknown} 人`;
+ const unknown=crm.contacts.filter(c=>!c.last_interaction_at&&!c.maintenance?.last_day).length;
+ const estimated=crm.contacts.filter(c=>c.maintenance?.estimated&&c.maintenance?.last_day).length;
+ $("active-line").textContent=`已确认活跃 ${active} 人 · 日期估算 ${estimated} 人 · 时间未知 ${unknown} 人`;
  $("fc-count").textContent="已收录资料卡 "+friendCards().length+" 张";
 }
+const sections={directory:"通讯录",brief:"今日秘书",quality:"数据质量",opportunities:"商业机会",resources:"找资源",matches:"双向匹配",network:"关系图谱",report:"经营分析",draft:"写草稿"};
+const issueLabels={time:"时间不全",duplicate:"疑似重复",noise:"识别噪声",identity:"身份待核",direction:"方向未知",career:"资料变化",task:"待办复核"};
+let mode="directory",seq=0,params={},lastMode="",lastArgs={};
+const reportLabels={first_observed:"首次采集人数",active:"有效互动人数",first_outgoing:"我先发言",first_incoming:"对方先发言",first_uncertain:"先后待核实",incoming_contacts:"来信人数",outgoing_contacts:"发出人数",incoming:"收到消息",outgoing:"发出消息",opportunities:"新机会线索",estimated_opportunities:"未定日机会采集",completed:"已完成待办",estimated_messages:"日期仅估算",undated_observations:"缺少日期的采集",unknown_direction:"方向未知"};
+function navModes(){
+ $("modes").replaceChildren(...Object.entries(sections).map(([key,title])=>button(title,()=>{lastMode="";openMode(key)},mode===key)));
+}
+function choosePerson(title,value){
+ const s=el("select");s.setAttribute("aria-label",title);s.append(new Option(title,""));
+ for(const n of people.keys())s.append(new Option(n,n));s.value=value||"";return s
+}
+function evidence(r,ref){
+ return button(ref?"查看原话":"查看联系人",async()=>{
+  const old=mode, args=params;
+  await openMode("directory");lastMode=old;lastArgs=args;
+  $("back-mode").hidden=false;$("back-mode").textContent="返回"+sections[old];
+  await detail(r,{locate:ref?{primary_message:ref}:null})
+ })
+}
+function tiles(root,rows){
+ const grid=el("div",null,"facts");
+ for(const [title,n,sub] of rows){
+  const box=el("div");box.append(el("small",title),el("strong",String(n??"—")));
+  if(sub)box.append(el("small",sub));grid.append(box)
+ }
+ root.append(grid)
+}
+function lineItem(root,title,tag,body,meta){
+ const n=el("article",null,"insight"),header=el("div",null,"line");
+ header.append(el("h3",title),pill(tag,"good"));n.append(header);
+ if(body)n.append(el("p",body));if(meta)n.append(el("small",meta));
+ const actions=el("div",null,"tools");n.append(actions);root.append(n);return actions
+}
+function graphView(root,d){
+ if(!d.nodes?.length)return;
+ const nodes=d.nodes.filter(n=>n.degree).slice(0,12);
+ if(!nodes.length)return;
+ const svg=(tag,attrs)=>{const e=document.createElementNS("http://www.w3.org/2000/svg",tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);return e};
+ const g=svg("svg",{viewBox:"0 0 720 370",role:"img","aria-label":"关系线索图，连线仅代表共同依据"});
+ const pos=new Map(nodes.map((n,i)=>{const a=(i-1)*2*Math.PI/Math.max(1,nodes.length-1);return [n.name,i?[360+235*Math.cos(a),180+139*Math.sin(a)]:[360,180]]}));
+ for(const e of d.items){const a=pos.get(e.a),b=pos.get(e.b);if(a&&b)g.append(svg("line",{x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:"#9bbeb6","stroke-width":1.6}))}
+ for(const [name,[x,y]] of pos){
+  const primary=name===nodes[0].name;
+  g.append(svg("circle",{cx:x,cy:y,r:primary?10:7,fill:primary?"#bc672b":"#196658"}));
+  const text=svg("text",{x,y:y+25,"text-anchor":"middle",fill:"#19483f","font-size":15});
+  text.textContent=Array.from(name).slice(0,10).join("");g.append(text)
+ }
+ root.append(g,el("small","图示本页线索及连接数靠前的最多 12 人。共同公司、标签或群聊不能证明彼此认识。"));
+ const chips=el("div",null,"tools");for(const n of nodes.slice(0,5))chips.append(pill(n.name+" · "+n.degree+" 人"));
+ root.append(chips,el("p","行业分布　"+Object.entries(d.industries).map(([k,n])=>k+" "+n).join("　")))
+}
+function controls(root,key,a){
+ const bar=el("div",null,"tools");root.append(bar);
+ function filter(k,label,list){
+  const s=el("select");s.setAttribute("aria-label",label);
+  for(const [id,title] of Object.entries(list))s.append(new Option(title,id));
+  s.value=a[k]||"";s.onchange=()=>openMode(key,s.value?{[k]:s.value}:{});bar.append(s)
+ }
+ if(key==="quality"){
+  filter("kind","问题类型",{"":"全部问题",...issueLabels});
+  bar.append(button("更正记录",()=>openMode("history")))
+ }
+ if(key==="history")bar.append(button("返回数据质量",()=>openMode("quality")));
+ if(key==="opportunities")filter("stage","机会阶段",Object.fromEntries(["","待核实","已确认","沟通中","已报价","试用中","已成交","已关闭"].map(v=>[v,v||"全部阶段"])));
+ if(key==="report"){
+  const day=el("input");day.type="date";day.setAttribute("aria-label","统计截至日");day.value=a.day||"";
+  const update=period=>openMode(key,day.value?{day:day.value,period}:{period});
+  for(const [p,label] of Object.entries({day:"日报",week:"周报",month:"月报"}))bar.append(button(label,()=>update(p),(a.period||"week")===p));
+  day.onchange=()=>update(a.period||"week");bar.append(day)
+ }
+ if(key==="resources"){
+  const q=el("input");q.placeholder="行业、能力或关键词";q.value=a.query||"";
+  const search=()=>openMode(key,q.value.trim()?{query:q.value.trim()}:{});
+  q.onkeydown=e=>{if(e.key==="Enter")search()};bar.append(q,button("匹配资源",search))
+ }
+ if(key==="network"){
+  const start=choosePerson("起点",a.start),end=choosePerson("终点",a.end);
+  bar.append(start,end,button("查找路径",()=>{if(start.value&&end.value)openMode(key,{start:start.value,end:end.value})}),button("全部关系",()=>openMode(key)))
+ }
+ if(key==="draft"){
+  const name=choosePerson("选择联系人",a.name),scene=el("select");scene.setAttribute("aria-label","沟通场景");
+  for(const x of ["回复","合作","问候","节日","生日"])scene.append(new Option(x,x));
+  scene.value=a.scene||"回复";bar.append(name,scene,button("生成草稿",()=>{if(name.value)openMode(key,{name:name.value,scene:scene.value})}))
+ }
+}
+async function openMode(key,args={}){
+ const ticket=++seq;mode=key;params=args;navModes();
+ const home=key==="directory",root=$("insights");
+ $("back-mode").hidden=true;$("panes").hidden=!home;$("metrics").hidden=!home;root.hidden=home;
+ $("app").classList.remove("focus");serial++;current="";$("detail").replaceChildren();
+ if(home){resetFilters();renderMetrics({});return}
+ root.replaceChildren(el("h2",sections[key]||"更正记录"));controls(root,key,args);
+ if(key==="draft"&&!args.name){root.append(empty("选择联系人与场景，草稿仅供本人审阅。"));return}
+ const waiting=empty("正在读取本机资料…");root.append(waiting);
+ try{
+  const d=await load("/insights",{view:key,...args});if(ticket!==seq)return;waiting.remove();
+  if(key==="quality"){
+   const c=d.coverage;
+   tiles(root,[["私聊来信",c.total],["确切日期覆盖",c.confirmed_percent==null?"—":c.confirmed_percent+"%",c.exact+" 条含时间，"+c.day+" 条仅日期"],["估算日期",c.estimated],["未知日期",c.unknown]]);
+   root.append(el("small","分段日期与人工核验一致率 "+(c.agreement_percent==null?"暂无样本":c.agreement_percent+"%")+" · 样本 "+c.verified_samples+" 条。修正请在专家对话中确认，原始采集保留。"))
+  }
+  if(key==="brief"){
+   tiles(root,[["今日重点",d.actions.length],["活跃机会",d.opportunities],["匹配线索",d.matches],["待确认事项",d.pending_review]]);
+   d.actions.forEach((x,i)=>lineItem(root,(i+1)+" · "+x.name,x.kind,x.text,x.draft).append(evidence(x.name)));
+   if(d.pairing)lineItem(root,d.pairing.need+" / "+d.pairing.provider,"潜在匹配",d.pairing.matched.join("、"),"仅供核实，介绍前需征得双方同意").append(button("查看匹配",()=>openMode("matches")));
+   if(!d.actions.length)root.append(empty("当前没有需要优先处理的事项。"));return
+  }
+  if(key==="report"){
+   root.append(el("p",d.current.start+" 至 "+d.current.end+"　对比 "+d.previous.start+" 至 "+d.previous.end));
+   tiles(root,Object.entries(reportLabels).map(([k,label])=>[label,d.current[k],"上期 "+d.previous[k]+"　变化 "+(d.delta[k]>0?"+":"")+d.delta[k]]));
+   root.append(el("p","当前未完成 "+d.snapshot.open_tasks+" 项　间隔偏长 "+d.snapshot.cooling+" 人"),el("small",d.note));return
+  }
+  if(key==="draft"){
+   lineItem(root,d.name+" · "+d.scene,d.tone+" · 未发送",d.draft,d.source+" · 参考本人近期 "+d.sample_count+" 条发言").append(evidence(d.name,d.evidence_id));
+   root.append(el("small","请核对语境和日期后自行发送。可在专家对话中反馈喜欢的语气。"));return
+  }
+  if(key==="network")graphView(root,d);
+  const rows=d.path||d.items||[];
+  if(!rows.length)root.append(empty(key==="network"?"暂未发现有依据的关联。":"当前没有匹配记录。"));
+  for(const r of rows){
+   if(key==="history")lineItem(root,r.name,({text:"文字更正",exclude:"排除标记",style:"语气偏好",opportunity:"机会跟进",time:"时间更正"})[r.kind]||r.kind,time(r.at),"最新记录 · 可在专家对话中核实后撤销");
+   if(key==="quality")lineItem(root,r.name,issueLabels[r.kind],r.reason,r.estimate?"分段估算 "+r.estimate:r.observed?"采集日 "+r.observed:"").append(evidence(r.name,r.evidence_id));
+   if(key==="opportunities"){
+    const x=r.signals[r.signals.length-1];
+    const bar=lineItem(root,r.name+" · "+r.kind,r.suspended?"需求有变":r.stage,r.next_step,[r.company,r.topics.join("、"),"意向推断 "+r.intent,r.reason,r.due?"跟进日 "+r.due:"",r.last_date?"发言日 "+r.last_date:"最近采集 "+r.last_observed].filter(Boolean).join("　"));
+    bar.append(evidence(r.name,r.stop_evidence?.evidence_id||x.evidence_id));
+    const more=el("details");more.append(el("summary","查看需求依据"));if(r.stop_evidence)more.append(el("p","后续变化 · "+r.stop_evidence.excerpt));for(const s of r.signals)more.append(el("p",s.signal+" · "+s.excerpt));bar.parentElement.append(more)
+   }
+   if(key==="resources"){
+    const fields=r.confirmed||r.fields||{},clues=r.evidence||Object.values(r.clues||{});
+    lineItem(root,r.name,r.priority||"资源线索",(r.matched||r.topics).join("、")||"档案匹配",[...Object.values(fields),r.reason].filter(Boolean).join(" · ")).append(evidence(r.name,clues[0]?.evidence_id))
+   }
+   if(key==="matches"){
+    const bar=lineItem(root,r.need+" → "+r.provider,"待双方核实",r.matched.join("、"),"左侧为需求方，右侧为资源方。未发送或介绍。");
+    bar.append(button("查看需求",()=>evidence(r.need,r.need_evidence.evidence_id).click()),button("查看资源方",()=>evidence(r.provider,r.provider_evidence[0]?.evidence_id).click()))
+   }
+   if(key==="network"){
+    const bar=lineItem(root,(r.source||r.a)+" — "+(r.target||r.b),r.kind,r.basis,"关联线索，非已确认关系");
+    bar.append(evidence(r.a,r.evidence_refs[0]),button("查看 "+r.b,()=>evidence(r.b,r.evidence_refs[1]).click()))
+   }
+  }
+  if(d.total>20){
+   const pg=el("div",null,"tools");if(d.page>1)pg.append(button("上一页",()=>openMode(key,{...args,page:d.page-1})));
+   pg.append(el("small","第 "+d.page+" 页 · 共 "+d.total+" 项"));if(d.more)pg.append(button("下一页",()=>openMode(key,{...args,page:d.page+1})));root.append(pg)
+  }
+ }catch(err){if(ticket===seq)waiting.textContent=err.message}
+}
+$("back-mode").onclick=()=>openMode(lastMode,lastArgs);
+
 async function refresh(){
  const prevView=view,prevBucket=bucket?bucket.value:null,prevTaskBucket=taskBucket;serial++;$("refresh").disabled=true;
  try{
@@ -366,6 +654,7 @@ async function refresh(){
   $("compat").textContent=compatMsg;$("compat").hidden=!compatMsg;
   view=prevView==="friend_cards"?"contacts":prevView;taskBucket=prevTaskBucket;
   bucket=prevBucket!==null&&(view==="tags"||view==="categories")?crm[view].find(r=>r.value===prevBucket)||null:null;
+  navModes();if(mode!=="directory"){await openMode(mode,params);return}
   renderMetrics(data);renderNav();renderList();
   if(current&&people.has(current))await detail(current);
   else if(current&&current.indexOf("card:")===0){const fc=friendCards().find(x=>"card:"+x.card_id===current);if(fc)showCardOnlyDetail(fc,current);else closeDetail(false)}
@@ -376,7 +665,7 @@ async function refresh(){
 }
 const initialHash=location.hash;
 if(initialHash==="#friend_cards"){view="contacts";if(history.replaceState)history.replaceState(null,"","#contacts");}
-window.addEventListener("hashchange",()=>{if(location.hash==="#friend_cards"){view="contacts";bucket=null;missing=false;$("search").value="";renderNav();renderList();}});
-$("search").oninput=renderList;$("refresh").onclick=refresh;$("clear-filters").onclick=resetFilters;
+window.addEventListener("hashchange",()=>{if(location.hash==="#friend_cards"){view="contacts";bucket=null;missing=false;review=false;$("search").value="";renderNav();renderList();}});
+$("search").oninput=renderList;$("refresh").onclick=refresh;$("clear-filters").onclick=()=>openMode("directory");
 refresh()
 </script></body></html>

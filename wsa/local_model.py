@@ -62,7 +62,7 @@ def _installed_model():
     raise Unavailable("not_installed")
 
 
-def _apple(prompt=None):
+def _apple(prompt=None, *, instructions=INSTRUCTIONS):
     if sys.platform!="darwin" or not platform.mac_ver()[0] or int(platform.mac_ver()[0].split(".")[0]) < 26:
         raise Unavailable("unsupported_os")
     from .ocr import BINARY_ROOT, PACKAGED_SOURCE_ROOT, _needs_build
@@ -72,7 +72,7 @@ def _apple(prompt=None):
     try:
         if _needs_build(source,helper):
             _compile_swift(source,helper,extra_args=["-parse-as-library"],timeout=120)
-        payload = json.dumps({"instructions":INSTRUCTIONS,"prompt":prompt}) if prompt else ""
+        payload = json.dumps({"instructions":instructions,"prompt":prompt}) if prompt else ""
         proc = subprocess.run([str(helper)] + ([] if prompt else ["--status"]),input=payload,
                               capture_output=True,text=True,timeout=45 if prompt else 6)
     except (OSError,RuntimeError,subprocess.SubprocessError) as exc:

@@ -22,7 +22,7 @@ import unicodedata
 from . import crm, direct, identity
 from .layout import UNASSIGNED
 from .observations import OCRObservation
-from .store import connect, ingest_capture, now_iso
+from .store import ingest_capture, now_iso
 from .timeline import CLOCK, _join_bubble_rows, normalized
 
 GROUP_SOURCES_DDL = """
@@ -51,7 +51,10 @@ class GroupFriendMessage:
 
 
 def ensure_group_sources_table(conn: sqlite3.Connection) -> None:
-    conn.executescript(GROUP_SOURCES_DDL)
+    # executescript would commit the in-flight capture before its source.
+    for statement in GROUP_SOURCES_DDL.split(";"):
+        if statement.strip():
+            conn.execute(statement)
 
 
 def group_source_map(conn: sqlite3.Connection) -> dict[int, str]:
@@ -125,7 +128,14 @@ def load_known_friends(db: Path | str) -> dict[str, str]:
     path = Path(db).resolve()
     if not path.is_file():
         return {}
-    mapping: dict[str, str] = {}
+    candidates: dict[str, set[str]] = {}
+    blocked_keys: set[str] = set()
+    card_aliases: set[str] = set()
+
+    def register(key, target):
+        if key:
+            candidates.setdefault(key, set()).add(target)
+
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
         conn.execute("pragma query_only=on")
         hidden = crm.hidden_names(conn)
@@ -136,15 +146,16 @@ def load_known_friends(db: Path | str) -> dict[str, str]:
             if not name or name in UNASSIGNED or not direct.acceptable(name):
                 continue
             canonical = link_map.get(name, name)
-            if canonical in hidden or not direct.acceptable(canonical):
+            if name in hidden or canonical in hidden or not direct.acceptable(canonical):
+                blocked_keys.update((_norm_key(name), _norm_key(canonical)))
                 continue
             id_to_canonical[int(pid)] = canonical
             k_name = _norm_key(name)
             k_canon = _norm_key(canonical)
             if k_name:
-                mapping[k_name] = canonical
+                register(k_name, canonical)
             if k_canon:
-                mapping[k_canon] = canonical
+                register(k_canon, canonical)
         # Also include imported friend-card nicknames/remarks that link to a local person
         # (or stand as imported friends).
         if conn.execute(
@@ -153,18 +164,26 @@ def load_known_friends(db: Path | str) -> dict[str, str]:
             for pid, nick, remark in conn.execute(
                 "select person_id, nickname, remark from contact_friend_cards"
             ):
+                aliases = {_norm_key(value) for value in (nick, remark) if value}
+                # Separate cards can share a display name even when neither has a people row.
+                blocked_keys.update(aliases & card_aliases)
+                card_aliases.update(aliases)
                 target = id_to_canonical.get(int(pid)) if pid is not None else None
+                if pid is not None and not target:
+                    blocked_keys.update(aliases)
+                    continue  # Never resurrect a hidden person through a card alias.
                 if not target:
                     cand = (remark or nick or "").strip()
                     if cand and direct.acceptable(cand) and cand not in hidden:
                         target = cand
                 if not target:
+                    blocked_keys.update(aliases)
                     continue
                 for alias in (nick, remark):
                     k = _norm_key(alias or "")
                     if k:
-                        mapping.setdefault(k, target)
-    return mapping
+                        register(k, target)
+    return {k: next(iter(v)) for k, v in candidates.items() if len(v) == 1 and k not in blocked_keys}
 
 
 def _looks_like_sender_label(row: OCRObservation, known_friends: dict[str, str], pane_left: float) -> str | None:
@@ -304,15 +323,7 @@ def extract_group_friend_messages(
     return messages
 
 
-def _is_recent_group_duplicate(
-    db_path: Path,
-    person_name: str,
-    group_name: str,
-    raw_text: str,
-    body: str,
-    time_anchor_raw: str | None,
-    stamp: str,
-) -> bool:
+def recent_group_duplicate(conn, person_id, msg, raw_text, stamp):
     """Deduplicate repeated screenshots of the same group message without dropping new short replies.
 
     - With an explicit time anchor (e.g. '10:30'), same person + group + anchored text within 24h is a duplicate.
@@ -320,12 +331,11 @@ def _is_recent_group_duplicate(
       * Short acknowledgments (len < 8, e.g. '收到') only dedupe within 120s so genuine new replies survive.
       * Longer messages (len >= 8) dedupe within 30 minutes to avoid repeated frame ingestion while idle.
     """
-    if not db_path.is_file():
-        return False
+    body, time_anchor_raw = msg.body, msg.time_anchor_raw
     from datetime import datetime
     target_norm = normalized(raw_text)
     if not target_norm:
-        return False
+        return None
     if time_anchor_raw:
         window_seconds = 24 * 3600
     elif len((body or "").strip()) < 8:
@@ -336,22 +346,13 @@ def _is_recent_group_duplicate(
         now_dt = datetime.fromisoformat(stamp)
     except ValueError:
         now_dt = None
-    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
-        conn.execute("pragma query_only=on")
-        if not conn.execute(
-            "select 1 from sqlite_master where type='table' and name='capture_group_sources'"
-        ).fetchone():
-            return False
-        rows = conn.execute(
-            """select c.raw_text, c.captured_at
-               from capture_group_sources g
-               join captures c on c.id=g.capture_id
-               join people p on p.id=c.person_id
-               where p.name=? and g.group_name=?
-               order by c.id desc limit 60""",
-            (person_name, group_name),
-        ).fetchall()
-    for prev_raw, prev_at in rows:
+    rows = conn.execute(
+        """select c.* from capture_group_sources g join captures c on c.id=g.capture_id
+           where c.person_id=? and g.group_name=? order by c.id desc limit 60""",
+        (person_id, msg.group_name),
+    )
+    for row in rows:
+        prev_raw, prev_at = row["raw_text"], row["captured_at"]
         if normalized(prev_raw or "") != target_norm:
             continue
         if now_dt is not None and prev_at:
@@ -359,10 +360,10 @@ def _is_recent_group_duplicate(
                 prev_dt = datetime.fromisoformat(prev_at)
                 if abs((now_dt - prev_dt).total_seconds()) > window_seconds:
                     continue
-            except ValueError:
-                pass
-        return True
-    return False
+            except (ValueError, TypeError):
+                continue
+        return row
+    return None
 
 
 def ingest_group_friend_messages(
@@ -390,9 +391,6 @@ def ingest_group_friend_messages(
             raw_text = f"{msg.time_anchor_raw}\n{raw_line}"
         else:
             raw_text = raw_line
-        if _is_recent_group_duplicate(db_path, msg.person_name, msg.group_name, raw_text, msg.body, msg.time_anchor_raw, stamp):
-            duplicates += 1
-            continue
         res = ingest_capture(
             db_path,
             raw_text=raw_text,
@@ -402,14 +400,8 @@ def ingest_group_friend_messages(
             interaction_at=None,
             perception_connector=connector,
             capture_backend="group-friend-ocr",
+            group_message=msg,
         )
-        with connect(db_path) as conn:
-            ensure_group_sources_table(conn)
-            conn.execute(
-                "insert or replace into capture_group_sources(capture_id, group_name) values(?, ?)",
-                (res.capture_id, msg.group_name),
-            )
-            conn.commit()
         if res.inserted:
             inserted += 1
             if msg.person_name not in touched:

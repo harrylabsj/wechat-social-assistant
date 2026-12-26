@@ -147,6 +147,13 @@ def link_contacts(db: Path | str, data: dict) -> dict:
         if not p_row:
             raise ValueError(f"未找到主联系人：{primary_name}")
         primary_id = int(p_row["id"])
+        if any(r[1] == "wechat_id" for r in conn.execute("pragma table_info(people)")):
+            identifiers = {row[0].strip().casefold() for row in conn.execute(
+                "select wechat_id from people where id in (?,?) or id in "
+                "(select member_id from contact_links where primary_id=?)",
+                (member_id,primary_id,primary_id)) if row[0] and row[0].strip()}
+            if len(identifiers) > 1:
+                raise ValueError("微信号冲突，请核对资料后再合并。")
         already = conn.execute("select primary_id from contact_links where member_id=?", (member_id,)).fetchone()
         if already and int(already["primary_id"]) == primary_id:
             _ensure_link_confirm_table(conn)

@@ -10,6 +10,8 @@ from .timefmt import format_display_time, normalize_datetime
 
 FEEDBACK_ACTIONS = (
     "mark_done",
+    "contacted",
+    "clear_contacted",
     "snooze",
     "not_relevant",
     "too_pushy",
@@ -45,6 +47,10 @@ def record_feedback(
         raise ValueError("person_name is required")
     if action not in FEEDBACK_ACTIONS:
         raise ValueError(f"unknown feedback action: {action}")
+    if action == "contacted":
+        from datetime import date
+        if not isinstance(note, str) or len(note) != 10 or date.fromisoformat(note) > date.today():
+            raise ValueError("请提供不晚于今天的联系日期 YYYY-MM-DD。")
     if action == "snooze" and not until_at:
         raise ValueError("snooze feedback requires until_at")
     created = normalize_datetime(created_at) if created_at else now_iso()

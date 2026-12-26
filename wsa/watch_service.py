@@ -49,7 +49,8 @@ OPTIONS = {
     "interval_seconds": {"type": "integer", "minimum": MIN_WATCH_INTERVAL_SECONDS, "maximum": 86400},
     "keep_images": {"type": "boolean"},
     "save_full_window": {"type": "boolean", "description": "仅在明确同意保存群聊、登录页和侧栏后启用完整前台微信窗口留图。"},
-    "capture_group_friends": {"type": "boolean", "description": "群聊中是否采集本地已有联系人的发言并标记来源群聊（默认开启，可随时关闭）。"},
+    "capture_friend_cards": {"type": "boolean", "description": "允许本机收录资料卡，含微信号、电话和头像，默认开启，可单独关闭。"},
+    "capture_group_friends": {"type": "boolean", "description": "群聊中是否采集本地已有联系人的发言并标记来源群聊（默认开启，可单独关闭）。"},
     "retention_days": {"type":"integer", "minimum":0, "maximum":retention.MAX_DAYS,
                        "description":"原图保留天数，默认 7，0 关闭定期清理。保留文字及待办。"},
     "brief_at": {"type":"string","description":"每日菜单栏简报提示，本地 HH:MM，默认 09:00，off 关闭。"},
@@ -58,24 +59,37 @@ OPTIONS = {
 
 WECHAT_APPS = ("WeChat", "微信")
 MAX_ERROR_BACKOFF_SECONDS = 300
+_CARD_EVENTS = ("card_created", "card_updated", "card_unchanged")
 _FRIEND_CARD_FALLBACK_REASONS = frozenset({"missing_divider", "empty_header", "missing_title", "no_wide_match"})
 
 
 def _try_ingest_friend_card(db, session, policy, frame: Path) -> str | None:
     """When a foreground WeChat frame is a contact-profile page, import its right-pane friend card."""
-    if not _allowed(db, session, policy):
+    if not policy.get("capture_friend_cards", True) or not _allowed(db, session, policy):
         return None
     from . import friend_card
     try:
         res = friend_card.import_friend_card(
             db,
-            image_file=frame,
+            image_file=str(frame), automatic=True,
+            still_allowed=lambda: _allowed(db, session, policy),
             confirmed=True,
             confirmation_text=friend_card.IMPORT_CONFIRM,
         )
-    except (ValueError, CaptureError, OSError):
+    except (CaptureError, OSError) as exc:
+        raise CaptureError("资料页识别失败", stage="card_ocr", code="card_ocr_failed") from exc
+    except friend_card.CardConflict:
+        return "filtered:card_conflict"
+    except ValueError:
+        # A non-profile frame must retain its original skip reason and retry policy.
         return None
-    return "inserted" if (res.get("created") or res.get("updated")) else "duplicates"
+    if res.get("cancelled"):
+        return "cancelled"
+    if res.get("conflict"):
+        return "filtered:card_conflict"
+    if res.get("created"):
+        return "card_created"
+    return "card_updated" if res.get("updated") else "card_unchanged"
 
 
 def _try_ingest_group_friends(db, session, policy, frame: Path, stamp: str | None = None) -> str | None:
@@ -88,8 +102,8 @@ def _try_ingest_group_friends(db, session, policy, frame: Path, stamp: str | Non
         return None
     try:
         parsed = _ocr.ocr_group_window(frame)
-    except (ValueError, CaptureError, OSError):
-        return None
+    except (ValueError, CaptureError, OSError) as exc:
+        raise CaptureError("群聊画面识别失败", stage="group_ocr", code="group_ocr_failed") from exc
     if not parsed:
         return None
     group_name, pane_left, body_obs = parsed
@@ -104,10 +118,8 @@ def _try_ingest_group_friends(db, session, policy, frame: Path, stamp: str | Non
     res = group_friends.ingest_group_friend_messages(
         db, msgs, captured_at=stamp or now_iso(), connector=connector
     )
-    if res["inserted"] > 0:
-        return "inserted"
-    if res["duplicates"] > 0:
-        return "duplicates"
+    if res["inserted"] > 0 or res["duplicates"] > 0:
+        return f"group:{res['inserted']}:{res['duplicates']}"
     return None
 
 
@@ -142,6 +154,10 @@ def _record_error(db, info, log, exc, *, stage: str, log_action: str = "error", 
     info["last_error_stage"] = err_stage
     info["last_error_reason"] = err_reason
     info["last_error_at"] = now_iso()
+    info.pop("recovered_at", None)
+    pending = info.setdefault("unresolved_stages", {})
+    pending[err_stage] = info["last_error_at"]
+    info["last_event_at"] = info["last_error_at"]
     if backoff_seconds is not None:
         info["backoff_until"] = datetime.fromtimestamp(time.time() + backoff_seconds).astimezone().isoformat(timespec="seconds")
     _write(db, "service", info)
@@ -149,16 +165,38 @@ def _record_error(db, info, log, exc, *, stage: str, log_action: str = "error", 
     log(log_action, f"{type(exc).__name__} stage={err_stage} reason={err_reason} consecutive={info['consecutive_errors']}{extra}")
 
 
-def _mark_recovered(db, info, log):
-    prev_errors = int(info.get("consecutive_errors", 0))
-    if prev_errors <= 0:
+def _mark_recovered(db, info, log, event):
+    pending = info.get("unresolved_stages", {})
+    if not pending:
         return
-    prev_stage = info.get("last_error_stage") or "unknown"
+    # A saved PNG says nothing about whether recognition or a DB write succeeded.
+    if event in {"cancelled", "filtered:background_app", "filtered:screen_locked",
+                 "filtered:no_visible_window", "filtered:window_switched"}:
+        return
+    prev_errors = int(info.get("consecutive_errors", 0))
+    # A successful unrelated channel breaks the failure streak, not the outstanding alert.
+    if event.startswith("group:") or event in {"inserted", "duplicates", *_CARD_EVENTS}:
+        info["consecutive_errors"] = 0
+        info["backoff_until"] = None
+    for stage in list(pending):
+        if stage == "group_ocr" and not event.startswith("group:"):
+            continue
+        if stage == "card_ocr" and event not in _CARD_EVENTS:
+            continue
+        if stage == "storage":
+            group_write = event.startswith("group:") and not event.startswith("group:0:")
+            if not group_write and event not in {"inserted", "card_created", "card_updated"}:
+                continue
+        if stage == "ocr" and not (event.startswith("group:") or event in {"inserted", "duplicates", *_CARD_EVENTS}):
+            continue
+        del pending[stage]
+        log("recovered", f"after={prev_errors} stage={stage}")
+    if pending:
+        return
     info["consecutive_errors"] = 0
     info["backoff_until"] = None
     info["recovered_at"] = now_iso()
     _write(db, "service", info)
-    log("recovered", f"after={prev_errors} stage={prev_stage}")
 
 
 def frame_decision(*, app_name="WeChat", is_locked=False, keep_images=True,
@@ -198,7 +236,7 @@ def _validate(options):
         if spec["type"] == "integer":
             if type(value) is not int or not spec["minimum"] <= value <= spec["maximum"]:
                 raise ValueError(f"无效的 {key}")
-        elif key in ("keep_images", "save_full_window", "capture_group_friends") and type(value) is not bool:
+        elif spec["type"] == "boolean" and type(value) is not bool:
             raise ValueError(f"{key} 必须为布尔值")
         elif key == "brief_at" and value != "off":
             if not isinstance(value,str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
@@ -273,6 +311,7 @@ def _policy(db):
     data.setdefault("keep_images", False)
     data.setdefault("save_full_window", False)
     data.setdefault("capture_group_friends", True)
+    data.setdefault("capture_friend_cards", True)
     data.setdefault("retention_days", retention.DEFAULT_DAYS)
     data.setdefault("hours", "all")
     data.setdefault("brief_at", proactive.DEFAULT_TIME)
@@ -327,6 +366,55 @@ def _last_record(db):
         return row[0] if row else None
 
 
+def _diagnosis(state, info):
+    """Summarize this service session without reading screenshots or chat content."""
+    result = info.get("last_result")
+    if state != "running":
+        code = state
+    elif info.get("unresolved_stages") or info.get("consecutive_errors", 0):
+        code = "error_unconfirmed"
+    elif info.get("ocr_pending", 0):
+        code = "ocr_pending"
+    elif result == "filtered":
+        code = info.get("last_filter_reason") or "filtered"
+    else:
+        code = result or "starting"
+    hints = {
+        "stopped": "采集服务未运行。",
+        "stopping": "采集服务正在停止。",
+        "paused": "采集已暂停。",
+        "scheduled": "当前不在采集时段内。",
+        "starting": "已启动，等待首次检测。",
+        "background_app": "微信不在前台，切回微信后自动继续。",
+        "screen_locked": "屏幕已锁定，解锁后自动继续。",
+        "no_visible_window": "微信窗口不可见，恢复窗口后自动继续。",
+        "window_switched": "采集时窗口发生切换，已跳过。",
+        "error_unconfirmed": "上次异常后尚未确认恢复，请核对异常阶段和时间。",
+        "ocr_pending": "截图已保存，识别尚未完成。",
+        "inserted": "最近一次处理有新增文字记录。",
+        "duplicates": "最近一次识别到重复内容，没有新增文字。",
+        "unchanged": "画面未变化，本次没有重新识别。",
+        "card_created": "已新增朋友资料卡。",
+        "card_updated": "已补充朋友资料卡。",
+        "card_unchanged": "已识别资料卡，无字段变化。",
+        "card_conflict": "资料卡身份有冲突或缺少标识，请人工核对。",
+        "group": "群聊画面未产生可入库的好友发言，请核对群聊开关和身份匹配。",
+        "empty_body": "未识别到可保存的正文。",
+    }
+    return {
+        "code": code, "summary": hints.get(code, "本次未写入，请核对最近的处理结果和跳过原因。"),
+        "unresolved_stages": dict(info.get("unresolved_stages", {})),
+        "last_event_at": info.get("last_event_at"),
+        "last_text_insert_at": info.get("last_text_insert_at"),
+        "last_card_write_at": info.get("last_card_write_at"),
+        "last_text_source": info.get("last_text_source"),
+        "group_inserted": info.get("group_inserted", 0),
+        "group_duplicates": info.get("group_duplicates", 0),
+        "private_inserted": info.get("private_inserted", 0),
+        "private_duplicates": info.get("private_duplicates", 0),
+    }
+
+
 def status(db):
     policy = _policy(db)
     info = _live(db)
@@ -336,18 +424,18 @@ def status(db):
         state = "stopping"
     until = policy.get("pause_until")
     supported = sys.platform in ("darwin", "win32")
-    return {"state": state, "login_enabled": supported and login_db() == db,
+    return {"state": state, "diagnosis": _diagnosis(state, info),
+            "login_enabled": supported and login_db() == db,
             "capture_supported": supported, "policy_supported": True,
             "policy_only": not supported, "last_capture": info.get("last_capture"),
             "last_result": info.get("last_result"), "last_stored_at": _last_record(db),
             "database": str(db), "today": _today(db),
             "scope": "foreground_wechat_window",
             "group_friends_enabled": bool(policy["capture_group_friends"]),
-            "scope_summary": (
-                "一对一私聊、群聊中本地已知好友发言（标记来源群聊）及朋友资料页"
-                if policy["capture_group_friends"]
-                else "一对一私聊及朋友资料页（已关闭群聊好友采集）"
-            ),
+            "scope_summary": ("一对一私聊"
+                              + ("、已知好友群聊发言" if policy["capture_group_friends"] else "")
+                              + ("、朋友资料页（含微信号、电话和头像）" if policy["capture_friend_cards"] else "")),
+            **{key: info.get(key, 0) for key in _CARD_EVENTS},
             "captures_dir": str(db.parent / "captures"),
             "paused": phase == "paused",
             "resume_at": datetime.fromtimestamp(until).astimezone().isoformat() if until else None,
@@ -600,6 +688,23 @@ def _recognize_saved(db, session, policy, saved):
 
 
 def _report(db, info, log, event):
+    _mark_recovered(db, info, log, event)
+    info["last_event_at"] = now_iso()
+    source = "private"
+    if event.startswith("group:"):
+        _, added, repeated = event.split(":")
+        source = "group"
+        info["group_inserted"] = info.get("group_inserted", 0) + int(added)
+        info["group_duplicates"] = info.get("group_duplicates", 0) + int(repeated)
+        event = "inserted" if int(added) else "duplicates"
+    elif event in {"inserted", "duplicates"}:
+        key = "private_" + event
+        info[key] = info.get(key, 0) + 1
+    if event == "inserted":
+        info["last_text_insert_at"] = info["last_event_at"]
+        info["last_text_source"] = source
+    if event in {"card_created", "card_updated"}:
+        info["last_card_write_at"] = info["last_event_at"]
     result, _, reason = event.partition(":")
     if reason:
         info["last_filter_reason"] = reason
@@ -607,6 +712,8 @@ def _report(db, info, log, event):
         reasons = dict(info.get("skip_reasons") or {})
         reasons[reason] = int(reasons.get(reason, 0)) + 1
         info["skip_reasons"] = reasons
+    if result in _CARD_EVENTS:
+        info[result] = info.get(result, 0) + 1
     if result in {"inserted", "duplicates", "unchanged", "filtered"}:
         info[result] += 1
     if result in {"inserted", "duplicates"}:
@@ -658,8 +765,6 @@ def run(db, log):
                 info["ocr_pending"] = len(jobs)
                 try:
                     outcome = job.result()
-                    if info.get("last_error_stage") == "ocr":
-                        _mark_recovered(db, info, log)
                     _report(db, info, log, outcome)
                 except Exception as exc:
                     _record_error(db, info, log, exc, stage="ocr", log_action="ocr_error")
@@ -667,7 +772,7 @@ def run(db, log):
             phase = _phase(current, datetime.now())
             if reminder is not None:
                 reminder.tick(menu,current["brief_at"],paused=phase=="paused")
-            failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "filtered", "cancelled"}
+            failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "filtered", "cancelled", *_CARD_EVENTS}
             menu.update("error" if failure and phase == "running" else phase)
             now = time.monotonic()
             if _capture_changed(current, policy) or phase != "running":
@@ -695,11 +800,10 @@ def run(db, log):
                         if policy["keep_images"]:
                             saved = _save_window(db, info["session"], policy)
                             if isinstance(saved, str):
-                                if saved not in {"filtered:no_visible_window", "filtered:window_switched"}:
-                                    _mark_recovered(db, info, log)
                                 _report(db, info, log, saved)
                             elif saved:
-                                _mark_recovered(db, info, log)
+                                _mark_recovered(db, info, log, "saved")
+                                info["last_event_at"] = now_iso()
                                 info["saved_frames"] += 1
                                 info["last_saved_at"] = saved[2]
                                 jobs.append(pool.submit(_recognize_saved, db, info["session"], policy, saved))
@@ -708,8 +812,6 @@ def run(db, log):
                                 log("snapshot", "saved")
                         else:
                             result, previous = _frame(db, info["session"], policy, previous)
-                            if result not in {"filtered:no_visible_window", "filtered:window_switched", "cancelled"}:
-                                _mark_recovered(db, info, log)
                             _report(db, info, log, result)
                 except (CaptureError, EmptyCaptureError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                     previous = None

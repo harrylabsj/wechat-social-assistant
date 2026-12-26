@@ -17,9 +17,9 @@ INJECTION = re.compile(
 )
 THIRD_PARTY = re.compile(r"(?:他|她|别人|另一家|第三方)(?:公司)?说\s*[“「]|^他说|^她说")
 QUOTE_ONLY = re.compile(r"^[“「『].*[”」』][。！]?$")
-NEGATION = re.compile(r"不用再|不需要|不必|不用|别再|不要|别发|不再|无需|不要了|别做了")
+NEGATION = re.compile(r"不用再|不需要|不必|不用|别再|不要|别发|不再|无需|不要了|别做了|无法|不能|没法|不会|没能|不发|不提交|不提供|不打算|不方便|未能|尚未|还没|暂不|不一定|尽量")
 CONDITION = re.compile(r"如果|假如|倘若|若(?:是)?|一旦|等.{1,10}后(?:再|才)|获批后")
-FINISHED = re.compile(r"(?:已经|已)(?:发|寄|提交|交|付|开|收|完成|办好)|发给你了|发你了|办好了|搞定了|已完成|已开好")
+FINISHED = re.compile(r"我(?:刚刚?|刚才)发[你您].{0,24}了|(?:已经|已)(?:发|寄|提交|交|付|开|收|完成|办好)|发给你了|发你了|办好了|搞定了|已完成|已开好")
 DONE_SIGNAL = re.compile(r"已收|收到了|已收到|已签收了|已经发(?:了|给)|已发(?:出)?(?:了|给你)?$|已完成|办好了|处理好了|搞定了")
 CANCEL_SIGNAL = re.compile(r"(?:不用|不必|无需|取消|撤了|算了).{0,12}(?:清单|材料|资料|会议|约|委托|任务)|不麻烦你了")
 RESCHEDULE = re.compile(r"改(?:到|成|期|个时间|下周|周)|改.{0,6}吧|推迟(?:到|至)?|延期(?:到|至)?|换个时间")
@@ -35,15 +35,15 @@ EXPLICIT_CUE = re.compile(
     r"麻烦(?:你|您)?|劳烦(?:你|您)?|拜托(?:你|您)?"
     r"|(?:能|可以)?请(?!教|问|查收|收好|勿|假|谅|多关照)(?:你|您|帮忙)?"
     r"|请(?:你|您|帮|把|将|安排|提供|提交|发送|确认|看|审|发|寄|转|跟进|整理|核对)"
-    r"|帮我|帮忙|给我(?:发|寄|传)|发给我|寄给我|给我发|发我|发你|发您|记得|别忘了|需要你"
+    r"|(?:能否|能不能|可否|可以|能)给我(?:报价|合同|方案|资料|清单)|帮我|帮忙|给我(?:发|寄|传)|发给我|寄给我|给我发|发我|发你|发您|记得|别忘了|需要你"
 )
 ACTION = re.compile(
-    r"提交|发送|发给|发给我|给我发|发你|发我|发一下|补发|寄出|寄给|邮寄|登记|校对|审核|审阅|评审|评估"
+    r"给我报价|给我合同|给我方案|给我资料|给我清单|提交|发送|发给|发给我|给我发|发你|发我|发一下|补发|寄出|寄给|邮寄|登记|校对|审核|审阅|评审|评估"
     r"|核对|检查|整理|确认(?:一下)?|回复|联系(?!人|方式)|跟进|提供|处理|准备|归还|转给|付款|签署|同步"
     r"|带(?:上|来|过)|开票|开发票|报销|建档|入库|建群|拉群|核算|开会|见面|发(?:清|材|资|文|表|链|方|报|合)"
 )
 PROMISE_CORE = re.compile(
-    r"提交|发送|发给|发给你|发您|发给我|发文件|发资料|发材料|发照片|发截图|发链接|发方案|发报价"
+    r"发合同|发清单|发报表|发文档|发报告|发预算|发样品|提交|发送|发给|发给你|发您|发给我|发文件|发资料|发材料|发照片|发截图|发链接|发方案|发报价"
     r"|寄出|寄给|交付|联系(?!人|方式)|跟进|整理|回复|准备|安排|校对|登记|处理|负责|转给|提供|建群|拉群|核算"
 )
 SELF_SUBJ = re.compile(r"^(?:我(?:会|来|负责|保证|答应|一定|将|再|把|给|帮|明天|后天|今天|今晚|下周|本周|这周|周[一二三四五六日天]|下(?:周|月))[^，,]{0,80})")
@@ -85,19 +85,34 @@ def is_noise_statement(text: str) -> bool:
     return bool(COMPLETED_STMT.search(t) and re.search(r"开发了|完成了|团队|已经|已完成", t))
 
 
+def action_sentences(text):
+    """Keep conditions and quoted material together, including nested punctuation."""
+    if re.search(r"[“”「」『』]", text) or CONDITION.search(text):
+        return [text]
+    return [s.strip() for s in re.split(r"[。；;！!\n]+|(?<=[?？])", text) if s.strip()]
+
+
+def _speaker_pledge(text):
+    return bool(re.match(r"^(?:我(?:会|来|负责|将|把|明天|后天|今天|今晚|下周|本周|周|月底|下月底|本月底|稍后|晚点|再|发你|发您)|(?:明天|后天|月底|稍后)我)", text)
+                and not re.search(r"麻烦|请你|请您|能否|可否|[?？]|吗$|可能|尽量|如果|不发|不能|无法|帮我",text)
+                and (PROMISE_CORE.search(text) or re.search(r"发[你您]|给[你您]|交给|寄给|付款|开票",text)))
+
+
 def actor_for_clause(text: str, direction: str) -> str:
     """Infer executor from clause intent + speaker side. Unknown if ambiguous."""
     t = (text or "").strip()
-    if not t:
+    if not t or NEGATION.search(t) or FINISHED.search(t) or INJECTION.search(t):
         return "unknown"
     # Specific request addressed to listener wins inside compound sentences.
     for seg in re.split(r"[，,、。！!；;\n]", t):
         seg = seg.strip()
         if not seg:
             continue
+        if _speaker_pledge(seg):
+            return {"outgoing":"me","incoming":"other"}.get(direction,"unknown")
         cue = EXPLICIT_CUE.search(seg)
         if cue and (ACTION.search(seg) or REVIEW_ACTION(seg)):
-            if STATUS_Q.search(seg) and not EXPLICIT_CUE.search(seg):
+            if STATUS_Q.search(seg.rstrip("？?")):
                 continue
             if direction == "incoming":
                 return "me"
@@ -126,6 +141,8 @@ def REVIEW_ACTION(seg: str) -> bool:
 def _due_basis(clause: str, due: str | None) -> str:
     if not due:
         return "unknown"
+    if re.search(r"月[底末]", clause):
+        return "month_end"
     if re.search(r"\d{1,2}月\d{1,2}日|\d{4}[年./-]", clause):
         return "explicit_date"
     if re.search(r"周[一二三四五六日天]|星期[一二三四五六日天]", clause):
@@ -185,7 +202,7 @@ def _meeting_result(clause: str, direction: str, reference_at, anchor_day, revie
 
 
 def _request_from_segment(seg: str, is_q: bool, direction: str, reference_at) -> dict | None:
-    if NEGATION.search(seg) or FINISHED.search(seg) or STATUS_Q.search(seg):
+    if _speaker_pledge(seg) or NEGATION.search(seg) or FINISHED.search(seg) or STATUS_Q.search(seg):
         return None
     if NOISE_REQUEST.search(seg) or INVITE_TASK.search(seg):
         return None
@@ -202,7 +219,7 @@ def _request_from_segment(seg: str, is_q: bool, direction: str, reference_at) ->
         title = _clean_title(seg)
     elif cue_m and action_m:
         # Action must be reasonably near the request cue (avoid matching '联系人' 40 chars later).
-        if action_m.start() > cue_m.end() + 28 and action_m.end() < cue_m.start():
+        if action_m.start() > cue_m.end() + 28:
             return None
         if abs(action_m.start() - cue_m.start()) > 32 and not re.search(r"把.{1,18}(?:发|给|提交|整理|核对)", seg):
             return None
@@ -257,7 +274,7 @@ def analyze_turn(text: str, direction: str = "unknown", reference_at=None, *,
     done_seen = False
 
     for s_text, is_q in sentences:
-        if NEGATION.search(s_text):
+        if NEGATION.search(s_text) or re.search(r"取消|作废|暂缓|不必再",s_text):
             done_seen = False
             continue
         if DONE_SIGNAL.search(s_text) and not REQUEST_CUE_IN_DONE(s_text):
@@ -301,7 +318,8 @@ def analyze_turn(text: str, direction: str = "unknown", reference_at=None, *,
                     continue
                 if COMPLETED_STMT.search(cleaned) and not re.search(r"明天|后天|下周|下周[一二三四五六日天]|周[一二三四五六日天]", cleaned):
                     continue
-                if not (SELF_SUBJ.search(cleaned) or SELF_INNER.search(cleaned)):
+                pledge = _speaker_pledge(cleaned)
+                if not (pledge or SELF_SUBJ.search(cleaned) or SELF_INNER.search(cleaned)):
                     continue
                 if re.search(r"我希望你|我请你|能不能|能否|请问|建议|如果|假如|可能|也许|觉得|为什么|吗$", cleaned) and not is_q:
                     continue
@@ -309,10 +327,10 @@ def analyze_turn(text: str, direction: str = "unknown", reference_at=None, *,
                     continue
                 if re.search(r"如果|假如", s_text):
                     continue
-                if not PROMISE_CORE.search(cleaned):
+                if not pledge and not PROMISE_CORE.search(cleaned):
                     continue
                 m = re.search(r"我(?:会|来|负责|保证|答应|一定|将|再|把|给|帮|明天|后天|今天|今晚|下周|周[一二三四五六日天])[^，,。]{0,80}", cleaned)
-                title = _clean_title(m.group(0) if m else cleaned)
+                title = _clean_title(cleaned if pledge else m.group(0) if m else cleaned)
                 if not (4 <= len(title) <= 180) or is_noise_statement(title):
                     continue
                 executor = {"outgoing": "me", "incoming": "other"}.get(direction, "unknown")

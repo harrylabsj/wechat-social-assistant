@@ -64,6 +64,23 @@ class WorkbenchTests(unittest.TestCase):
             self.assertEqual(r.getheader("Cache-Control"),"no-store")
             return r.status,r.read().decode()
 
+    def test_portrait_stays_in_detail_and_evidence_is_locatable(self):
+        self.setUpServer()
+        ingest_capture(self.db,contact_hint="张三",raw_text="张三：我常驻上海。我想了解AI报表。",source="manual")
+        _,page=self.request("/contacts")
+        self.assertIn("建档待核对",page)
+        self.assertIn("动态人脉画像",page)
+        headers={"X-WSA-Desk":re.search('<script nonce="([^"]+)">',page)[1]}
+        _,body=self.request("/directory",**headers)
+        card=json.loads(body)["crm"]["contacts"][0]
+        self.assertNotIn("portrait",card)
+        self.assertNotIn("profile_candidates",card)
+        self.assertGreater(card["review_count"],0)
+        _,detail=self.request("/person/"+card["ref"],**headers)
+        c=json.loads(detail)["contact"]
+        self.assertEqual(c["profile_candidates"][0]["value"],"上海")
+        self.assertIn(c["portrait"]["need"]["evidence_id"],{e["evidence_id"] for e in c["timeline"]})
+
     def test_read_only_directory_and_detail(self):
         self.setUpServer()
         status,page=self.request("/contacts")

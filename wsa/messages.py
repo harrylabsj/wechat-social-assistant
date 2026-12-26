@@ -156,6 +156,8 @@ def refresh(conn, capture_id, *, new=False, sync_tasks=True):
         (capture_id,slot,zone,title,body,message_at,speaker,stamp,occurrence,reviewed,terms)
         values(?,?,?,?,?,?,?,?,?,?,?)""", documents)
     if sync_tasks:
+        from .speech_time import record
+        record(conn,capture_id,manual_time,documents,layout,reviewed)
         from .commitments import sync
         sync(conn, capture_id)
 

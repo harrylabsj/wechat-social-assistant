@@ -1,6 +1,6 @@
 {
   "name": "haina-wechat-social-expert",
-  "version": "2.2.9",
+  "version": "3.0.0",
   "description": "WorkBuddy relationship assistant with bundled wechat-watch, local search, commitments and reviewed drafts. Python 3.11+ required. Foreground capture on macOS and Windows.",
   "author": {
     "name": "HaiDong Jiang"

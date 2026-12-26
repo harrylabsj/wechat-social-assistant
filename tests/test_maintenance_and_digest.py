@@ -66,6 +66,47 @@ class MaintenanceAndDigestTests(unittest.TestCase):
         self.assertIn("1月9日", gw["date_cues"])
         self.assertIn("CIO沙龙", gw["hook_quote"])
 
+    def test_digest_distinguishes_interest_direction_and_group(self):
+        from wsa import group_friends
+        stamp = self.now.isoformat()
+        self._add("张三", "张三：怎么用这个软件？", stamp)
+        self._add("李四", "我来安排明天发给你", stamp)
+        self._add("王五", "我：稍晚一起吃饭", stamp)
+        msg = group_friends.GroupFriendMessage("王五", "王五", "发我一下资料？", "群甲")
+        group_friends.ingest_group_friend_messages(self.db, [msg], captured_at=stamp)
+        digest = maintenance.daily_followup_digest(self.db, now=self.now)
+        self.assertEqual(digest["hot_unfulfilled"], [])
+        self.assertEqual([(i["name"], i["action_kind"]) for i in digest["top_actions"]],
+                         [("张三", "unreplied_incoming")])
+        self.assertNotIn("群甲", str(digest))
+
+    def test_completed_evidence_and_old_promise_do_not_resurface(self):
+        from unittest.mock import patch
+        self._add("张三", "我：明天发给你资料", self.now.isoformat())
+        self._add("李四", "我：明天发给你资料", "2026-12-20T10:00:00+08:00")
+        self._add("李四", "李四：好的收到", self.now.isoformat())
+        directory = maintenance.read_directory(self.db)
+        card = next(c for c in directory["crm"]["contacts"] if c["name"] == "张三")
+        directory["crm"]["tasks"] = [dict(status="done", primary_message=card["timeline"][-1]["evidence_id"])]
+        with patch.object(maintenance, "read_directory", return_value=directory):
+            digest = maintenance.daily_followup_digest(self.db, now=self.now)
+        self.assertEqual(digest["top_actions"], [])
+
+    def test_confirmed_deadline_outside_chat_window_and_priority(self):
+        from unittest.mock import patch
+        stamp = self.now.isoformat()
+        self._add("张三", "张三：方便聊聊吗？", stamp)
+        self._add("李四", "李四：可以吗？", stamp)
+        self._set_profile("李四", priority="核心")
+        directory = maintenance.read_directory(self.db)
+        task = dict(name="王五", task_id=1, revision=1, title="发送报价", status="open",
+                    stage="open", actor="me", due="2026-12-26")
+        directory["crm"]["tasks"] = [task, dict(task, name="赵六", status="done")]
+        with patch.object(maintenance, "read_directory", return_value=directory):
+            result = maintenance.daily_followup_digest(self.db, now=self.now)
+        self.assertEqual([i["name"] for i in result["top_actions"]], ["王五", "李四", "张三"])
+        self.assertEqual(result["top_actions"][0]["task_id"], 1)
+
     def test_maintenance_due_supports_dunbar_defaults_custom_cadence_and_exempt(self):
         # 3-day custom cadence, 4 days ago -> due
         self._add("高热伙伴", "高热伙伴：下周我们再碰一下方案", "2026-12-21T15:00:00+08:00")
