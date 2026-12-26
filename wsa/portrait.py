@@ -86,19 +86,26 @@ def _incoming(events):
 
 def dossier(card, events, cleared):
     """Derive current values and a compact, reversible change history from surviving evidence."""
+    from . import backfill
     claims = defaultdict(list)
+    event_map = {e["evidence_id"]:e for e in events if e.get("evidence_id")}
+    sequence = {key:i for i,key in enumerate(event_map)}
     fc = card.get("friend_card") or {}
     def record(field, value, ref, stamp, source):
         if not value or field in cleared or redact_text(value) != value or any(x in value for x in ("[PHONE]", "[PRIVATE]", "[WECHAT]")):
             return
         seq = claims[field]
-        item = dict(value=value, evidence_id=ref, captured_at=stamp, source=source)
-        if seq and seq[-1]["value"] == value:
-            seq[-1] = item
-        else:
+        ev = event_map.get(ref,{})
+        item = dict(value=value, evidence_id=ref, captured_at=ev.get("captured_at") or stamp, source=source,
+                    message_date=ev.get("message_date"), estimated_date=ev.get("estimated_date"),
+                    confidence="需核实" if "名称线索" in source else "有直接依据")
+        if not any(x["value"]==value and x["evidence_id"]==ref for x in seq):
             seq.append(item)
-    if not card.get("identity_warning"):
-        for e in _incoming(events):
+    if not card.get("identity_warning") and not card.get("alias_candidates"):
+        private = _incoming(events)
+        for claim in backfill.claims(card,private):
+            record(*claim)
+        for e in private:
             for sentence in re.split(r"[。！!\n]", e["summary"]):
                 if _EXCLUDE.search(sentence):
                     continue
@@ -118,14 +125,19 @@ def dossier(card, events, cleared):
             record("region", fc["region"], fc["card_id"], fc["source"].get("updated_at"), "朋友资料卡")
     candidates = []
     for field, seq in claims.items():
-        seq.sort(key=lambda e:e["captured_at"] or "")
+        def chronology(x):
+            ev=event_map.get(x["evidence_id"],{})
+            return ("名称线索" not in x["source"],ev.get("message_at") or x["message_date"]
+                    or x["estimated_date"] or x["captured_at"] or "", sequence.get(x["evidence_id"],-1))
+        seq.sort(key=chronology)
         latest = seq[-1]
+        previous=[x for x in seq[:-1] if x["value"]!=latest["value"]]
         current = card.get(field) or ""
         if current == latest["value"]:
             continue
-        candidates.append(dict(field=field, label=LABELS[field], current=current,
+        candidates.append(dict(field=field, label=backfill.LABELS[field], current=current,
                                candidate_ref=_ref([card["name"],field,current,seq]),
-                               history=seq[-4:-1], conflict=bool(current or len(seq)>1), **latest))
+                               history=previous[-3:], conflict=bool(current or previous), evidence_count=len(seq)-len(previous), **latest))
     return candidates
 
 

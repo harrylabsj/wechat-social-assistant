@@ -123,8 +123,13 @@ def report(db, data):
         if month and (e["message_date"] or e["estimated_date"] or "")[:7]!=month:
             continue
         rows.append({k:e.get(k) for k in ("evidence_id","capture_id","direction","message_date","message_at","estimated_date",
-                    "date_source","time_precision","anchor_raw","time_anchor","captured_at","capture_date","group_name","first_seen_at","time_window")})
-    rows.sort(key=lambda r:(r["message_date"] or r["estimated_date"] or "",r["message_at"] or r["time_anchor"] or ""), reverse=True)
+                    "date_source","time_precision","estimated_hour","date_uncertainty","anchor_raw","time_anchor","captured_at","capture_date","group_name","first_seen_at","time_window")})
+    def key(r):
+        day = r["message_date"] or r["estimated_date"] or ""
+        if r["estimated_hour"] is not None:
+            return day, f"{day}T{r['estimated_hour']:02d}"
+        return day, r["message_at"] or r["time_anchor"] or ""
+    rows.sort(key=key, reverse=True)
     counts = Counter("exact" if r["message_at"] else "date_only" if r["message_date"] else
                      "estimated" if r["estimated_date"] else "unknown" for r in rows)
     return dict(view="message_times",name=name,total=len(rows),page=page,more=len(rows)>page*30,
@@ -237,3 +242,101 @@ def resolve_windows(messages):
                         mid.update(estimated_date=day, date_source="bounded", time_precision="segment",
                                    time_window={"start":lo,"end":hi} if bounded else None)
             left = i
+
+
+def enrich_overlaps(frames):
+    """Use two adjacent matching bubbles in repeated private viewports, never a clock alone."""
+    from collections import Counter, defaultdict
+    from .timeline import normalized
+    votes=defaultdict(set)
+    targets={}
+    previous={}
+    for owner,at,rows in frames:
+        keys=[(r["direction"],normalized(r["summary"])) for r in rows]
+        pairs=list(zip(keys,keys[1:]))
+        freq=Counter(pairs)
+        eligible={key:i for i,key in enumerate(pairs) if freq[key]==1 and
+                  all(d in ("incoming","outgoing") and len(t)>=4 and "[" not in t for d,t in key)
+                  and key[0]!=key[1]}
+        if owner in previous:
+            prev_at,prev_rows,prev_keys=previous[owner]
+            if at.date()==prev_at.date() and 0<=(at-prev_at).total_seconds()<=120:
+                for pair in eligible.keys() & prev_keys.keys():
+                    for offset in (0,1):
+                        left=prev_rows[prev_keys[pair]+offset]
+                        right=rows[eligible[pair]+offset]
+                        for src,dst in ((left,right),(right,left)):
+                            if (dst.get("message_date") or dst.get("estimated_date") or not dst.get("evidence_id")
+                                    or src.get("time_basis") not in ("relative","dated","inferred_year")):
+                                continue
+                            anchor=src.get("time_anchor")
+                            if not anchor or anchor[:10]>dst["capture_date"]:
+                                continue
+                            if dst.get("anchor_raw") and (not dst.get("time_anchor") or
+                                    dst["time_anchor"][11:16]!=anchor[11:16]):
+                                continue
+                            key=(dst["capture_id"],dst["evidence_id"])
+                            targets[key]=dst
+                            votes[key].add(anchor[:10])
+        previous[owner]=(at,rows,eligible)
+    for key,days in votes.items():
+        if len(days)==1:
+            targets[key].update(estimated_date=next(iter(days)),date_source="overlap",time_precision="segment")
+
+
+def estimate_frame(rows, captured_at, *, old_frame=False):
+    """Last resort for a live foreground frame. Never assign a precise speech instant."""
+    from datetime import timedelta
+    from .timeline import CLOCK, normalized
+    captured = datetime.fromisoformat(captured_at)
+    today = captured.date().isoformat()
+    old_frame = old_frame or any(
+        day and day != today for row in rows for day in
+        (row.get("message_date"), row.get("estimated_date"))
+        if row.get("date_source") not in ("screenshot", "screenshot_clock")
+    )
+    for row in rows:
+        if row.get("message_date") or row.get("message_at") or row.get("estimated_date"):
+            continue
+        if old_frame:
+            row["date_uncertainty"] = "mixed_history"
+            continue
+        raw = row.get("anchor_raw")
+        if raw:
+            m = CLOCK.fullmatch(normalized(raw))
+            if not m or m["day_only"] or m["month"] or m["relative"]:
+                row["date_uncertainty"] = "invalid_marker"
+                continue
+            hour, minute, second = int(m["h"]), int(m["m"]), int(m["s"] or 0)
+            if m["period"]:
+                if not 1 <= hour <= 12:
+                    continue
+                if m["period"] == "中午":
+                    hour = hour if hour >= 11 else hour + 12
+                else:
+                    hour = hour % 12 + (12 if m["period"] in ("下午","晚上") else 0)
+            try:
+                approx = captured.replace(hour=hour,minute=minute,second=second,microsecond=0)
+            except ValueError:
+                row["date_uncertainty"] = "invalid_marker"
+                continue
+            if approx > captured:
+                approx -= timedelta(days=1)
+                if captured - approx > timedelta(hours=2):
+                    row["date_uncertainty"] = "clock_conflict"
+                    continue
+            source = "screenshot_clock"
+        else:
+            if captured.hour < 2:
+                row["date_uncertainty"] = "midnight"
+                continue
+            approx = captured
+            source = "screenshot"
+        row.update(estimated_date=approx.date().isoformat(), estimated_hour=approx.hour,
+                   time_precision="hour", date_source=source)
+
+
+def old_viewport(batch, at):
+    """Inspect even duplicate bubbles that Stream.delta may discard."""
+    return any(b.anchor and b.anchor[1] in ("relative","dated","inferred_year")
+               and b.anchor[0][:10] != at.date().isoformat() for b in batch)

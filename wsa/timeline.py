@@ -1001,15 +1001,20 @@ def frames(conn, since=None, until=None, watch_only=False):
 
 
 def reconstruct(conn, since=None, until=None, watch_only=False):
+    from .speech_time import annotate, estimate_frame, old_viewport
+    live = {r[0] for r in conn.execute("select id from captures where source in ('watch','workbuddy-watch')")}
     stream = Stream()
     for cid, owner, name, at, batch in frames(conn, since, until, watch_only):
+        old = old_viewport(batch, at) if cid in live else False
         for msg in stream.delta(owner, at, batch):
             if is_file_bubble_body(msg.body, getattr(msg, "kind", "text")):
                 continue
-            from .speech_time import annotate
-            yield annotate(dict(capture_id=cid, captured_at=at.isoformat(), name=name, direction=msg.direction,
+            item = annotate(dict(capture_id=cid, captured_at=at.isoformat(), name=name, direction=msg.direction,
                        speaker=msg.speaker, message_at=None, time_anchor=msg.anchor[0] if msg.anchor else None,
                        time_basis=msg.anchor[1] if msg.anchor else "unknown", anchor_raw=msg.anchor_raw, body=msg.body, inferred=True))
+            if cid in live:
+                estimate_frame([item],item["captured_at"],old_frame=old)
+            yield item
 
 
 def recent(db, data):
@@ -1056,15 +1061,18 @@ def recent(db, data):
                     body=body, time_anchor=msg_at, message_at=msg_at,
                     group_name=group_map[cid], inferred=False,
                 ))
-    from .speech_time import annotate, group_mark
+    from .speech_time import annotate, group_mark, estimate_frame
     for r in rows:
         if r.get("group_name") and not r.get("message_at"):
             anchor, marker = group_mark(r.get("body"), r["captured_at"])
-            if anchor:
-                r.update(time_anchor=anchor[0],time_basis=anchor[1],anchor_raw=marker)
-        annotate(r)
+            if marker:
+                r.update(time_anchor=anchor[0] if anchor else None,time_basis=anchor[1] if anchor else "unknown",anchor_raw=marker)
+        if "date_source" not in r:
+            annotate(r)
+        if r.get("group_name"):
+            estimate_frame([r],r["captured_at"])
     result = dict(start=start.isoformat(), end=end.isoformat(), total=len(rows),
-                  unknown_time=sum(not r["time_anchor"] for r in rows))
+                  unknown_time=sum(not (r.get("message_date") or r.get("estimated_date")) for r in rows))
     if not summary:
         rows.sort(key=lambda r:r["captured_at"], reverse=True)
         items = rows[(page-1)*10:page*10]

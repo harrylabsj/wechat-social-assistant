@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 
-VERSION = "3.0.0"
+VERSION = "3.1.1"
 READ = {
     "secretary", "preview_workspace",
     "open_workbench",

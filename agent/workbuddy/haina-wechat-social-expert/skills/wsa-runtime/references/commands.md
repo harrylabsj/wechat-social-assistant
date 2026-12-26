@@ -193,3 +193,15 @@ bash scripts/run.sh watch_status
 - undo 只传 kind 和 batch，单独一批。需要新的预览和确认，不覆盖更新过的记录。
 
 - draft_feedback 传 name、evidence_id、result（采用或修改）、text（用户提供的最终单句）。先回显推断的语气，确认后仅在偏好记录保存语气类别，绝不保存或发送该草稿全文。重复提交相同预览返回原回执。
+
+查询今日秘书汇总数字或匿名验收时，调用 secretary，传 view=summary，只返回重点数、活跃机会、匹配、候选与已确认未完成待办、私聊来信时间覆盖。只含“报价、合作、试用”等关键词的弱线索不计入活跃机会。不要把候选事项称为已确认承诺。统计确切活跃为零时，须同时说明估算与无日期的覆盖范围。
+
+## 存量建档与历史补全
+
+- “存量建档 / 历史补全 / 还有多少资料待核对 / 匿名建档统计”先用 secretary，参数 {"view":"archive_summary"}，只返回汇总数字。contacts 是可见联系人，cards 是可见资料卡，linked 已唯一关联，independent 独立展示。review 和 with_topics 分别表示有候选的去重人数和有话题线索的去重人数，单位为人。incoming 是私聊来信条数，candidates 是字段候选项数。候选字段数和涉及人数分开报告。话题来自对方私聊，不是从业事实。没有证据的字段保留空白，不编造履历。
+- 需展开时使用 secretary 的 view=archive。state 可为 all、review、conflict、missing、partial、independent、topics，field 可筛选 company、role、industry、region、context、category、tag；可指定准确 name、page。每页 20 项。只返回相关人的必要字段，不展开无关聊天。可在工作台「存量建档」查看原话及独立卡片。
+- 从历史消息、会话名称、已唯一关联的朋友资料卡整理候选。姓名中的机构和职务只作线索，添加来源不等于工作关系，卡片添加日不能当发言日。独立卡片不得猜测合并。时间来源 overlap 表示短时间内同一私聊的相邻气泡重合，仅用于估算日期。
+- 当用户要补齐正式档案，按姓名、字段、旧值、新值及来源预览。候选提供 candidate_ref 时使用 preview_crm_changes 的 person_ref、candidate_ref，分类或标签使用 person_ref、suggestion_id、decision=accept。优先原样传递该行 person_ref，不用脱敏后的名称定位。一次最多 30 项，不能重复修改同一字段。明确确认后才用 apply_crm_changes，写后重查；拒绝或过期不要重试写入。用户要求统计、检查或预览时绝不修改档案。
+
+### 截图时间估算
+优先使用已核实的消息时间、明确发言日期和微信日期标记。实时采集缺少日期且无旧记录冲突时，用截图时间戳推算至小时。date_source 为 screenshot_clock 表示微信时分搭配截图日期，screenshot 表示仅用截图小时。显示 estimated_date、estimated_hour，标为估算，原始 captured_at 保留。跨午夜两小时内能明确匹配前晚的时分按前日估算；无法判定就保留未知。手动导入和回看旧记录不按今天补日期。coverage.screenshot_estimated 是估算总数的子集，dated_percent 表示含估算的日期覆盖率，不能称为准确率。不得用截图推算时间确认承诺截止日。

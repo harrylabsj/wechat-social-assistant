@@ -1239,6 +1239,13 @@ def match_friend_cards_to_contacts(cards: list[dict], contacts_info: list[dict])
     matching contact AND that contact must have exactly one candidate card;
     ambiguous cards are never auto-attached to multiple people.
     """
+    # Prefer an unambiguous account ID over a changed display name. Never guess
+    # between two contacts or cards sharing an identifier.
+    by_wx = {}
+    for info in contacts_info or ():
+        key = (info.get("wechat_id") or "").strip().casefold()
+        if key:
+            by_wx.setdefault(key, set()).add(info["name"])
     card_to_contacts: dict[str, set[str]] = {}
     contact_to_cards: dict[str, set[str]] = {}
     for c in cards or ():
@@ -1248,15 +1255,21 @@ def match_friend_cards_to_contacts(cards: list[dict], contacts_info: list[dict])
         aliases = {v.strip() for v in (c.get("name"), c.get("nickname"), c.get("display_name"), c.get("remark"))
                    if isinstance(v, str) and v.strip()}
         pid = c.get("person_id")
+        wx = (c.get("wechat_id") or "").strip().casefold()
         for info in contacts_info or ():
             gname = info.get("name")
             if not gname:
+                continue
+            other = (info.get("wechat_id") or "").strip().casefold()
+            if wx and other and wx != other:
+                continue
+            if pid is None and wx in by_wx and (len(by_wx[wx])!=1 or gname not in by_wx[wx]):
                 continue
             if pid is not None:
                 ok = (pid in info.get("person_ids", set())) or (pid in info.get("resolved_person_ids", set()))
             else:
                 cal = {str(x).strip() for x in (info.get("remark") or "", gname) if str(x or "").strip()}
-                ok = bool(aliases and (cal & aliases))
+                ok = bool((wx and wx == other) or (aliases and (cal & aliases)))
             if ok:
                 card_to_contacts.setdefault(cid, set()).add(gname)
                 contact_to_cards.setdefault(gname, set()).add(cid)

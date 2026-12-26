@@ -73,12 +73,16 @@ def _search(db, operation, payload):
                     return
                 body = redact_text(body)
                 pos = max(0,body.casefold().find(query.strip().casefold())-42)
-                from .speech_time import annotate, group_mark
+                from .speech_time import annotate, group_mark, estimate_frame
                 if gname and not item.get("message_at"):
                     anchor, marker = group_mark(body,item["captured_at"])
-                    if anchor:
-                        item.update(time_anchor=anchor[0],time_basis=anchor[1],anchor_raw=marker)
-                hit = annotate(dict(item, excerpt=body[pos:pos+180]))
+                    if marker:
+                        item.update(time_anchor=anchor[0] if anchor else None,time_basis=anchor[1] if anchor else "unknown",anchor_raw=marker)
+                hit = dict(item, excerpt=body[pos:pos+180])
+                if "date_source" not in hit:
+                    annotate(hit)
+                if gname:
+                    estimate_frame([hit],hit["captured_at"])
                 if gname:
                     hit["group_name"] = gname
                 hits.append(hit)

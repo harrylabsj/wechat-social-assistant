@@ -139,10 +139,17 @@ def _best_contact_time(card: dict) -> tuple[datetime | None, str]:
         if dt is not None:
             return dt, "interaction_at"
     # Prefer concrete message_at over inferred time_anchor before last_seen_at.
-    for key in ("message_at", "message_date", "time_anchor"):
+    for key in ("message_at", "message_date", "estimated_date", "time_anchor"):
         times = []
         for ev in card.get("timeline") or []:
             val = ev.get(key)
+            if key == "estimated_date" and val:
+                if ev.get("estimated_hour") is not None:
+                    val = f"{val}T{ev['estimated_hour']:02d}:00:00"
+                elif ev.get("time_anchor") and ev["time_anchor"][:10]==val:
+                    val=ev["time_anchor"]
+            if key=="time_anchor" and ev.get("time_basis")=="inferred_day":
+                continue
             if not val:
                 continue
             try:
@@ -180,6 +187,7 @@ def _recent_bubbles(card: dict, limit: int = 6) -> list[dict]:
             "time": ev.get("message_at") or ev.get("message_date") or ev.get("time_anchor") or ev.get("captured_at"),
             "message_date": ev.get("message_date"), "estimated_date": ev.get("estimated_date"),
             "time_precision": ev.get("time_precision"), "capture_date": ev.get("capture_date"),
+            "estimated_hour": ev.get("estimated_hour"), "date_source": ev.get("date_source"),
         }
         out.append(item)
     return out[-limit:]
@@ -208,7 +216,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         return {
             "generated_at": clock.isoformat(timespec="seconds"),
             "window_days": days,
-            "counts": {"hot_unfulfilled": 0, "unreplied_incoming": 0, "stalled_outgoing": 0, "open_commitments": 0, "fulfillment_reviews": 0, "active_contacts": 0},
+            "counts": {"hot_unfulfilled": 0, "unreplied_incoming": 0, "stalled_outgoing": 0, "open_commitments": 0, "candidate_commitments": 0, "fulfillment_reviews": 0, "active_contacts": 0},
             "maintenance_picks": [],
             "maintenance_checks": [],
             "top_actions": [],
@@ -217,6 +225,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "unreplied_incoming": [],
             "stalled_outgoing": [],
             "open_commitments": [],
+            "candidate_commitments": [],
             "fulfillment_reviews": [],
             "recent_active_threads": [],
         }
@@ -289,7 +298,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "notes": redact_text(card.get("notes") or "")[:160],
             "last_contact_at": last_dt.isoformat(timespec="seconds"),
             "time_source": time_source,
-            "time_is_estimated": time_source in ("time_anchor", "last_seen_at"),
+            "time_is_estimated": time_source in ("time_anchor", "last_seen_at", "estimated_date"),
             "days_ago": delta_days,
             "hours_ago": round(delta_hours, 1),
             "last_direction": last_bubble["direction"],
@@ -345,7 +354,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
     stalled_outgoing.sort(key=lambda x: x["days_ago"])
     active_threads.sort(key=lambda x: x["hours_ago"])
 
-    open_commitments = [
+    unresolved = [
         {
             "task_id": t["task_id"],
             "revision": t["revision"],
@@ -364,6 +373,9 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         for t in crm_data["tasks"]
         if t["status"] in ("open", "candidate") and t["name"] not in blocked and not t.get("group_name")
     ]
+
+    open_commitments = [t for t in unresolved if t["status"]=="open"]
+    candidates = [t for t in unresolved if t["status"]=="candidate"]
 
     # Confirmed deadlines remain eligible outside the chat lookback window.
     contacts = {card["name"]: card for card in crm_data["contacts"]}
@@ -438,6 +450,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "unreplied_incoming": len(unreplied_incoming),
             "stalled_outgoing": len(stalled_outgoing),
             "open_commitments": len(open_commitments),
+            "candidate_commitments": len(candidates),
             "fulfillment_reviews": len(reviews),
             "active_contacts": len(active_threads),
         },
@@ -449,6 +462,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         "unreplied_incoming": unreplied_incoming[:limit],
         "stalled_outgoing": stalled_outgoing[:limit],
         "open_commitments": open_commitments[:20],
+        "candidate_commitments": candidates[:20],
         "fulfillment_reviews": reviews[:20],
         "recent_active_threads": active_threads[:limit],
     }

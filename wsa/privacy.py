@@ -86,7 +86,9 @@ def redact_payload(value: Any, *, key: str | None = None) -> Any:
     # Generated references must round-trip verbatim, even when a digest contains a
     # phone-like run of digits. Do not exempt arbitrary text or user identifiers.
     if isinstance(value, str):
-        if key in {"candidate_ref", "hint_ref", "evidence_version", "version", "batch"} and re.fullmatch(r"[0-9a-f]{24}", value):
+        if key == "person_ref" and re.fullmatch(r"p_[0-9a-f]{16}", value):
+            return value
+        if key in {"suggestion_id", "candidate_ref", "hint_ref", "evidence_version", "version", "batch"} and re.fullmatch(r"[0-9a-f]{24}", value):
             return value
         if key in {"primary_message", "evidence_id", "evidence_ref", "evidence_refs"} and re.fullmatch(r"m_[0-9a-f]{24}", value):
             return value

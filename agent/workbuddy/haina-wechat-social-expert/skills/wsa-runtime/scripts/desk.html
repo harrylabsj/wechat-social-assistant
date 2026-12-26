@@ -392,10 +392,12 @@ async function detail(name,opt){
    li.dataset.text=(m.summary||"").replace(/\s+/g,"");
    if(m.message_at)li.append(el("time","消息时间："+(m.time_precision==="minute"?new Date(m.message_at).toLocaleString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}):time(m.message_at))));
    else if(m.message_date)li.append(el("time","发言日期："+m.message_date+" · 时分未知"));
-   else if(m.estimated_date)li.append(el("time","估算日期："+m.estimated_date+(m.date_source==="bounded"?" · 相邻消息推断":" · 分段标记 "+(m.anchor_raw||""))));
+   else if(m.estimated_date&&m.estimated_hour!=null)li.append(el("time","约 "+m.estimated_date+" "+String(m.estimated_hour).padStart(2,"0")+" 时 · "+(m.date_source==="screenshot_clock"?"微信时分与截图推算":"截图时间推算")));
+   else if(m.estimated_date)li.append(el("time","估算日期："+m.estimated_date+(m.date_source==="overlap"?" · 重合画面推断":m.date_source==="bounded"?" · 相邻消息推断":" · 分段标记 "+(m.anchor_raw||""))));
    else if(m.time_anchor||m.anchor_raw){const label=m.anchor_raw||time(m.time_anchor);li.append(el("time","标记："+label+(m.time_quality==="clock_only"?"（日期未知）":"")))}
    else{li.append(el("time","发言日期未知"))}
    if(m.time_window)li.append(el("small","推定范围 "+time(m.time_window.start)+" 至 "+time(m.time_window.end)));
+   if(m.date_uncertainty)li.append(el("small",m.date_uncertainty==="mixed_history"?"含旧记录，未按截图日推算":"跨日或时间标记待核实"));
    if(m.capture_date)li.append(el("small","采集日 "+m.capture_date+(m.corrected?" · 已核对文字":"")));
    const spHead=el("div",null,"chips");
    spHead.append(el("strong",m.speaker+(media?"（"+(kindNames[m.kind]||"媒体")+"）":"")));
@@ -414,7 +416,7 @@ async function detail(name,opt){
   };
   const sourceLink=(block,item)=>{
    if(!item.evidence_id)return;
-   if(item.source==="朋友资料卡"){block.append(el("small","来自上方资料卡"));return}
+   if(item.source?.includes("资料卡")){block.append(el("small","来自上方资料卡"));return}
    if(timelineNodes.some(n=>n.dataset.eid===item.evidence_id)){
     block.append(button("定位原话",()=>locate({primary_message:item.evidence_id})))
    }
@@ -441,7 +443,7 @@ async function detail(name,opt){
    for(const a of c.alias_candidates||[])reviewPanel.append(el("p",a.name+" · "+a.reason));
    for(const it of c.profile_candidates||[]){
     const row=el("div",null,"proposal");
-    row.append(el("strong",it.label+" · "+it.value),el("small",it.source+" · 采集于 "+time(it.captured_at)));
+    row.append(el("strong",it.label+" · "+it.value),el("small",it.source+(it.message_date?" · 发言日期 "+it.message_date:it.captured_at?" · 采集于 "+time(it.captured_at):" · 请先核实")));
     if(it.current)row.append(el("p","现有档案："+it.current));
     for(const h of it.history||[])row.append(el("small","较早记录："+h.value+" · "+time(h.captured_at)));
     sourceLink(row,it);reviewPanel.append(row)
@@ -495,7 +497,7 @@ function renderMetrics(data){
  $("active-line").textContent=`已确认活跃 ${active} 人 · 日期估算 ${estimated} 人 · 时间未知 ${unknown} 人`;
  $("fc-count").textContent="已收录资料卡 "+friendCards().length+" 张";
 }
-const sections={directory:"通讯录",brief:"今日秘书",quality:"数据质量",opportunities:"商业机会",resources:"找资源",matches:"双向匹配",network:"关系图谱",report:"经营分析",draft:"写草稿"};
+const sections={directory:"通讯录",brief:"今日秘书",archive:"存量建档",quality:"数据质量",opportunities:"商业机会",resources:"找资源",matches:"双向匹配",network:"关系图谱",report:"经营分析",draft:"写草稿"};
 const issueLabels={time:"时间不全",duplicate:"疑似重复",noise:"识别噪声",identity:"身份待核",direction:"方向未知",career:"资料变化",task:"待办复核"};
 let mode="directory",seq=0,params={},lastMode="",lastArgs={};
 const reportLabels={first_observed:"首次采集人数",active:"有效互动人数",first_outgoing:"我先发言",first_incoming:"对方先发言",first_uncertain:"先后待核实",incoming_contacts:"来信人数",outgoing_contacts:"发出人数",incoming:"收到消息",outgoing:"发出消息",opportunities:"新机会线索",estimated_opportunities:"未定日机会采集",completed:"已完成待办",estimated_messages:"日期仅估算",undated_observations:"缺少日期的采集",unknown_direction:"方向未知"};
@@ -551,7 +553,11 @@ function controls(root,key,a){
  function filter(k,label,list){
   const s=el("select");s.setAttribute("aria-label",label);
   for(const [id,title] of Object.entries(list))s.append(new Option(title,id));
-  s.value=a[k]||"";s.onchange=()=>openMode(key,s.value?{[k]:s.value}:{});bar.append(s)
+  s.value=a[k]||"";s.onchange=()=>{const next={...a};delete next.page;if(s.value)next[k]=s.value;else delete next[k];openMode(key,next)};bar.append(s)
+ }
+ if(key==="archive"){
+  filter("state","建档状态",{"":"全部档案",review:"有候选",conflict:"身份待核对",missing:"资料待补",partial:"已有资料",independent:"独立资料卡",topics:"有话题线索"});
+  filter("field","待补字段",{"":"全部字段",company:"公司",role:"职务",industry:"行业",region:"地区",context:"认识渠道",category:"分类",tag:"标签"})
  }
  if(key==="quality"){
   filter("kind","问题类型",{"":"全部问题",...issueLabels});
@@ -591,10 +597,15 @@ async function openMode(key,args={}){
  const waiting=empty("正在读取本机资料…");root.append(waiting);
  try{
   const d=await load("/insights",{view:key,...args});if(ticket!==seq)return;waiting.remove();
+  if(key==="archive"){
+   const m=d.summary;
+   tiles(root,[["可见联系人",m.contacts,"私聊来信 "+m.incoming+" 条"],["建档候选",m.candidates,"涉及 "+m.review+" 人"],["独立资料卡",m.independent,"已关联 "+m.linked+" 张"],["有话题线索",m.with_topics+" 人","仅用于了解沟通背景"]]);
+   root.append(el("small","按当前可见历史整理。名称与话题只是线索，不能证明职业或身份。正式修改请在对话中核对。"))
+  }
   if(key==="quality"){
    const c=d.coverage;
-   tiles(root,[["私聊来信",c.total],["确切日期覆盖",c.confirmed_percent==null?"—":c.confirmed_percent+"%",c.exact+" 条含时间，"+c.day+" 条仅日期"],["估算日期",c.estimated],["未知日期",c.unknown]]);
-   root.append(el("small","分段日期与人工核验一致率 "+(c.agreement_percent==null?"暂无样本":c.agreement_percent+"%")+" · 样本 "+c.verified_samples+" 条。修正请在专家对话中确认，原始采集保留。"))
+   tiles(root,[["私聊来信",c.total],["确切日期覆盖",c.confirmed_percent==null?"—":c.confirmed_percent+"%",c.exact+" 条含时间，"+c.day+" 条仅日期"],["估算日期",c.estimated,"其中截图推算 "+c.screenshot_estimated+" 条"],["未知日期",c.unknown]]);
+   root.append(el("small","含估算的日期覆盖率 "+(c.dated_percent==null?"暂无样本":c.dated_percent+"%")+" · 分段日期与人工核验一致率 "+(c.agreement_percent==null?"暂无样本":c.agreement_percent+"%")+" · 样本 "+c.verified_samples+" 条。修正请在专家对话中确认，原始采集保留。"))
   }
   if(key==="brief"){
    tiles(root,[["今日重点",d.actions.length],["活跃机会",d.opportunities],["匹配线索",d.matches],["待确认事项",d.pending_review]]);
@@ -615,11 +626,29 @@ async function openMode(key,args={}){
   const rows=d.path||d.items||[];
   if(!rows.length)root.append(empty(key==="network"?"暂未发现有依据的关联。":"当前没有匹配记录。"));
   for(const r of rows){
+   if(key==="archive"){
+    const state={review:"有候选",missing:"资料待补",conflict:"身份待核实",partial:"已有资料",independent:"独立资料卡"}[r.state];
+    const h=r.history, labels={source_info:"来源",region:"地区",phone:"电话",wechat_id:"微信号",tags:"标签",signature:"签名",added_date:"添加日期"};
+    const facts=h?["私聊来信 "+h.incoming+" 条","已确认日期 "+(h.exact+h.date_only)+" 条","估算 "+h.estimated+" 条","未知 "+h.unknown+" 条"].join(" · "):r.card_fields.map(k=>labels[k]).join("、");
+    const bar=lineItem(root,r.name,state,r.warning||r.candidates.map(c=>c.label+" · "+c.value+"（"+c.source+"）").join(" / ")||Object.values(r.confirmed).join(" · ")||"暂无可靠职业资料",facts);
+    if(h){
+     const who=crm.contacts.find(c=>c.person_ref===r.person_ref)?.name||r.name;
+     bar.append(evidence(who));
+     for(const c of r.candidates)if(c.evidence_id?.startsWith("m_"))bar.append(button(c.label+"依据",()=>evidence(who,c.evidence_id).click()));
+     for(const topic of h.topics)bar.append(button(topic.label+" · "+topic.count,()=>evidence(who,topic.evidence_id).click()))
+    }else{
+     bar.append(button("查看独立资料卡",async()=>{
+      const fc=friendCards().find(c=>c.card_id===r.card_id);if(!fc)return;
+      const old=params;await openMode("directory");lastMode="archive";lastArgs=old;
+      $("back-mode").hidden=false;$("back-mode").textContent="返回存量建档";showCardOnlyDetail(fc,"card:"+r.card_id)
+     }))
+    }
+   }
    if(key==="history")lineItem(root,r.name,({text:"文字更正",exclude:"排除标记",style:"语气偏好",opportunity:"机会跟进",time:"时间更正"})[r.kind]||r.kind,time(r.at),"最新记录 · 可在专家对话中核实后撤销");
    if(key==="quality")lineItem(root,r.name,issueLabels[r.kind],r.reason,r.estimate?"分段估算 "+r.estimate:r.observed?"采集日 "+r.observed:"").append(evidence(r.name,r.evidence_id));
    if(key==="opportunities"){
     const x=r.signals[r.signals.length-1];
-    const bar=lineItem(root,r.name+" · "+r.kind,r.suspended?"需求有变":r.stage,r.next_step,[r.company,r.topics.join("、"),"意向推断 "+r.intent,r.reason,r.due?"跟进日 "+r.due:"",r.last_date?"发言日 "+r.last_date:"最近采集 "+r.last_observed].filter(Boolean).join("　"));
+    const bar=lineItem(root,r.name+" · "+r.kind,r.suspended?"需求有变":r.weak_signal?"弱线索 · 不计入活跃":r.stage,r.next_step,[r.company,r.topics.join("、"),"意向推断 "+r.intent,r.reason,r.due?"跟进日 "+r.due:"",r.last_date?"发言日 "+r.last_date:"最近采集 "+r.last_observed].filter(Boolean).join("　"));
     bar.append(evidence(r.name,r.stop_evidence?.evidence_id||x.evidence_id));
     const more=el("details");more.append(el("summary","查看需求依据"));if(r.stop_evidence)more.append(el("p","后续变化 · "+r.stop_evidence.excerpt));for(const s of r.signals)more.append(el("p",s.signal+" · "+s.excerpt));bar.parentElement.append(more)
    }

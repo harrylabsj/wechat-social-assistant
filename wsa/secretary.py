@@ -26,7 +26,7 @@ def snapshot(db,now=None):
 def query(db,args,*,now=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"quality":{"kind"},"opportunities":{"stage","name","id"},"resources":{"query"},
+    allowed={"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id"},"resources":{"query"},
              "matches":set(),"network":{"start","end"},"report":{"period","day"},"draft":{"name","scene","topic"},
              "brief":set(),"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
@@ -35,7 +35,17 @@ def query(db,args,*,now=None):
     if type(page) is not int or not 1<=page<=100000 or any(
             not isinstance(v,str) or not v.strip() or len(v)>120 for k,v in args.items() if k!="page"):
         raise ValueError("请核对页码和查询条件。")
+    if view in ("archive","archive_summary"):
+        from .backfill import archive
+        return archive(db,args)
     cards,history,events=snapshot(db,clock)
+    if view=="summary":
+        q=insights.quality(cards,clock.date())["coverage"]
+        brief=query(db,{"view":"brief"},now=clock)
+        return dict(view=view,coverage=q,priorities=len(brief["actions"]),
+                    active_opportunities=brief["opportunities"],matches=brief["matches"],
+                    pending_review=brief["pending_review"],
+                    open_tasks=sum(t["status"]=="open" and not t.get("group_name") for c in cards for t in c["tasks"]))
     def output(rows,**more):
         return dict(view=view,page=page,total=len(rows),items=rows[(page-1)*20:page*20],more=len(rows)>page*20,**more)
     if view=="quality":

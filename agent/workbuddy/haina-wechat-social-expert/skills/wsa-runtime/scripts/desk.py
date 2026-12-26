@@ -76,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         from wsa.contact_directory import read_directory
-        from wsa import care
+        from wsa import care, profile_advisor
         srv = self.server
         host = f"127.0.0.1:{srv.server_port}"
         if self.headers.get_all("Host") != [host] or self.headers.get("Origin", "http://"+host) != "http://"+host:
@@ -136,6 +136,7 @@ class Handler(BaseHTTPRequestHandler):
                             ref = existing.get(card["name"]) or secrets.token_hex(12)
                             names[ref] = card["name"]
                             card["ref"] = ref
+                            card["person_ref"] = profile_advisor.person_ref(card["name"])
                             plan = card["maintenance"]
                             card["maintenance"] = care.public(plan)
                             stamp = plan.get("last_contact_at")

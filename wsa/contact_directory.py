@@ -64,7 +64,7 @@ _UNKNOWN_CARD_CHROME_RE = re.compile(
 )
 
 
-def _message_text(body, title):
+def _message_text(body, title, *, before_speaker=False):
     """Keep short replies and multi-line bubbles, but exclude interface and file-card chrome text."""
     from .timeline import filter_file_fragment_lines
     lines = []
@@ -76,7 +76,8 @@ def _message_text(body, title):
                 or re.search(r'微信电脑版|微信网页版|^发送$|^搜索$|长按触控板|^语音输入$', line)):
             continue
         lines.append(line)
-    return redact_text("\n".join(lines))
+    text = "\n".join(lines)
+    return text if before_speaker else redact_text(text)
 
 
 def conversation_events(conn, groups):
@@ -155,13 +156,29 @@ def _conversation(conn, groups):
         messages[row["cid"]].append(event)
         return summary
 
+    history_frames = set()
+    overlap_frames=[]
     for cid, owner, _, at, batch in frames(conn):
         if cid not in by_id or not batch:
             continue
         seen_frames.add(cid)
+        if speech_time.old_viewport(batch, at):
+            history_frames.add(cid)
+        screen=[]
+        for b in batch:
+            text=_message_text(b.body,by_id[cid]["title"])
+            screen.append(dict(direction=b.direction,summary=redact_text(text or ""),
+                               time_basis=b.anchor[1] if b.anchor else None,
+                               time_anchor=b.anchor[0] if b.anchor else None))
+        emitted={}
         for bubble in stream.delta(owner, at, batch):
-            append(by_id[cid], bubble.body, bubble.direction, anchor=bubble.anchor,
-                   inferred=True, anchor_raw=bubble.anchor_raw)
+            if append(by_id[cid], bubble.body, bubble.direction, anchor=bubble.anchor,
+                      inferred=True, anchor_raw=bubble.anchor_raw):
+                emitted[id(bubble)] = messages[cid][-1]
+        for idx,b in enumerate(batch):
+            if id(b) in emitted:
+                screen[idx]=emitted[id(b)]
+        overlap_frames.append(((owner,by_id[cid]["title"]),at,screen))
 
     for cid, row in by_id.items():
         if cid in seen_frames:
@@ -173,7 +190,8 @@ def _conversation(conn, groups):
             continue
         # No usable geometry (manual entries, reviewed text, legacy records).
         # Never infer authorship from a pronoun or the owner of a capture.
-        cleaned_body = _message_text(row["body"], row["title"])
+        # Compare the original speaker prefix locally. append() redacts before exposure.
+        cleaned_body = _message_text(row["body"], row["title"], before_speaker=True)
         if row["source"] in ("manual", "dashboard-text"):
             for line in cleaned_body.splitlines():
                 direction = "unknown"
@@ -212,6 +230,10 @@ def _conversation(conn, groups):
     from .governance import apply_overlays
     apply_overlays(conn, messages)
     speech_time.resolve_windows(messages)
+    speech_time.enrich_overlaps(overlap_frames)
+    for cid, events in messages.items():
+        if (cid in seen_frames and by_id[cid]["source"] in ("watch","workbuddy-watch")) or cid in group_by_cid:
+            speech_time.estimate_frame(events, by_id[cid]["captured_at"], old_frame=cid in history_frames)
     return messages
 
 
@@ -236,6 +258,14 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
     from . import friend_card as _fc, group_friends as _gf, portrait, profile_advisor
     group_by_cid = _gf.group_source_map(conn)
     friend_cards_all, _ = _fc.directory_friend_cards(conn)
+    hidden = crm.hidden_names(conn)
+    if hidden:
+        from .identity import links
+        linked = links(conn)
+        hidden.update(n for n,primary in linked.items() if primary in hidden)
+        hidden_ids = {pid for pid,n in conn.execute("select id,name from people") if n in hidden}
+        friend_cards_all = [fc for fc in friend_cards_all if fc.get("person_id") not in hidden_ids
+                            and not any(fc.get(k) in hidden for k in ("nickname","remark","display_name"))]
     cards_meta = []
     for name, rows in groups_all.items():
         fields = metadata.get(name, {})
@@ -245,6 +275,10 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
                               person_ids={r["person_id"] for r in rows},
                               resolved_person_ids={(r["resolved_person_id"] if "resolved_person_id" in r.keys() else r["person_id"]) for r in rows}))
     aliases = portrait.identities(cards_meta, friend_cards_all)
+    id_counts=defaultdict(int)
+    for item in cards_meta:
+        if item["wechat_id"]:
+            id_counts[item["wechat_id"].strip().casefold()]+=1
     card_to_contact = _fc.match_friend_cards_to_contacts(friend_cards_all, cards_meta)
     card_pub_by_id = {c["card_id"]: c for c in friend_cards_all}
     contact_card_map = {}
@@ -300,7 +334,7 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
         identifiers = {str(v).strip().casefold() for v in
                        [fields.get("wechat_id"), (_fc_match or {}).get("wechat_id"),
                         *(people_wechat_ids.get(r["person_id"]) for r in rows)] if v}
-        if len(identifiers) > 1:
+        if len(identifiers) > 1 or any(id_counts[k]>2 for k in identifiers):
             identity_warn = True
             _fc_match = None
         resolved_wechat_id = (fields.get("wechat_id") or "").strip() or db_wechat_id or ((_fc_match.get("wechat_id") or "") if _fc_match else "")

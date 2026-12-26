@@ -136,8 +136,13 @@ def describe(card, timeline, pref, clock):
         rec["feedback_effects"].append("依据用户确认的联系日期")
     # Never silently treat a screenshot timestamp or a clock without a day as a message date.
     latest_capture = _date(latest.get("captured_at"))
-    dated = [_date(e.get("time_anchor")) for e in events
-             if e.get("time_basis") in ("dated","inferred_year","relative")]
+    def estimated(e):
+        if e.get("message_date") or e.get("message_at"):
+            return None
+        if e.get("time_basis") in ("dated","inferred_year","relative"):
+            return _date(e.get("time_anchor"))
+        return _date(e.get("estimated_date"))
+    dated = [estimated(e) for e in events]
     estimate = max((dt for dt in dated if dt and dt <= clock),default=None)
     checked = pref.get("checked_at")
     if estimate and (not last or estimate.date() > last.date()) and not (checked and latest_capture and checked >= latest_capture):
@@ -185,10 +190,14 @@ def describe(card, timeline, pref, clock):
         reason += f"，以往典型间隔 {usual:g} 天"
     rec.update(due_state=state,score=round(_WEIGHT.get(priority,1)*min(ratio,5)+(0.5 if slower else 0),3))
     if rec["time_is_estimated"]:
-        rec["evidence_id"] = next((e["evidence_id"] for e in reversed(events)
-                                    if _date(e.get("time_anchor")) == estimate), None)
+        origin=next(e for e in reversed(events) if estimated(e)==estimate)
+        rec["evidence_id"]=origin["evidence_id"]
+        source="聊天分段标记"
+        if origin.get("date_source") in ("screenshot","screenshot_clock"):
+            source="截图时间"
+            rec["time_source"]=origin["date_source"]
         rec["action"] = "verify_date"
-        return finish("review", f"按聊天分段标记估算间隔约 {rec['days_since_last']} 天，请先核实最近联系日期")
+        return finish("review", f"按{source}估算间隔约 {rec['days_since_last']} 天，请先核实最近联系日期")
     if state in ("healthy","due_soon"):
         return finish(state, reason)
     if not events:

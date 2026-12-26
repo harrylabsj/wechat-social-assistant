@@ -39,3 +39,6 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
 
 文字识别仅使用微信右侧会话面板。左侧搜索框、加号和列表不参与判定。无法定位面板时不退回整屏识别。截图保存次数与新增正文数分开报告。
+
+### 截图时间估算
+优先使用已核实的消息时间、明确发言日期和微信日期标记。实时采集缺少日期且无旧记录冲突时，用截图时间戳推算至小时。date_source 为 screenshot_clock 表示微信时分搭配截图日期，screenshot 表示仅用截图小时。显示 estimated_date、estimated_hour，标为估算，原始 captured_at 保留。跨午夜两小时内能明确匹配前晚的时分按前日估算；无法判定就保留未知。手动导入和回看旧记录不按今天补日期。coverage.screenshot_estimated 是估算总数的子集，dated_percent 表示含估算的日期覆盖率，不能称为准确率。不得用截图推算时间确认承诺截止日。

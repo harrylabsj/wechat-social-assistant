@@ -2,7 +2,7 @@
   "schema_version": "2026-08-23",
   "id": "wechat-social-assistant",
   "name": "WeChat Social Assistant",
-  "version": "3.0.0",
+  "version": "3.1.1",
   "description": "Local-first relationship memory and follow-up assistant for visible WeChat conversations.",
   "ecosystems": [
     "workbuddy",

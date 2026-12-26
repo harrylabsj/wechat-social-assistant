@@ -201,6 +201,7 @@ def preview(db, args):
 
     task_map = {t["task_id"]: t for c in all_cards for t in c["tasks"]}
     reviewed_tasks = set()
+    profile_keys = set()
     seen_ids = set()
     token_items = []
     response_items = []
@@ -310,7 +311,7 @@ def preview(db, args):
                 continue
 
             name, card = _resolve_name(raw, ref_map, name_map)
-            if card.get("identity_warning"):
+            if card.get("identity_warning") or (card.get("alias_candidates") and ("candidate_ref" in raw or "suggestion_id" in raw)):
                 raise ReviewError("INVALID", "联系人姓名归属存在冲突，请先在对话中核对。")
             _, version, _ = crm._load(conn, name)
             if "version" in raw and raw["version"] != version:
@@ -386,6 +387,10 @@ def preview(db, args):
                 else:
                     raise ValueError("预览项缺少 suggestion_id、changes 或 task 操作。")
 
+            for key in set(patch).intersection(crm.FIELDS):
+                if (name,key) in profile_keys:
+                    raise ValueError("同一批次不能重复修改同一个档案字段。")
+                profile_keys.add((name,key))
             entry = dict(item_id=item_id, kind="profile", name=name, version=version, patch=patch,
                          suggestion_id=s_id, decision=decision, field=field, proposed_value=s_value,
                          evidence_version=s_evv, evidence_ids=s_refs)

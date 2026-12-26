@@ -12,6 +12,7 @@ def quality(cards, today):
     issues=[]
     coverage=Counter()
     verified=agree=0
+    screenshots=0
     for c in cards:
         name=c["name"]
         def flag(kind,reason,event=None,**details):
@@ -35,6 +36,7 @@ def quality(cards, today):
             if e["group_name"]:
                 continue
             if e["direction"]=="incoming":
+                screenshots+=int(e.get("date_source") in ("screenshot","screenshot_clock"))
                 coverage["exact" if e["message_at"] else "day" if e["message_date"] else
                          "estimated" if e["estimated_date"] else "unknown"]+=1
                 if e["date_source"]=="confirmed" and e["time_basis"] in ("dated","relative","inferred_year") and e["time_anchor"]:
@@ -59,7 +61,7 @@ def quality(cards, today):
             seen[key]=e
     n=sum(coverage.values())
     counts={k:coverage[k] for k in ("exact","day","estimated","unknown")}
-    return dict(coverage=dict(**counts,total=n,confirmed_percent=round((counts["exact"]+counts["day"])*100/n,1) if n else None,
+    return dict(coverage=dict(**counts,total=n,screenshot_estimated=screenshots,dated_percent=round((n-counts["unknown"])*100/n,1) if n else None,confirmed_percent=round((counts["exact"]+counts["day"])*100/n,1) if n else None,
                 verified_samples=verified,agreement_percent=round(agree*100/verified,1) if verified else None),
                 counts=dict(Counter(i["kind"] for i in issues)),items=issues)
 
@@ -238,9 +240,9 @@ def draft(card,history,scene,topic=""):
           "节日":f"祝{pronoun}节日快乐，平安顺遂！"}[scene]
     if scene=="问候" and card.get("category") in ("朋友","家庭关系","朋友关系") and not topic:
         body="最近过得怎么样？有空一起聊聊近况吧。"
-    if scene=="回复" and re.search(r"报价|怎么收费|价格",picked["summary"]):
+    if scene=="回复" and business.explicit_signal("询价",picked["summary"]):
         body=f"为了给{pronoun}一个合适的报价，想先确认一下使用范围和预计数量，方便说说吗？"
-    if scene=="回复" and re.search(r"试用|演示",picked["summary"]):
+    if scene=="回复" and business.explicit_signal("演示试用",picked["summary"]):
         body=f"{pronoun}方便说一下最想试看的场景吗？我们可以先围绕这个场景聊。"
     if tone=="简洁" and scene in ("问候","回复"):
         body=f"{topic or '上次聊的事'}，最近怎么样？" if scene=="问候" else f"{topic or '这件事'}先聊哪部分？"

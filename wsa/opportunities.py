@@ -21,7 +21,7 @@ DOMAINS = {
     "生产制造": r"工厂|制造|工业|生产线",
 }
 SIGNALS = [
-    ("询价", r"报价|怎么收费|多少钱|费用多少|什么价格|价格表|价格如何|预算多少", 85, "先确认数量、范围和预算，再决定是否报价"),
+    ("询价", r"报价|报个价|报一下价|询价|怎么收费|多少钱|费用多少|什么价格|价格表|价格如何|预算多少", 85, "先确认数量、范围和预算，再决定是否报价"),
     ("演示试用", r"演示|试用|体验一下|看看产品|安排.{0,5}介绍", 82, "核实使用场景和参与人，再商定演示时间"),
     ("转介绍",r"介绍.{0,9}(?:给你|客户|资源)|我认识.{0,15}(?:需要|找|想)|推荐.{0,8}(?:供应商|客户)|帮你对接",68,"先征得双方同意，再交换必要信息"),
     ("合作", r"一起做|一起推进|合作|联合开发|渠道代理|共同拓展|找合伙人",64,"核对合作目标、分工和决策人"),
@@ -49,10 +49,39 @@ def incoming(card):
             and not SKIP.search(e["summary"])]
 
 
-def proof(event):
+def proof(event, trigger=None):
+    text=redact_text(event["summary"])
+    start=max(0, trigger.start()-40) if trigger else 0
     return dict(evidence_id=event["evidence_id"],capture_id=event["capture_id"],
-                excerpt=redact_text(event["summary"])[:120],date=event["message_date"],
+                excerpt=("…" if start else "")+text[start:start+120],date=event["message_date"],
                 estimated_date=event["estimated_date"],observed=event["capture_date"])
+
+
+def signal_strength(kind, text, trigger):
+    """A word in a quote, promotion or status update is not a buying request."""
+    left=max(text.rfind(c,0,trigger.start()) for c in "。！？!?；;\n")+1
+    right=re.search(r"[。！？!?；;\n]",text[trigger.end():])
+    clause=text[left:trigger.end()+right.end() if right else None]
+    if re.search(r"限时|原价|特价|欢迎咨询|扫码|加盟热线|招商|优惠价|仅售|立即报名", text):
+        return False
+    if kind=="询价":
+        if re.search(r"(?:给[你您]|帮[你您]|我来|我可以|我可以给您).{0,8}报(?:个|一下)?价",clause):
+            return False
+        if re.search(r"报价(?:已|发给|给你|给您)|报价单.{0,8}(?:发|收|附件)|已.{0,5}报价|报过价|我们的报价|我方报价|按报价|收到.{0,5}报价|报价含税|报价如下",clause):
+            return False
+        return bool(re.search(r"怎么收费|多少钱|费用多少|什么价格|价格如何|预算多少|询价|(?:请|帮我|麻烦|能否|能不能|方便|给我).{0,10}报(?:个|一下)价|"
+                              r"(?:请|想要|希望|能否|需要|麻烦|给我|给我们|提供一下|发我).{0,16}(?:报价|价格表)|"
+                              r"(?:报价|价格表).{0,10}(?:多少|怎么|发我|给我|能否|可以发|方便发|能发|有吗)",clause))
+    if kind=="合作":
+        return bool(re.search(r"想|希望|有意|能否|可以|一起推进|我们一起做|共同拓展|找合伙人|寻求|要不要|怎么合作|谈谈合作",clause))
+    if kind=="演示试用":
+        return bool(re.search(r"想|能|请|安排|希望|看看产品|申请|需要|方便|可以|体验一下|给我",clause))
+    return True
+
+
+def explicit_signal(kind,text):
+    pattern=next(s[1] for s in SIGNALS if s[0]==kind)
+    return any(signal_strength(kind,text,m) for m in re.finditer(pattern,text))
 
 
 def discover(cards,history):
@@ -85,7 +114,13 @@ def discover(cards,history):
             hit=next((s for s in SIGNALS if re.search(s[1],text)),None)
             if not hit:
                 continue
-            kind,_,score,step=hit
+            kind,pattern,score,step=hit
+            triggers=list(re.finditer(pattern,text))
+            trigger=next((m for m in triggers if signal_strength(kind,text,m)),None)
+            if not trigger:
+                trigger=triggers[0]
+                score=20
+                step="仅有关键词，先核实需求方和意向"
             if kind=="采购需求" and not tags and not re.search(r"供应商|系统|产品|采购|工具|业务|软件",text):
                 continue
             if kind=="询价" and re.search(r"(?:我|我们).{0,6}(?:给你|发你|提供|已发|做好).{0,6}报价",text):
@@ -114,7 +149,7 @@ def discover(cards,history):
                 if not row["reviewed_at"]:
                     row["next_step"]=step
             row["topics"]=sorted(set(row["topics"])|set(tags))
-            row["signals"].append(dict(signal=kind,**proof(e)))
+            row["signals"].append(dict(signal=kind,**proof(e,trigger)))
             row["last_date"]=e["message_date"]
             row["last_estimate"]=e["estimated_date"]
             row["last_observed"]=e["capture_date"]
@@ -123,13 +158,15 @@ def discover(cards,history):
                 row["requires_review"]=True
     for row in found:
         row["signal_count"]=len(row["signals"])
-        row["active"]=not row["suspended"] and row["stage"] not in ("已成交","已关闭")
+        row["weak_signal"]=row["score"]<50 and row["stage"]=="待核实"
+        row["active"]=not row["weak_signal"] and not row["suspended"] and row["stage"] not in ("已成交","已关闭")
         if not row["active"]:
-            row["next_step"]="已暂停推进，需复核原话及阶段"
+            row["next_step"]=("仅有关键词，先核实需求方和意向" if row["weak_signal"] and not row["suspended"]
+                              else "已暂停推进，需复核原话及阶段")
         elif row.get("requires_review"):
             row["next_step"]="先核实相关待办进展，避免重复联系"
         row["intent"]="高" if row["score"]>=80 else "中" if row["score"]>=60 else "待核实"
-        row["reason"]=row["kind"]+"信号，依据 "+str(len(row["signals"]))+" 条对方私聊"
+        row["reason"]=("关键词线索" if row["weak_signal"] else row["kind"]+"信号")+"，依据 "+str(len(row["signals"]))+" 条对方私聊"
         row["signals"]=row["signals"][-5:]
     return sorted(found,key=lambda r:(not r["active"],r["due"] or "9999",-r["score"],r["name"]))
 

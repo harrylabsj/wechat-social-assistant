@@ -258,3 +258,34 @@ class SecretaryTests(unittest.TestCase):
             self.preview([dict(kind="text",name="张三",evidence_id=ref,value="校正文"),
                           dict(kind="exclude",name="张三",evidence_id=ref,value=True)])
         self.assertFalse(self.ask("history")["items"])
+
+    def test_weak_price_and_cooperation_not_counted_as_active(self):
+        for text in ("我方报价如下，报价单已发给您。", "合作伙伴名单如下。", "报名限时优惠价，报价怎么收费？"):
+            self.add(text)
+        self.assertEqual(self.ask("brief")["opportunities"],0)
+        self.assertTrue(all(o["weak_signal"] for o in self.ask("opportunities")["items"]))
+        self.add("能否给我发一份报价单？")
+        self.assertEqual(self.ask("brief")["opportunities"],1)
+
+    def test_summary_has_no_contact_details_and_trigger_is_visible(self):
+        self.add("最近我们正在评估相关需求。"*15+"报表怎么收费？")
+        summary=self.ask("summary")
+        self.assertEqual(summary["active_opportunities"],1)
+        self.assertNotIn("张三",str(summary))
+        self.assertNotIn("怎么收费",str(summary))
+        self.assertIn("怎么收费",self.ask("opportunities")["items"][0]["signals"][0]["excerpt"])
+
+    def test_pending_requests_are_not_confirmed_promises(self):
+        self.add("请你明天提供合同。")
+        result=workbuddy.call(self.db,"daily_followup_digest",{})
+        self.assertEqual(result["counts"]["candidate_commitments"],1)
+        self.assertEqual(result["counts"]["open_commitments"],0)
+        self.assertEqual(result["open_commitments"],[])
+
+    def test_vendor_offer_does_not_trigger_buyer_draft(self):
+        self.add("我帮您报个价可以吗？")
+        self.assertEqual(self.ask("summary")["active_opportunities"],0)
+        self.assertNotIn("合适的报价", self.ask("draft",name="张三")["draft"])
+        self.add("请帮我报个价。")
+        self.assertEqual(self.ask("summary")["active_opportunities"],1)
+        self.assertIn("合适的报价", self.ask("draft",name="张三")["draft"])

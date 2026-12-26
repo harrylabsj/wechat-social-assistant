@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from wsa import timeline, workbuddy, group_friends
+from wsa import timeline, workbuddy, group_friends, speech_time
 from wsa.store import connect, ingest_capture, init_db
 from wsa.observations import OCRObservation
 
@@ -79,12 +79,52 @@ class SpeechTimeTests(unittest.TestCase):
         frame("昨天 12:30","昨天的讨论")
         frame("09:10","时间待确认")
         res=self.report(direction="all")
-        self.assertEqual(res["counts"]["estimated"],1)
-        self.assertEqual(res["counts"]["unknown"],1)
-        self.assertEqual(res["items"][0]["estimated_date"],"2026-02-09")
-        self.assertIsNone(res["items"][1]["message_date"])
+        self.assertEqual(res["counts"]["estimated"],2)
+        self.assertEqual(res["counts"]["unknown"],0)
+        first,previous=res["items"]
+        self.assertEqual((first["estimated_date"],first["estimated_hour"]),("2026-02-10",9))
+        self.assertEqual(first["date_source"],"screenshot_clock")
+        self.assertEqual(previous["estimated_date"],"2026-02-09")
+        self.assertIsNone(first["message_date"])
+        self.assertIsNone(first["message_at"])
+        self.assertEqual(self.report(direction="all",month="2026-02")["total"],2)
+        hit=workbuddy.call(self.db,"search_messages",{"query":"时间待确认"})["items"][0]
+        self.assertEqual(hit["estimated_hour"],9)
+        self.assertEqual(hit["date_source"],"screenshot_clock")
         with connect(self.db) as conn:
             self.assertGreaterEqual(conn.execute("select count(*) from crm22_messages where anchor_raw is not null").fetchone()[0],2)
+
+    def test_screenshot_hour_precision_and_override_priority(self):
+        stamp="2026-01-01T12:47:55+08:00"
+        row=speech_time.annotate(dict(captured_at=stamp,message_at=None))
+        speech_time.estimate_frame([row],stamp)
+        self.assertEqual((row["estimated_hour"],row["estimated_date"],row["time_precision"]),(12,"2026-01-01","hour"))
+        self.assertIsNone(row["message_at"])
+        exact=dict(captured_at=stamp,message_at="2025-12-31T23:30:00+08:00")
+        old=speech_time.annotate(exact)
+        missing=dict(captured_at=stamp)
+        speech_time.estimate_frame([missing,old],stamp)
+        self.assertEqual(missing["date_uncertainty"],"mixed_history")
+        self.assertFalse(missing.get("estimated_date"))
+        self.assertEqual(old["message_date"],"2025-12-31")
+
+    def test_midnight_grace_and_conflicting_clock(self):
+        stamp="2026-01-01T00:12:00+08:00"
+        late=dict(anchor_raw="晚上11:52")
+        new=dict(anchor_raw="00:03")
+        speech_time.estimate_frame([late,new],stamp)
+        self.assertEqual((late["estimated_date"],late["estimated_hour"]),("2025-12-31",23))
+        self.assertEqual((new["estimated_date"],new["estimated_hour"]),("2026-01-01",0))
+        for raw in (None,"18:00","26:72","2月30日"):
+            row=dict(anchor_raw=raw)
+            speech_time.estimate_frame([row],stamp)
+            self.assertIsNone(row.get("estimated_date"))
+
+    def test_no_screenshot_inference_for_manual_history(self):
+        self.add()
+        event=self.report()["items"][0]
+        self.assertEqual(event["date_source"],"unknown")
+        self.assertIsNone(event["estimated_hour"])
 
     def test_calendar_only_and_cross_year(self):
         now=datetime.fromisoformat("2026-01-02T09:00:00+08:00")
