@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import shlex
 import sys
 import time
 
@@ -60,6 +61,7 @@ from .privacy import (
     DEFAULT_RETENTION_DAYS,
     PBKDF2_ITERATIONS,
     PrivacyPolicy,
+    redact_text,
     encrypted_backup_database,
     purge_expired_captures,
 )
@@ -143,6 +145,8 @@ def _default_backup_path(db_path: Path) -> Path:
 class WSAArgumentParser(argparse.ArgumentParser):
     def parse_args(self, args: list[str] | None = None, namespace: argparse.Namespace | None = None):
         parsed = super().parse_args(args, namespace)
+        if hasattr(parsed, "db"):
+            parsed.db = Path(parsed.db).expanduser()
         if getattr(parsed, "command", None) in {"analyze", "status", "watch", "weekly-report"} and parsed.log_file is None:
             parsed.log_file = Path(parsed.db).parent / "watch.log"
         if getattr(parsed, "command", None) == "watch" and parsed.app is None:
@@ -179,6 +183,8 @@ class CaptureOutcome:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "limit", None) is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
     try:
         return args.func(args)
     except DatabaseMigrationError as exc:
@@ -191,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ingest error: {exc}", file=sys.stderr)
         return 2
     except (ValueError, OSError, sqlite3.Error) as exc:
-        if args.command not in {"import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task", "memory-card", "screenshots", "today", "today-feedback", "relationship"}:
+        if args.command not in {"export-data", "export-obsidian", "import-wechat-archive", "cockpit", "ingest", "messages", "upgrade-copy", "tasks", "task", "memory-card", "screenshots", "today", "today-feedback", "relationship"}:
             raise
         print(f"操作失败。{exc}", file=sys.stderr)
         return 2
@@ -462,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
         "cockpit",
         help="Build the full relationship cockpit from WeChat archive, contact notes, and local memory.",
     )
-    cockpit.add_argument("--vault", type=Path, default=Path.home() / "Hbrain")
+    cockpit.add_argument("--vault", type=Path, default=DEFAULT_OBSIDIAN_VAULT)
     cockpit.add_argument("--wechat-manifest", type=Path, default=default_wechat_archive_manifest())
     cockpit.add_argument("--out", type=Path)
     cockpit.add_argument("--limit", type=int, default=8)
@@ -580,7 +586,7 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["interval"],
         help="Show or set the saved default watch polling interval in seconds.",
     )
-    watch_interval.add_argument("seconds", type=int, nargs="?", help="New default interval in seconds. Minimum is 5.")
+    watch_interval.add_argument("seconds", type=int, nargs="?", help="New default interval in seconds. Minimum is 3.")
     watch_interval.set_defaults(func=cmd_watch_interval)
 
     captures_dir = sub.add_parser(
@@ -627,6 +633,8 @@ def build_parser() -> argparse.ArgumentParser:
     obsidian.add_argument("--as-of", help="Analysis timestamp for recency scoring. Defaults to now.")
     obsidian.add_argument("--min-score", type=int, default=45, help="Only include proactive follow-ups with score >= N.")
     obsidian.add_argument("--limit", type=int, default=20, help="Maximum follow-ups in the daily report.")
+    obsidian.add_argument("--yes", action="store_true", help="Write redacted notes, skipping edited files.")
+    obsidian.add_argument("--dry-run", action="store_true", help="Preview destination without writing.")
     obsidian.set_defaults(func=cmd_export_obsidian)
 
     obsidian_import = sub.add_parser(
@@ -788,7 +796,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         print(
             "解密："
             f"openssl enc -d -aes-256-cbc -pbkdf2 -iter {PBKDF2_ITERATIONS} "
-            f"-pass stdin -in {target} -out social.db"
+            f"-pass stdin -in {shlex.quote(str(target))} -out social.db"
         )
     return 0
 
@@ -1588,7 +1596,7 @@ def cmd_delete_contact(args: argparse.Namespace) -> int:
         f"signals={result.removed_signals} observations={result.removed_observations} "
         f"reviews={result.removed_reviews} review_events={result.removed_review_events} feedback={result.removed_feedback} "
         f"candidates={result.removed_candidates} enrichments={result.removed_enrichments} "
-        f"sources={result.removed_sources} screenshots={result.removed_screenshots}"
+        f"drafts={result.removed_drafts} sources={result.removed_sources} screenshots={result.removed_screenshots}"
     )
     return 0
 
@@ -1679,32 +1687,38 @@ def cmd_captures_dir(args: argparse.Namespace) -> int:
 
 
 def _purge_orphan_captures(args: argparse.Namespace) -> int:
-    """Delete WSA-created screenshots no capture row references anymore.
-
-    Reset and retention deliberately never touch unreferenced files, so the
-    crash-window orphans accumulate; this is the explicit, separately
-    confirmed way to retire them.  Without --yes it only lists.
-    """
-
+    """An unreferenced name alone cannot prove which database owns a file."""
     init_db(args.db)
     roots = capture_storage_roots(args.db)
+    local = Path(args.db).expanduser().resolve().parent / "captures"
     with connect(args.db) as conn:
+        if args.yes:
+            conn.execute("begin immediate")
         orphans = orphan_capture_images(conn, managed_roots=roots)
+        if args.yes and orphans:
+            # Refuse shared, configured, redirected or ambiguous roots.
+            siblings = [p for p in local.parent.iterdir()
+                        if p.suffix.lower() in {".db", ".sqlite", ".sqlite3"}]
+            if (roots != (local,) or local.is_symlink() or os.getenv("WSA_CAPTURES_DIR")
+                    or load_settings(args.db).captures_dir or len(siblings) != 1
+                    or siblings[0] != Path(args.db).resolve()
+                    or any(not re.fullmatch(r"wechat-\d{8}-\d{6}-\d{6}\.png", p.name) for p in orphans)
+                    or os.unlink not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")):
+                raise ValueError("无法确认截图目录由本库独占，仅支持预览。")
+            fd = os.open(local, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for path in orphans:
+                    if path.parent != local or path.is_symlink() or path.resolve() != path:
+                        raise ValueError("截图路径已经变化，停止删除。")
+                    os.unlink(path.name, dir_fd=fd)
+            finally:
+                os.close(fd)
     mode = "deleted" if args.yes else "found"
     print(f"orphans {mode}: {len(orphans)}")
     for path in orphans[:10]:
         print(f"  orphan: {path}")
-    if len(orphans) > 10:
-        print(f"  ... 以及另外 {len(orphans) - 10} 个")
     if not args.yes:
-        print("dry-run: 加 --yes 执行删除")
-        return 0
-    for path in orphans:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            print(f"captures-dir error: cannot remove {path}: {exc}", file=sys.stderr)
-            return 2
+        print("dry-run: 仅独占的本地默认目录可加 --yes 删除")
     return 0
 
 
@@ -1724,7 +1738,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
         f"feedback={result.removed_feedback} "
         f"candidates={result.removed_candidates} "
         f"enrichments={result.removed_enrichments} "
-        f"sources={result.removed_sources} "
+        f"drafts={result.removed_drafts} sources={result.removed_sources} "
         f"screenshots={result.removed_screenshots}"
     )
     # A count alone does not let the user tell a throwaway database from
@@ -1819,14 +1833,51 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_obsidian(path: Path, text: str) -> bool:
+    """Refresh only an intact generated file. Unmarked and edited files belong to the user."""
+    import hashlib
+    import tempfile
+
+    def marked(body):
+        digest = hashlib.sha256(body).hexdigest()
+        return body + f"\n<!-- wsa-generated {digest} -->\n".encode()
+
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError("拒绝写入符号链接。")
+    old = path.read_bytes() if path.exists() else None
+    if old is not None and marked(old.rpartition(b"\n<!-- wsa-generated ")[0]) != old:
+        print(f"skipped edited file: {path.name}")
+        return False
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(marked(redact_text(text).encode()))
+            stream.close()
+            if old is None:
+                os.link(tmp, path)
+            elif not path.is_symlink() and path.read_bytes() == old:
+                tmp.replace(path)
+            else:
+                raise ValueError("导出期间笔记已变化，停止写入。")
+        finally:
+            tmp.unlink(missing_ok=True)
+    return True
+
+
 def cmd_export_obsidian(args: argparse.Namespace) -> int:
+    report_date = _obsidian_report_date(args.date)
+    vault = Path(args.vault).expanduser().resolve()
+    people_dir = vault / "社交圈" / "人脉"
+    reports_dir = vault / "社交圈" / "分析报告"
+    for directory in (people_dir, reports_dir):
+        if directory.resolve() != directory:
+            raise ValueError("导出目录包含符号链接。")
+    if args.dry_run or not args.yes:
+        print(f"dry-run: {people_dir} {reports_dir} {report_date}，加 --yes 写入，跳过已有手改文件。")
+        return 0
     init_db(args.db)
     refresh_capture_signals(args.db)
     refresh_derived_people(args.db)
-    report_date = _obsidian_report_date(args.date)
-    vault = Path(args.vault)
-    people_dir = vault / "社交圈" / "人脉"
-    reports_dir = vault / "社交圈" / "分析报告"
     people_dir.mkdir(parents=True, exist_ok=True)
     reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1840,7 +1891,7 @@ def cmd_export_obsidian(args: argparse.Namespace) -> int:
         suggestion = suggestions_by_person.get(profile.name)
         evidence = _evidence_for_suggestion(args.db, suggestion) if suggestion else _brief_evidence(args.db, profile)
         path = people_dir / f"{filename_by_name[profile.name]}.md"
-        _write_text(
+        if _write_obsidian(
             path,
             _render_obsidian_contact_markdown(
                 profile,
@@ -1849,11 +1900,11 @@ def cmd_export_obsidian(args: argparse.Namespace) -> int:
                 filename_by_name=filename_by_name,
                 enrichment=enrichments.get(profile.name),
             ),
-        )
-        written_contacts.append(path)
+        ):
+            written_contacts.append(path)
     followups = build_suggestions(args.db, as_of=args.as_of, limit=args.limit, min_score=args.min_score)
     people_index_path = people_dir / "索引.md"
-    _write_text(
+    _write_obsidian(
         people_index_path,
         _render_obsidian_people_index(
             profiles,
@@ -1869,7 +1920,7 @@ def cmd_export_obsidian(args: argparse.Namespace) -> int:
         as_of=args.as_of,
     )
     report_path = reports_dir / f"{report_date}.md"
-    _write_text(
+    _write_obsidian(
         report_path,
         _render_obsidian_daily_report(
             report_date,
@@ -1882,7 +1933,7 @@ def cmd_export_obsidian(args: argparse.Namespace) -> int:
         ),
     )
     weekly_path = reports_dir / f"{_obsidian_week_label(report_date)}.md"
-    _write_text(
+    _write_obsidian(
         weekly_path,
         _render_obsidian_weekly_report(
             report_date,
@@ -2062,7 +2113,7 @@ def _render_cockpit_markdown(
             "- 只给建议和草稿，不自动发送微信消息。",
             "- 微信归档部分目前只导入文件清单元数据，不代表已导入聊天记录。",
             "- 微信归档文件线索默认跳过高敏感文件名，例如合同、简历、发票、股权、薪酬等。",
-            "- 联系人资料来自本地 Hbrain/社交圈，不写回原始微信归档。",
+            "- 联系人资料来自本地笔记库/社交圈，不写回原始微信归档。",
             "- 如果某条建议不合适，用 `wsa feedback` 标记，后续会降低类似提醒。",
         ]
     )
@@ -2090,9 +2141,9 @@ def _obsidian_report_date(value: str | None) -> str:
 
 def _obsidian_filename_map(names) -> dict[str, str]:
     result: dict[str, str] = {}
-    used: set[str] = set()
+    used: set[str] = {"索引"}
     for name in sorted(dict.fromkeys(names)):
-        base = _safe_markdown_filename(name)
+        base = _safe_markdown_filename(redact_text(name))
         candidate = base
         suffix = 2
         while candidate.casefold() in used:

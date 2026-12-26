@@ -12,8 +12,8 @@ AGENT_DIR = ROOT / "agent"
 HERMES_SKILL_DIR = AGENT_DIR / "hermes" / "wechat-social-assistant"
 # Generic sentinels used to ensure adapters do not bake in a developer's
 # machine-specific paths or private vault names.
-PRIVATE_HOME = "/Users/private-user"
-PRIVATE_VAULT = "example-private-vault"
+PRIVATE_HOME = "/Users/"
+PRIVATE_VAULT = "$HOME/" + "H" + "brain"
 
 
 class AgentPackageTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class AgentPackageTests(unittest.TestCase):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
         self.assertEqual("wechat-social-assistant", manifest["id"])
-        self.assertEqual("3.1.1", manifest["version"])
+        self.assertEqual("3.1.2", manifest["version"])
         self.assertEqual("python3 -m wsa.cli", manifest["cli"]["entrypoint"])
         self.assertEqual("python3 -m wsa.mcp_server", manifest["mcp"]["command"])
         self.assertEqual("stdio", manifest["mcp"]["transport"])
@@ -146,7 +146,7 @@ class AgentPackageTests(unittest.TestCase):
         self.assertEqual(0, doctor_result.returncode, doctor_result.stderr)
         payload = json.loads(doctor_result.stdout)
         self.assertEqual("wechat-social-assistant", payload["agent_id"])
-        self.assertEqual("3.1.1", payload["version"])
+        self.assertEqual("3.1.2", payload["version"])
         self.assertIn("checks", payload)
         self.assertIn("cli_importable", {check["id"] for check in payload["checks"]})
         self.assertIn("mcp_importable", {check["id"] for check in payload["checks"]})

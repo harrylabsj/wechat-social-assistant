@@ -194,7 +194,7 @@ class MacOSScreenCaptureKitConnector:
         region = resolve_crop_region(path, crop=request.crop, crop_preset=request.crop_preset)
         if region:
             crop_image(path, region)
-        return path
+        return secure_file(path)
 
     def status(self) -> ConnectorStatus:
         if platform.system() != "Darwin":
@@ -277,7 +277,7 @@ class WindowsWindowCaptureConnector:
         region = resolve_crop_region(path, crop=request.crop, crop_preset=request.crop_preset)
         if region:
             crop_image(path, region)
-        return path
+        return secure_file(path)
 
     def status(self) -> ConnectorStatus:
         available = platform.system() == "Windows"
@@ -299,7 +299,7 @@ class WindowsScreenCaptureConnector:
         region = resolve_crop_region(path, crop=request.crop, crop_preset=request.crop_preset)
         if region:
             crop_image(path, region)
-        return path
+        return secure_file(path)
 
     def status(self) -> ConnectorStatus:
         available = platform.system() == "Windows"

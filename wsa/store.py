@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import re
 from typing import Sequence
 
 from . import messages, retention
@@ -395,6 +396,7 @@ class ResetResult:
     removed_feedback: int
     removed_candidates: int
     removed_enrichments: int
+    removed_drafts: int
     removed_sources: int
     removed_screenshots: int
     dry_run: bool = False
@@ -449,16 +451,22 @@ def backup_database(
     if target.exists() and not overwrite:
         raise FileExistsError(f"backup already exists: {target}")
     ensure_output_directory(target.parent)
-    with sqlite3.connect(source, timeout=5.0) as source_conn:
-        with sqlite3.connect(target, timeout=5.0) as target_conn:
+    with closing(sqlite3.connect(source, timeout=5.0)) as source_conn:
+        with closing(sqlite3.connect(target, timeout=5.0)) as target_conn, target_conn:
             source_conn.backup(target_conn)
+            tables = {r[0] for r in target_conn.execute("select name from sqlite_master where type='table'")}
+            if any(r[1] == "image_managed" for r in target_conn.execute("pragma table_info(captures)")):
+                target_conn.execute("update captures set image_managed=0 where image_managed!=0")
+            for table in ("screenshot_receipts", "screenshot_sweep"):
+                if table in tables:
+                    target_conn.execute(f"delete from {table}")
     return secure_file(target)
 
 
 def schema_version(db_path: Path | str) -> int:
     """Return applied schema version without migrating an existing database."""
 
-    path = Path(db_path)
+    path = Path(db_path).expanduser()
     if path.is_file():
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
             has_table = reader.execute(
@@ -474,7 +482,7 @@ def schema_version(db_path: Path | str) -> int:
 
 
 def connect(db_path: Path | str) -> sqlite3.Connection:
-    conn = sqlite3.connect(Path(db_path), timeout=5.0, factory=ClosingConnection)
+    conn = sqlite3.connect(Path(db_path).expanduser(), timeout=5.0, factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("pragma foreign_keys = on")
     conn.execute("pragma busy_timeout = 5000")
@@ -496,8 +504,25 @@ def ensure_people_wechat_id_column(conn: sqlite3.Connection) -> None:
     conn.execute("create index if not exists idx_people_wechat_id on people(wechat_id)")
 
 
+_BASE_OBJECTS = frozenset(re.findall(
+    r"create (?:unique )?(?:table|index|trigger) if not exists (\w+)", SCHEMA + PROFILE_SCHEMA, re.I
+)) | {"idx_people_wechat_id"}
+
+
+def _execute_ddl(conn, script):
+    """Execute schema statements without executescript's implicit commit."""
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        conn.execute(statement)
+
+
 def init_db(db_path: Path | str, *, upgrade=False) -> None:
-    path = Path(db_path)
+    path = Path(db_path).expanduser()
     if not upgrade and path.is_file():
         # Never implicitly migrate an older store on default init or first write.
         # Callers must explicitly pass upgrade=True after a verified backup, or
@@ -508,14 +533,19 @@ def init_db(db_path: Path | str, *, upgrade=False) -> None:
             ).fetchone():
                 ver_row = reader.execute("select max(version) from schema_migrations").fetchone()
                 ver = int(ver_row[0]) if ver_row and ver_row[0] is not None else 0
+                if ver == SCHEMA_VERSION:
+                    # Some older builds shipped additive objects at the same version.
+                    present = {row[0] for row in reader.execute("select name from sqlite_master")}
+                    if _BASE_OBJECTS <= present:
+                        return
                 if 5 <= ver < SCHEMA_VERSION:
                     raise DatabaseMigrationError(
                         f"资料库结构版本 {ver} 需要显式升级至 {SCHEMA_VERSION}。保留原资料库：请先备份后用 upgrade=True 显式升级，"
                         "或用 upgrade-copy --into 新目录 创建升级副本。")
     secure_directory(path.parent)
     with connect(path) as conn:
-        conn.executescript(SCHEMA + PROFILE_SCHEMA)
         conn.execute("begin immediate")
+        _execute_ddl(conn, SCHEMA + PROFILE_SCHEMA)
         _apply_schema_migrations(conn)
         ensure_people_wechat_id_column(conn)
         if upgrade:
@@ -845,6 +875,7 @@ def reset_memory(
         removed_feedback = int(conn.execute("select count(*) from contact_feedback").fetchone()[0])
         removed_candidates = int(conn.execute("select count(*) from relationship_candidates").fetchone()[0])
         removed_enrichments = int(conn.execute("select count(*) from contact_enrichments").fetchone()[0])
+        removed_drafts = conn.execute("select count(*) from outreach_drafts").fetchone()[0]
         removed_sources = int(conn.execute("select count(*) from relationship_sources").fetchone()[0])
         # Resolve the file list from this database's own rows *before* the
         # rows go away.  Screenshots that no capture in this database owns --
@@ -859,6 +890,7 @@ def reset_memory(
         if not dry_run:
             conn.execute("delete from capture_signals")
             conn.execute("delete from captures")
+            conn.execute("delete from outreach_drafts")
             conn.execute("delete from people")
             conn.execute("delete from contact_feedback")
             conn.execute("delete from relationship_candidates")
@@ -879,6 +911,7 @@ def reset_memory(
         removed_feedback=removed_feedback,
         removed_candidates=removed_candidates,
         removed_enrichments=removed_enrichments,
+        removed_drafts=removed_drafts,
         removed_sources=removed_sources,
         removed_screenshots=len(screenshot_files),
         dry_run=dry_run,
@@ -956,9 +989,10 @@ def refresh_derived_people(db_path: Path | str) -> RefreshDerivedPeopleResult:
             """
             select p.name as chat_name,
                    coalesce(c.corrected_text, c.clean_text) as effective_text,
-                   c.captured_at
+                   case when i.capture_id is null then c.captured_at else i.interaction_at end as interaction_at
             from captures c
             join people p on p.id = c.person_id
+            left join capture_interactions i on i.capture_id=c.id
             order by c.captured_at asc, c.id asc
             """
         ).fetchall()
@@ -968,10 +1002,8 @@ def refresh_derived_people(db_path: Path | str) -> RefreshDerivedPeopleResult:
                 conn,
                 capture["chat_name"],
                 lines,
-                # Rebuilding derived people is deterministic: retain the
-                # observation timestamp from the source capture, never the
-                # time at which ``analyze`` happens to run.
-                capture["captured_at"],
+                # Passive observations have no interaction time.
+                capture["interaction_at"],
                 current_time,
             )
         conn.commit()
@@ -1084,7 +1116,7 @@ def _migration_v1_structured_ocr(conn: sqlite3.Connection) -> None:
     conn.execute(
         "update captures set image_managed = 1 where image_path is not null and image_path != ''"
     )
-    conn.executescript(
+    _execute_ddl(conn,
         """
         create table if not exists ocr_observations (
             id integer primary key autoincrement,
@@ -1118,7 +1150,7 @@ def _migration_v1_structured_ocr(conn: sqlite3.Connection) -> None:
 
 def _migration_v2_ocr_reviews(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "captures", "corrected_text", "text")
-    conn.executescript(
+    _execute_ddl(conn,
         """
         create table if not exists ocr_reviews (
             id integer primary key autoincrement,
@@ -1161,7 +1193,7 @@ def _migration_v3_perception_metadata(conn: sqlite3.Connection) -> None:
         ("depth", "integer"),
     ):
         _ensure_column(conn, "ocr_observations", column, definition)
-    conn.executescript(
+    _execute_ddl(conn,
         """
         create index if not exists idx_ocr_observations_node_path
         on ocr_observations(parent_path, node_path, sequence);
@@ -1170,7 +1202,7 @@ def _migration_v3_perception_metadata(conn: sqlite3.Connection) -> None:
 
 
 def _create_evidence_tables(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+    _execute_ddl(conn,
         """
         create table if not exists perception_runs (
             id integer primary key autoincrement,
@@ -1613,16 +1645,10 @@ def orphan_capture_images(
     *,
     managed_roots: tuple[Path, ...],
 ) -> list[Path]:
-    """Return WSA-created image files no capture row references anymore.
+    """List name-matched files unreferenced by this database.
 
-    Orphans appear when a process dies between committing a delete and
-    unlinking the file, and were left behind by failed captures before the
-    cleanup paths existed.  Only files carrying the WSA capture filename
-    pattern (``wechat-*.png`` and friends) inside a managed root are
-    candidates: a user import, another database's screenshots, and every
-    non-WSA file in the directory are never returned.  ``reset`` deliberately
-    does not touch orphans; retiring them is an explicit
-    ``wsa captures-dir --purge-orphans`` decision.
+    This is only a preview. Shared roots may include another database's
+    captures, so the caller must check ownership before deleting anything.
     """
 
     referenced: set[Path] = set()
@@ -1632,19 +1658,21 @@ def orphan_capture_images(
         referenced.add(Path(str(row["image_path"])).expanduser().resolve(strict=False))
     orphans: set[Path] = set()
     for root in managed_roots:
+        if root.expanduser().is_symlink():
+            continue
         root = root.expanduser().resolve(strict=False)
         if not root.is_dir():
             continue
         for item in root.iterdir():
-            if not item.is_file():
+            if item.is_symlink() or not item.is_file():
                 continue
             if item.suffix.lower() not in _CAPTURE_IMAGE_SUFFIXES:
                 continue
             if not item.name.startswith("wechat-"):
                 continue
             resolved = item.resolve(strict=False)
-            if resolved not in referenced:
-                orphans.add(resolved)
+            if resolved == item and item not in referenced:
+                orphans.add(item)
     return sorted(orphans)
 
 

@@ -273,6 +273,13 @@ def extract_group_friend_messages(
         # Check if this row is a known friend's sender label above their bubble.
         matched_friend = _looks_like_sender_label(r, known_friends, pane_left)
         if matched_friend:
+            # A name inside a body is not a sender. Require a smaller label
+            # immediately above the first body row.
+            following = rows[idx_r + 1] if idx_r + 1 < len(rows) else None
+            if (not following or r.bbox_height >= following.bbox_height * .95
+                    or not -.005 <= r.bbox_y - following.bbox_y - following.bbox_height <= .032):
+                matched_friend = None
+        if matched_friend:
             # Avoid treating a bubble line right below the same sender's bubble as a new sender
             # unless there is a vertical gap or we are not currently inside a bubble.
             if active_friend is None or (last_y is not None and last_y - r.bbox_y > 0.042):

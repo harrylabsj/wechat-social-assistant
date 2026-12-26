@@ -152,8 +152,8 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(3, len(observations))
         self.assertEqual("vision", observations[1].source)
         self.assertEqual(0.6, observations[1].bbox_y)
-        self.assertEqual("群成员A", observations[1].speaker_candidate)
-        self.assertEqual(0.55, observations[1].speaker_confidence)
+        self.assertEqual("群成员A", observations[2].speaker_candidate)
+        self.assertEqual(0.55, observations[2].speaker_confidence)
         self.assertEqual("AXStaticText", observations[1].role)
         self.assertEqual("0.1.0", observations[1].node_path)
 

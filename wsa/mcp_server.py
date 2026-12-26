@@ -110,7 +110,7 @@ from .web import build_crm_view, save_contact_meta
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-SERVER_VERSION = "3.1.1"
+SERVER_VERSION = "3.1.2"
 SERVER_SCHEMA_VERSION = "1.4.0"
 MCP_CAPABILITIES = (
     "read_relationship_memory",
@@ -248,7 +248,7 @@ MCP_TOOLS = [
                 "as_of": {"type": "string"},
                 "dry_run": {"type": "boolean", "default": True},
                 "confirmed": {"type": "boolean"},
-                "confirmation_text": {"type": "string", "description": "Must equal: purge expired captures when dry_run=false."},
+                "confirmation_text": {"type": "string", "description": "Use purge expired captures for 90 days, or purge expired captures N days for a custom retention period. as_of is preview-only."},
                 "db_path": {"type": "string"},
             },
             "additionalProperties": False,
@@ -840,7 +840,7 @@ def handle_jsonrpc(message: Any) -> dict[str, Any] | None:
     params = message.get("params") or {}
     if not isinstance(params, dict):
         params = {}
-    if request_id is None and method and method.startswith("notifications/"):
+    if request_id is None and isinstance(method, str) and method.startswith("notifications/"):
         return None
     if not isinstance(method, str):
         return _error(request_id, -32600, "Invalid Request")
@@ -940,6 +940,12 @@ def _handle_tool_call(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("tools/call requires a tool name")
     if not isinstance(arguments, dict):
         raise ValueError("tools/call arguments must be an object")
+    schema = next((t["inputSchema"] for t in MCP_TOOLS if t["name"] == name), {})
+    arguments = dict(arguments)
+    for field in ("limit", "timeline_limit"):
+        maximum = schema.get("properties", {}).get(field, {}).get("maximum")
+        if maximum and field in arguments:
+            arguments[field] = _limit(arguments[field], default=maximum, maximum=maximum)
     if name in SHARED:
         result = RelationshipService.host(_db_path({})).call(name,arguments)
         return _tool_result(json.dumps(result,ensure_ascii=False),result)
@@ -1331,17 +1337,21 @@ def _tool_get_privacy_policy(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_purge_expired_captures(arguments: dict[str, Any]) -> dict[str, Any]:
-    dry_run = bool(arguments.get("dry_run", True))
-    if not dry_run and (
-        arguments.get("confirmed") is not True
-        or arguments.get("confirmation_text") != "purge expired captures"
-    ):
-        raise ValueError(
-            "purge_expired_captures requires confirmed=true and confirmation_text='purge expired captures'"
-        )
+    dry_run = arguments.get("dry_run", True)
+    days = arguments.get("retention_days", DEFAULT_RETENTION_DAYS)
+    if type(dry_run) is not bool or type(days) is not int or days < 1:
+        raise ValueError("dry_run must be boolean and retention_days must be a positive integer")
+    if not dry_run:
+        if arguments.get("as_of") is not None:
+            raise ValueError("as_of is only supported in dry_run")
+        phrase = "purge expired captures"
+        if days != DEFAULT_RETENTION_DAYS:
+            phrase += f" {days} days"
+        if arguments.get("confirmed") is not True or arguments.get("confirmation_text") != phrase:
+            raise ValueError(f"purge_expired_captures requires confirmed=true and confirmation_text='{phrase}'")
     result = purge_expired_captures(
         _db_path(arguments),
-        retention_days=int(arguments.get("retention_days") or DEFAULT_RETENTION_DAYS),
+        retention_days=days,
         as_of=_optional_str(arguments.get("as_of")),
         dry_run=dry_run,
     )
@@ -1927,7 +1937,7 @@ def _tool_record_contact_enrichment(arguments: dict[str, Any]) -> dict[str, Any]
     result = save_contact_meta(
         _db_path(arguments),
         person_name=str(arguments.get("person_name") or ""),
-        updates={key: str(arguments.get(key) or "") for key in ("category", "tags", "notes")},
+        updates={key: str(arguments.get(key) or "") for key in ("category", "tags", "notes") if key in arguments},
     )
     fields = result.get("fields", {})
     text = (
@@ -2195,11 +2205,11 @@ def _optional_str(value: Any) -> str | None:
     return text or None
 
 
-def _limit(value: Any, *, default: int) -> int:
+def _limit(value: Any, *, default: int, maximum: int = 1000) -> int:
     # The default and the explicit value go through the same clamp, so
     # omitting a limit can never return more than an explicit maximum.
     limit = default if value is None or value == "" else int(value)
-    return max(1, min(1000, limit))
+    return max(1, min(maximum, limit))
 
 
 def _optional_int(value: Any) -> int | None:

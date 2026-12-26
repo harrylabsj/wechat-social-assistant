@@ -97,11 +97,11 @@ fi
 WSA_VENV_PYTHON="$WSA_VENV/bin/python"
 echo "Installing WSA into the virtual environment..."
 PIP_BUILD_FLAGS=()
-if "$WSA_VENV_PYTHON" -c 'import setuptools' >/dev/null 2>&1; then
+if "$WSA_VENV_PYTHON" -c 'import setuptools; from setuptools._vendor.packaging.version import Version; assert Version(setuptools.__version__) >= Version("77.0.3")' >/dev/null 2>&1; then
   PIP_BUILD_FLAGS+=(--no-build-isolation)
 fi
 "$WSA_VENV_PYTHON" -m pip install --disable-pip-version-check --no-input \
-  "${PIP_BUILD_FLAGS[@]}" -e "$WSA_ROOT"
+  ${PIP_BUILD_FLAGS[@]+"${PIP_BUILD_FLAGS[@]}"} -e "$WSA_ROOT"
 
 echo "Initializing the local SQLite database..."
 (cd "$WSA_ROOT" && "$WSA_VENV_PYTHON" -m wsa.cli init)

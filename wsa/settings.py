@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 import os
 import platform
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -80,8 +81,10 @@ def load_settings(db_path: Path | str) -> WSASettings:
         return WSASettings()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return WSASettings()
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("无法读取 settings.json，已停止使用默认目录。") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("settings.json 必须是对象。")
     captures_dir = _normalize_captures_dir(payload.get("captures_dir"))
     return WSASettings(
         watch_interval_seconds=_coerce_interval(payload.get("watch_interval_seconds"), strict=False),
@@ -191,8 +194,15 @@ def _write_settings(db_path: Path | str, settings: WSASettings) -> None:
     payload: dict[str, Any] = {"watch_interval_seconds": settings.watch_interval_seconds}
     if settings.captures_dir:
         payload["captures_dir"] = settings.captures_dir
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    secure_file(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as handle:
+        tmp = Path(handle.name)
+        try:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _coerce_interval(value: Any, *, strict: bool) -> int:

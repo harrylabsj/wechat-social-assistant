@@ -36,7 +36,8 @@ _REDACTION_PATTERNS = (
     (re.compile(r"(?i)\bwxid_[a-z0-9_]{5,}"), "[WECHAT]"),
     (re.compile(r"(?<!\d)\d{6}(?:19|20)\d{9}[\dXx](?!\d)"), "[ID]"),
     (re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^\n\t,，；]+"), "[PATH]"),
-    (re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d{9}(?!\d)"), "[PHONE]"),
+    (re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)"), "[PHONE]"),
+    (re.compile(r"(?<!\d)0\d{2,3}[ -]\d{7,8}(?!\d)"), "[PHONE]"),
     (re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE), "[EMAIL]"),
     (re.compile(r"\b(?:https?://|www\.)[^\s<>()]+", re.IGNORECASE), "[URL]"),
 )
@@ -72,17 +73,19 @@ def redact_text(value: str) -> str:
     return redacted
 
 
-def redact_payload(value: Any, *, key: str | None = None) -> Any:
+def redact_payload(value: Any, *, key: str | None = None, hide_wechat_id: bool = False) -> Any:
     """Recursively redact text fields in a JSON-compatible export payload."""
 
+    if hide_wechat_id and key and key.lower() == "wechat_id" and value:
+        return "[WECHAT]"
     if key and key.lower() in {"token", "password", "secret", "api_key", "authorization", "access_token", "refresh_token", "otp"}:
         return "[PRIVATE]"
     if isinstance(value, dict):
-        return {name: redact_payload(item, key=name) for name, item in value.items()}
+        return {name: redact_payload(item, key=name, hide_wechat_id=hide_wechat_id) for name, item in value.items()}
     if isinstance(value, list):
-        return [redact_payload(item, key=key) for item in value]
+        return [redact_payload(item, key=key, hide_wechat_id=hide_wechat_id) for item in value]
     if isinstance(value, tuple):
-        return [redact_payload(item, key=key) for item in value]
+        return [redact_payload(item, key=key, hide_wechat_id=hide_wechat_id) for item in value]
     # Generated references must round-trip verbatim, even when a digest contains a
     # phone-like run of digits. Do not exempt arbitrary text or user identifiers.
     if isinstance(value, str):
@@ -98,7 +101,7 @@ def redact_payload(value: Any, *, key: str | None = None) -> Any:
             return value
     if isinstance(value, str) and key in {"raw_text", "fields_json", "aliases_json"} and value.lstrip().startswith(("{", "[")):
         try:
-            return json.dumps(redact_payload(json.loads(value)), ensure_ascii=False)
+            return json.dumps(redact_payload(json.loads(value), hide_wechat_id=hide_wechat_id), ensure_ascii=False)
         except ValueError:
             return redact_text(value)
     if isinstance(value, str) and key and (key in _PATH_KEYS or key.endswith(("_path", "_dir"))):

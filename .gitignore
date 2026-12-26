@@ -11,11 +11,13 @@ dist/
 
 # Private local memory and generated reports
 data/
-data-v16/
-data-v17/
-data-v18/
-data-v19/
-data-v20/
+data-v*/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 reports/
 
 # Local-only list of private terms used by the release hygiene test

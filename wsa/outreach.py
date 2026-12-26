@@ -28,7 +28,7 @@ ACTIONS = ("approve", "dismiss", "edit", "mark_sent")
 # cannot silently resurrect a message that was already sent or rejected.
 ACTION_ALLOWED_FROM_STATUS = {
     "approve": {"draft"},
-    "mark_sent": {"draft", "approved"},
+    "mark_sent": {"approved"},
     "dismiss": {"draft", "approved"},
     "edit": {"draft", "approved"},
 }

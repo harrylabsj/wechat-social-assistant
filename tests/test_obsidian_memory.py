@@ -21,7 +21,7 @@ class ObsidianMemoryTests(unittest.TestCase):
             vault = root / "Obsidian Vault"
             _seed_obsidian_memory_data(db_path)
 
-            self.assertEqual(0, main(["--db", str(db_path), "export-obsidian", "--vault", str(vault), "--date", "2026-05-27"]))
+            self.assertEqual(0, main(["--db", str(db_path), "export-obsidian", "--yes", "--vault", str(vault), "--date", "2026-05-27"]))
             contact_path = vault / "社交圈" / "人脉" / "张三.md"
             exported_before = contact_path.read_text(encoding="utf-8")
             self.assertIn("## 手工补充", exported_before)
@@ -46,7 +46,7 @@ class ObsidianMemoryTests(unittest.TestCase):
                 imported_at="2026-05-27T12:00:00+08:00",
             )
             enrichments = list_contact_enrichments(db_path, person_name="张三")
-            self.assertEqual(0, main(["--db", str(db_path), "export-obsidian", "--vault", str(vault), "--date", "2026-05-27"]))
+            self.assertEqual(0, main(["--db", str(db_path), "export-obsidian", "--yes", "--vault", str(vault), "--date", "2026-05-27"]))
             exported_after = contact_path.read_text(encoding="utf-8")
             report_text = (vault / "社交圈" / "分析报告" / "2026-05-27.md").read_text(encoding="utf-8")
             weekly_text = (vault / "社交圈" / "分析报告" / "2026-W22.md").read_text(encoding="utf-8")
@@ -57,7 +57,7 @@ class ObsidianMemoryTests(unittest.TestCase):
         self.assertEqual("星火科技", enrichments[0].fields["company"])
         self.assertIn("- 公司：星火科技", exported_after)
         self.assertIn("- 职位/角色：创始人", exported_after)
-        self.assertNotIn("缺少身份/机构线索", exported_after)
+        self.assertTrue(exported_after.startswith(exported_before))
         self.assertIn("### 手工补充的人脉", report_text)
         self.assertIn("张三：星火科技 / 创始人 / AI路演群会后交流", report_text)
         self.assertIn("# 社交圈周报 2026-W22", weekly_text)
@@ -71,7 +71,7 @@ def _seed_obsidian_memory_data(db_path: Path) -> None:
         db_path,
         raw_text=(
             "AI路演群（12）\n"
-            "张三\n"
+            "张三：\n"
             "最近在做AI社交助手，想找医疗场景合作伙伴。"
         ),
         contact_hint="AI路演群（12）",

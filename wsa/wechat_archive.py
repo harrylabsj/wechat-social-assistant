@@ -110,20 +110,10 @@ class WeChatArchiveRecord:
 
 
 def default_wechat_archive_manifest() -> Path:
-    # The default points at this machine's archive; another environment can
-    # redirect it with WSA_ARCHIVE_MANIFEST instead of editing the source.
     configured = os.environ.get("WSA_ARCHIVE_MANIFEST")
     if configured:
         return Path(configured).expanduser()
-    return (
-        Path.home()
-        / "Library"
-        / "Mobile Documents"
-        / "com~apple~CloudDocs"
-        / "微信归档"
-        / "聊天文件-全量-2026-05-11"
-        / "manifest-all.tsv"
-    )
+    return Path.home() / "Documents" / "微信归档" / "manifest-all.tsv"
 
 
 def import_wechat_archive_manifest(
@@ -253,7 +243,7 @@ def delete_wechat_archive_sources(db_path: Path | str) -> int:
 def _read_manifest_rows(path: Path) -> list[dict[str, str]]:
     if not path.exists():
         raise ValueError(f"WeChat archive manifest does not exist: {path}")
-    with path.open("r", encoding="utf-8", newline="") as handle:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
         return list(csv.DictReader(handle, delimiter="\t"))
 
 

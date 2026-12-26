@@ -39,7 +39,7 @@ from .store import EmptyCaptureError, ingest_capture, now_iso
 
 TOOLS = {
     "watch_status": "查看前台微信采集服务状态、策略与本次统计，不读屏。",
-    "watch_start": "启动独立的本地前台微信窗口采集服务，不修改登录项。",
+    "watch_start": "启动本机前台微信采集，不修改登录项。群聊好友发言和资料页采集默认分别开启，可能保存微信号、电话和头像。",
     "watch_pause": "暂停采集，可指定暂停分钟数，省略则等待显式恢复。",
     "watch_resume": "恢复已暂停的前台微信采集，继续遵守每日时段。",
     "watch_stop": "停止本次后台服务，不影响下次登录和独立手动任务。",
@@ -757,7 +757,13 @@ def run(db, log):
     try:
         log("start", "managed foreground WeChat watch")
         while True:
-            current = _policy(db)
+            try:
+                current = _policy(db)
+                phase = _phase(current, datetime.now())
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                log("policy_error", type(exc).__name__)
+                time.sleep(3)
+                continue
             if current.get("stop") == info["session"]:
                 return 0
             while jobs and jobs[0].done():
@@ -768,10 +774,14 @@ def run(db, log):
                     _report(db, info, log, outcome)
                 except Exception as exc:
                     _record_error(db, info, log, exc, stage="ocr", log_action="ocr_error")
-            cleanup.tick()
-            phase = _phase(current, datetime.now())
-            if reminder is not None:
-                reminder.tick(menu,current["brief_at"],paused=phase=="paused")
+            try:
+                cleanup.tick()
+                if reminder is not None:
+                    reminder.tick(menu, current["brief_at"], paused=phase == "paused")
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                log("maintenance_error", type(exc).__name__)
+                time.sleep(3)
+                continue
             failure = info["last_result"] not in {"starting", "inserted", "duplicates", "unchanged", "filtered", "cancelled", *_CARD_EVENTS}
             menu.update("error" if failure and phase == "running" else phase)
             now = time.monotonic()
@@ -806,7 +816,11 @@ def run(db, log):
                                 info["last_event_at"] = now_iso()
                                 info["saved_frames"] += 1
                                 info["last_saved_at"] = saved[2]
-                                jobs.append(pool.submit(_recognize_saved, db, info["session"], policy, saved))
+                                if len(jobs) < 8:
+                                    jobs.append(pool.submit(_recognize_saved, db, info["session"], policy, saved))
+                                else:
+                                    info["ocr_skipped"] = info.get("ocr_skipped", 0) + 1
+                                    log("ocr_backlog", "snapshot saved without OCR")
                                 info["ocr_pending"] = len(jobs)
                                 _write(db, "service", info)
                                 log("snapshot", "saved")

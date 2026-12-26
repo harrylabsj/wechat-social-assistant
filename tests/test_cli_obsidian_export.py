@@ -46,7 +46,7 @@ class ObsidianExportCommandTests(unittest.TestCase):
                     [
                         "--db",
                         str(db_path),
-                        "export-obsidian",
+                        "export-obsidian", "--yes",
                         "--vault",
                         str(vault),
                         "--date",
@@ -135,7 +135,7 @@ class ObsidianExportCommandTests(unittest.TestCase):
                     [
                         "--db",
                         str(db_path),
-                        "export-obsidian",
+                        "export-obsidian", "--yes",
                         "--vault",
                         str(vault),
                         "--date",
@@ -172,7 +172,7 @@ class ObsidianExportCommandTests(unittest.TestCase):
                     [
                         "--db",
                         str(db_path),
-                        "export-obsidian",
+                        "export-obsidian", "--yes",
                         "--vault",
                         str(vault),
                         "--date",

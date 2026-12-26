@@ -94,9 +94,9 @@ def _seed_candidate_data(db_path: Path) -> None:
         db_path,
         raw_text=(
             f"{GROUP_CHAT}\n"
-            "张三\n"
+            "张三：\n"
             "我是星火科技的张三，最近在做AI社交助手，想找医疗场景合作伙伴。\n"
-            "李四\n"
+            "李四：\n"
             "我在北大国发院做医疗AI研究，可以下周聊聊。"
         ),
         contact_hint=GROUP_CHAT,

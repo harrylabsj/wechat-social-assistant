@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 
-VERSION = "3.1.1"
+VERSION = "3.1.2"
 READ = {
     "secretary", "preview_workspace",
     "open_workbench",
@@ -188,7 +188,7 @@ def handle(argv):
             from wsa import crm22 as _crm22
             with closing(_sq.connect(db.as_uri()+"?mode=ro", uri=True, timeout=3)) as c:
                 caps = _crm22.capabilities(c)
-        return {"install_state":state,"version":VERSION,"schema":schema,
+        return {"install_state":state,"version":VERSION,"schema":schema,"upgrade_required":schema == 8,
                 "capabilities":caps,"channel":"workbuddy","shared_database":state=="ready" and db.parent.name!="workbuddy",
                 "capture_supported":sys.platform in ("darwin", "win32"),
                 "policy_supported":True, "platform":sys.platform}
@@ -224,8 +224,11 @@ def handle(argv):
 
 
 def respond(argv):
+    from wsa.store import DatabaseMigrationError
     try:
         return {"ok": True, "data": handle(argv)}
+    except DatabaseMigrationError:
+        code, message = "UPGRADE_REQUIRED", "当前资料库版本需要升级，请先备份并升级副本。"
     except BindingError as exc:
         code, message = "BINDING_ERROR", str(exc)
     except UnsupportedOperation as exc:

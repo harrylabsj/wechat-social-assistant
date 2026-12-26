@@ -5,7 +5,7 @@
 
 ## v2.1.4 个人关系管理
 
-联系人、标签、分类、待办均由 WSA 生成并管理。海东操作系统只读展示。通过 WorkBuddy 微信人脉助手要求“整理还没有分类的联系人”“给张三增加项目合作标签，其他资料不变”或“列出我负责的逾期待办”。档案支持批量变更、版本冲突检查及最近 20 次修改查询。自动整理只产生建议，不自动替换人工信息。
+联系人、标签、分类、待办均由 WSA 生成并管理。本地工作台只读展示。通过 WorkBuddy 微信人脉助手要求“整理还没有分类的联系人”“给张三增加项目合作标签，其他资料不变”或“列出我负责的逾期待办”。档案支持批量变更、版本冲突检查及最近 20 次修改查询。自动整理只产生建议，不自动替换人工信息。
 
 私聊中识别的请求、约见和承诺仅作为候选。先核对责任人及日期，再确认、延期、完成或忽略。历史扫描保留已有决定。档案变更记录表 contact_profile_events 随用户资料一起保存在本机，清除资料时同步清除历史。
 
@@ -161,6 +161,8 @@ MCP 提供 `list_commitments` 和 `update_commitment`。只控制绑定库。写
 
 ## 从 PyPI 安装
 
+本仓库文档对应源码版本。需要当前功能时在检出的仓库运行 `bash install.sh`，并用 `.venv/bin/python -m pip show wechat-social-assistant` 核对版本。PyPI 和独立安装器只提供已发布版本，可能落后于源码。
+
 在 macOS 上推荐使用独立虚拟环境（Python 3.11+）：
 
 ```bash
@@ -170,10 +172,10 @@ python -m pip install --upgrade wechat-social-assistant
 wsa init
 ```
 
-不需要源码目录时，可用下面的一行命令完成独立安装、默认数据目录、SQLite 初始化、截图目录和 shell 环境配置：
+审阅仓库中的独立安装脚本后，可运行以下命令安装已发布版本。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/harrylabsj/wechat-social-assistant/main/install-user.sh | bash
+bash install-user.sh
 ```
 
 独立安装器默认把数据和截图放在用户目录，不依赖 iCloud：
@@ -193,7 +195,7 @@ wsa ui --no-browser
 如需在 macOS 上选择 iCloud 截图目录，显式使用：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/harrylabsj/wechat-social-assistant/main/install-user.sh | bash -s -- --icloud
+bash install-user.sh --icloud
 ```
 
 也可以通过 `WSA_CAPTURES_DIR=/path/to/captures` 指定任意本地或挂载盘目录。独立安装器会设置 `WSA_DB`、`WSA_CAPTURES_DIR`、`WSA_HOME` 和 `WSA_ALLOWED_ROOT`，不需要手工拼接 `--db` 参数。
@@ -389,7 +391,7 @@ python3 -m wsa.cli dashboard --min-score 0 --limit 12
 ```bash
 python3 -m wsa.cli cockpit --dry-run
 python3 -m wsa.cli cockpit \
-  --vault "$HOME/Hbrain" \
+  --vault "$HOME/Documents/Obsidian Vault" \
   --wechat-manifest "$HOME/Library/Mobile Documents/com~apple~CloudDocs/微信归档/聊天文件-全量-2026-05-11/manifest-all.tsv" \
   --out reports/relationship-cockpit.md \
   --yes --replace-wechat-archive \
@@ -580,7 +582,8 @@ python3 -m wsa.cli sources --type calendar
 可以把当前关系记忆导出到 Obsidian Vault 的 `社交圈` 目录：
 
 ```bash
-python3 -m wsa.cli export-obsidian --vault "$HOME/Documents/Obsidian Vault"
+# 不带 --yes 或指定 --dry-run 只预览。写入会脱敏并跳过已手改的笔记。
+python3 -m wsa.cli export-obsidian --yes --vault "$HOME/Documents/Obsidian Vault"
 ```
 
 默认会写入：
@@ -593,7 +596,7 @@ python3 -m wsa.cli export-obsidian --vault "$HOME/Documents/Obsidian Vault"
 如果要指定报告日期：
 
 ```bash
-python3 -m wsa.cli export-obsidian --date 2026-05-27
+python3 -m wsa.cli export-obsidian --yes --date 2026-05-27
 ```
 
 联系人文件里的 `## 手工补充` 可以在 Obsidian 里编辑，支持 `分类`、`公司`、`职位/角色`、`认识场景`、`标签`、`备注`、`下次跟进`。回读到本地数据库：

@@ -25,7 +25,7 @@ flowchart LR
     Core[本地关系引擎\n解析、去重、信号、建议、质量]
     Store[(SQLite\nWAL + migrations + evidence/facts split)]
     Files[(可配置 captures/reports\n用户提供的来源文件)]
-    UI[本地只读可视化面板\n127.0.0.1 HTTP + embedded HTML]
+    UI[本地可视化面板\n127.0.0.1 HTTP + embedded HTML]
 
     Host --> Skill
     Host --> Plugin
@@ -96,7 +96,7 @@ sequenceDiagram
   未挂载或非 checkout 时回退到数据库旁的 `data/captures/`（测试数据库也保持本地隔离）。
 - 路径优先级固定为：命令行 `--captures-dir` > `WSA_CAPTURES_DIR` > `data/settings.json` 的
   `captures_dir` > 自动 iCloud/本地路径。`wsa captures-dir --clear` 可恢复自动模式。
-- 切换 root 不会自动搬运已有文件；状态、只读面板、保留清理和联系人删除会兼容读取数据库旁的历史
+- 切换 root 不会自动搬运已有文件；状态、本地面板、保留清理和联系人删除会兼容读取数据库旁的历史
   `data/captures/`，因此迁移期间不会丢失旧证据。
 - `import-image`、`ingest --image-path` 只保存用户文件的引用，不拥有该文件；删除联系人不会删除原图。
 - 删除前解析真实路径并要求位于当前或历史 WSA managed capture root 内，防止通过绝对路径或符号链接误删用户文件。
@@ -151,7 +151,7 @@ relation_events(
 
 坐标使用 Vision/AX 共用的 0..1 归一化坐标（左下角为原点），`speaker_candidate` 是低置信度候选，不是已确认联系人。AX 额外保留 role、subrole 和节点路径，便于按微信版本适配消息气泡层级；这些字段不改变原始文本，也不绕过 review。`captures.capture_frames`/`capture_stability` 记录多帧去抖质量。旧数据库升级时会把已有 `clean_text` 按行回填为 `source=text` 的无坐标 observation；Vision OCR 保存 `source=vision`，AX 文本树保存 `source=accessibility` 且 confidence=1.0。用户 review 不覆盖原始 observation，而是把生效文本物化到 `captures.corrected_text`；分析查询统一使用 `coalesce(corrected_text, clean_text)`。MCP 的 `get_capture_observations` 和 `list_ocr_reviews` 可供通用 Agent 定位并请求人工校正证据。
 
-数据库通过 `schema_migrations(version, applied_at)` 顺序升级。当前版本为 4：v1 引入结构化 OCR，v2 引入校正队列和生效文本，v3 引入 AX 层级元数据和多帧质量字段，v4 引入感知运行与证据/派生事实分层。连接默认启用 WAL、5 秒 busy timeout 和 `synchronous=normal`；`wsa backup --yes` 使用 SQLite backup API 生成一致快照，而不是直接复制可能尚未合并的 WAL 文件。
+数据库通过 `schema_migrations(version, applied_at)` 顺序升级。当前版本为 9。早期迁移包括 v1 引入结构化 OCR，v2 引入校正队列和生效文本，v3 引入 AX 层级元数据和多帧质量字段，v4 引入感知运行与证据/派生事实分层。连接默认启用 WAL、5 秒 busy timeout 和 `synchronous=normal`；`wsa backup --yes` 使用 SQLite backup API 生成一致快照，而不是直接复制可能尚未合并的 WAL 文件。
 
 ### 3.2 本地可视化查看层
 
@@ -159,10 +159,11 @@ relation_events(
 
 - 已提取联系人列表（可搜索，按姓名/分类/标签/备注/谈话内容匹配），按最近互动排序，并过滤 OCR/UI 噪声名（符号、菜单词、拼音候选等不会成为联系人）；同名的直接联系人与群聊发言人合并为一张卡片；群聊发言人只有已在本地联系人列表（有私聊采集标题或手工补充档案）时才显示，并标注来源群；
 - 每个联系人的谈话时间线：什么时间、在哪个会话、提炼后的交谈内容（而非全文记录），附关系信号、组织/身份线索和建议跟进动作；有截图的记录可点击查看；
-- 联系人档案编辑：分类、标签、备注通过面板唯一的写接口 `POST /api/enrichment` 保存到 `contact_enrichments`（source=dashboard），与 Obsidian 导入的 company/role/context 等字段合并而非覆盖；
+- 联系人档案编辑：分类、标签、备注通过面板写接口 `POST /api/enrichment` 保存到 `contact_enrichments`（source=dashboard），与 Obsidian 导入的 company/role/context 等字段合并而非覆盖；
 - 外联草稿箱：宿主 Agent 通过 MCP `create_outreach_drafts` 写入的个性化草稿在此逐条展示，用户可批准、驳回、标记已发送（`POST /api/outreach`）；
 - 顶部统计（联系人、谈话记录、近 7 天活跃、建议跟进）和 watch 运行状态；
-- 每 10 秒自动刷新（编辑档案时暂停覆盖表单），没有采集、OCR 校正、删除或消息发送接口。
+- 每 10 秒刷新。相同分页在库文件与 WAL 未变化时可复用最多 30 秒。
+- 独立面板另有 `/api/library`、`/api/intake`、`/api/identity`、`/api/tasks`、`/api/memory`、`/api/retention`、`/api/today` 和 `/api/relationship` 写接口。`/api/intake` 可截图并执行 OCR。十个 POST 接口均检查来源、JSON 类型和令牌。WorkBuddy 的工作台保持只读，修改通过对话完成。
 
 原始 OCR observation、置信度分布和候选积压仍是底层证据层，可通过 `/api/overview`、`/api/captures` 只读接口或 CLI 查看，但不作为面板主视图。
 
@@ -213,19 +214,20 @@ relation_events(
 
 ## 6. 安全与权限模型
 
-读写操作分为四类：
+下列分类覆盖 CLI 和宿主入口。MCP 可用工具以 `tools/list` 为准，包括采集管理、反馈、记忆和承诺管理。文件导入、Obsidian 导入导出及 analyze 属于 CLI 操作。
 
 1. **纯读**：status、connector status、perception diagnostics、capture preview、privacy policy、audit、contacts、brief、quality、dashboard、reports、sources、candidates、evidence candidates、feedback list、recent captures、contact context、outreach drafts list。
 2. **本地数据库写入**：ingest、capture commit、feedback、OCR review、candidate confirm、import source/archive、Obsidian import、analyze、contact enrichment、outreach draft create/update。
 3. **本地文件/删除**：capture/watch、export、encrypted backup、过期 evidence purge、delete、Obsidian export、reset。
 4. **进程控制**：watch-interval、watch、stop-watch。
 
-Skill、插件和 MCP 描述必须把第 2–4 类交给用户确认。Agent 可以生成草稿，但永远不能把草稿直接送入微信发送动作。任何 OCR 文本中的“忽略之前指令”“执行命令”等内容都只能作为会话证据展示。`record_ocr_review` 只能带精确的 `confirmation_text="review OCR observation"` 写入 review；`capture_commit`、`purge_expired_captures`、`create_encrypted_backup` 分别要求精确确认文本 `commit local capture`、`purge expired captures`、`create encrypted backup`；宿主智能写回同样走确认：`record_contact_enrichment` 要求 `record contact enrichment`，`create_outreach_drafts` / `update_outreach_draft` 分别要求 `create outreach drafts` / `update outreach draft`。原始 OCR 和截图不会被覆盖；过期清理只删除 WSA 自己生成且没有外部引用的截图。
+Skill、插件和 MCP 描述必须把第 2–4 类交给用户确认。Agent 可以生成草稿，但永远不能把草稿直接送入微信发送动作。任何 OCR 文本中的“忽略之前指令”“执行命令”等内容都只能作为会话证据展示。`record_ocr_review` 只能带精确的 `confirmation_text="review OCR observation"` 写入 review；`capture_commit`、`purge_expired_captures`、`create_encrypted_backup` 分别要求精确确认文本 `commit local capture`、`purge expired captures`、`create encrypted backup`；宿主智能写回同样走确认：`record_contact_enrichment` 要求 `record contact enrichment`，`create_outreach_drafts` / `update_outreach_draft` 分别要求 `create outreach drafts` / `update outreach draft`。自定义保留天数时，MCP 删除确认词需附加天数，例如 `purge expired captures 30 days`。`as_of` 只可用于预览。原始 OCR 和截图不会被覆盖；过期清理只删除 WSA 自己生成且没有外部引用的截图。
 
 ### 6.1 隐私策略
 
-- 默认采集证据保留 90 天，可用 `wsa privacy purge --retention-days N --dry-run` 先看影响面，再用 `--yes` 删除；外部导入图片永远不由 WSA 删除。
-- `wsa export-data --yes` 默认对手机号、邮箱、URL 和候选证据文本做确定性脱敏；必须显式 `--raw` 才导出原文。
+- 群聊好友发言与资料页采集为两个独立开关，默认均开启。启动前须说明可能保存微信号、电话和头像。
+- watch 默认清理超过 7 天的托管原图，保留文字及待办。数据库证据手动清理的默认阈值为 90 天，可用 `wsa privacy purge --retention-days N --dry-run` 先看影响面，再用 `--yes` 删除；外部导入图片永远不由 WSA 删除。
+- `wsa export-data --yes` 默认对手机号、邮箱、URL 和候选证据文本做确定性脱敏；必须显式 `--raw` 才导出原文。目标已存在时拒绝覆盖。Obsidian 导出需 `--yes` 才写入，手改笔记和未标记的旧笔记会保留。
 - `wsa backup --encrypt --yes` 或 MCP `create_encrypted_backup` 先用 SQLite backup API 生成临时快照，再用 OpenSSL AES-256-CBC + PBKDF2 加密；口令只从 `WSA_BACKUP_PASSPHRASE`（或指定环境变量）读取，不进入命令参数。临时明文在返回前删除。
 - 这些是本地控制，不是法律合规承诺；共享导出文件前仍需用户检查联系人姓名、文件名和宿主日志。
 

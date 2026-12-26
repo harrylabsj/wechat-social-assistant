@@ -284,6 +284,8 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         if any(e[1] == entry[1] and abs(e[0]["y"] - row["y"]) < .008 and abs(e[0]["x"] - row["x"]) < .012 for e in dedup_labels):
             continue
         dedup_labels.append(entry)
+    if not dedup_labels:
+        raise ValueError("资料页没有可识别的字段，未写入。")
     labels_rows = dedup_labels
 
     fields = {}
@@ -592,13 +594,15 @@ def _tables_exist(conn) -> bool:
     return bool(row)
 
 
-def _link_person_id(conn, parsed) -> int | None:
+def _link_person_id(conn, parsed, *, automatic=False) -> int | None:
     wx = parsed.get("wechat_id")
     has_wx = any(r[1] == "wechat_id" for r in conn.execute("pragma table_info(people)"))
     if wx and has_wx:
         matches = conn.execute("select id from people where wechat_id=?", (wx,)).fetchall()
         if matches:
             return int(matches[0][0]) if len(matches) == 1 else None
+    if automatic:
+        return None
     names = {n for n in (parsed.get("nickname"), parsed.get("remark")) if n}
     if not names:
         return None
@@ -875,7 +879,7 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             row_d = _card_row(conn, parsed)
             stamp = _next_stamp(row_d.get("updated_at") if row_d else None)
 
-            person_id = _link_person_id(conn, parsed)
+            person_id = _link_person_id(conn, parsed, automatic=automatic)
             if expected_digest is not None and expected_digest != _review_digest(dbp, parsed, image_sha, row_d, person_id):
                 raise ValueError("截图、识别结果或联系人已变化，请重新预览。")
             if row_d and row_d.get("person_id") is not None:
@@ -937,7 +941,7 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
                     permission=perm_val, extra_json=extra_json, evidence_json=evidence_json, confidence_json=conf_json,
                     photo_mime=photo_mime if photo_bytes else None, photo_sha256=photo_sha, photo_blob=photo_bytes,
                     source_image_sha256=image_sha, source_image_name=image_name,
-                    source_kind="wechat_friend_profile_screenshot", format_version=1,
+                    source_kind="wechat_friend_profile_auto" if automatic else "wechat_friend_profile_screenshot", format_version=1,
                     imported_at=stamp, updated_at=stamp,
                 )
                 mapping.update(preserved)
@@ -1261,6 +1265,8 @@ def match_friend_cards_to_contacts(cards: list[dict], contacts_info: list[dict])
             if not gname:
                 continue
             other = (info.get("wechat_id") or "").strip().casefold()
+            if pid is None and (c.get("source") or {}).get("kind") == "wechat_friend_profile_auto" and not (wx and wx == other):
+                continue
             if wx and other and wx != other:
                 continue
             if pid is None and wx in by_wx and (len(by_wx[wx])!=1 or gname not in by_wx[wx]):

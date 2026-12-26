@@ -18,7 +18,7 @@ class ObsidianImportCommandTests(unittest.TestCase):
             db_path = root / "data" / "social.db"
             vault = root / "Obsidian Vault"
             _seed_import_data(db_path)
-            main(["--db", str(db_path), "export-obsidian", "--vault", str(vault), "--date", "2026-05-27"])
+            main(["--db", str(db_path), "export-obsidian", "--yes", "--vault", str(vault), "--date", "2026-05-27"])
             contact_path = vault / "社交圈" / "人脉" / "李四.md"
             contact_path.write_text(
                 contact_path.read_text(encoding="utf-8")

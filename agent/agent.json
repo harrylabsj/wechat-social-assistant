@@ -2,7 +2,7 @@
   "schema_version": "2026-08-23",
   "id": "wechat-social-assistant",
   "name": "WeChat Social Assistant",
-  "version": "3.1.1",
+  "version": "3.1.2",
   "description": "Local-first relationship memory and follow-up assistant for visible WeChat conversations.",
   "ecosystems": [
     "workbuddy",
@@ -233,7 +233,7 @@
       "name": "cockpit",
       "mode": "write-database-and-reports",
       "requires_confirmation": true,
-      "example": "python3 -m wsa.cli cockpit --vault \"$HOME/Hbrain\" --yes --replace-wechat-archive"
+      "example": "python3 -m wsa.cli cockpit --vault \"$HOME/Documents/Obsidian Vault\" --yes --replace-wechat-archive"
     },
     {
       "name": "candidates",
@@ -282,7 +282,7 @@
       "name": "export-obsidian",
       "mode": "write-files",
       "requires_confirmation": true,
-      "example": "python3 -m wsa.cli export-obsidian --vault \"$HOME/Documents/Obsidian Vault\""
+      "example": "python3 -m wsa.cli export-obsidian --yes --vault \"$HOME/Documents/Obsidian Vault\""
     },
     {
       "name": "import-obsidian",

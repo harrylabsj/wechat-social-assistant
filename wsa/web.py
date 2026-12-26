@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
+import time
 import socket
 import sqlite3
 import sys
@@ -509,6 +511,8 @@ def save_contact_meta(
     def _merge_dashboard_fields(existing: dict[str, str]) -> dict[str, str]:
         merged = dict(existing)
         for key in CONTACT_META_FIELDS:
+            if key not in updates:
+                continue
             raw = str(updates.get(key) or "").strip()
             value = raw if key == "notes" else " ".join(raw.split())
             value = value[:500]
@@ -1167,6 +1171,29 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         # DNS-rebinding page can read from it.  The token below is embedded in
         # the served page and required on every write.
         self.csrf_token = secrets.token_urlsafe(32)
+        self._crm_lock = threading.Lock()
+        self._crm_cache = None
+
+    def crm_page(self, limit, offset):
+        def fingerprint():
+            files = []
+            for path in (self.db_path, Path(str(self.db_path) + "-wal"), self.db_path.parent / LOCAL_NOISE_FILENAME):
+                try:
+                    st = path.stat()
+                    files.append((st.st_ino, st.st_mtime_ns, st.st_size))
+                except FileNotFoundError:
+                    files.append(None)
+            return (limit, offset, time.strftime("%Y-%m-%d"), *files)
+
+        with self._crm_lock:
+            key = fingerprint()
+            cached = self._crm_cache
+            if cached and cached[0] == key and time.monotonic() < cached[1]:
+                return cached[2]
+            result = build_crm_view(self.db_path, captures_dir=self.captures_dir, limit=limit, offset=offset)
+            if key == fingerprint():
+                self._crm_cache = (key, time.monotonic() + 30, result)
+            return result
 
 
 class IPv6DashboardHTTPServer(DashboardHTTPServer):
@@ -1221,14 +1248,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/api/crm":
                 query = parse_qs(parsed.query)
                 limit = _query_limit(query.get("limit", ["100"])[0])
-                self._send_json(
-                    build_crm_view(
-                        self.server.db_path,
-                        captures_dir=self.server.captures_dir,
-                        limit=limit,
-                        offset=int(query.get("offset", ["0"])[0]),
-                    )
-                )
+                self._send_json(self.server.crm_page(limit, int(query.get("offset", ["0"])[0])))
                 return
             if path == "/api/outreach":
                 query = parse_qs(parsed.query)
@@ -1263,7 +1283,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_error_json(404, "image not found")
                 else:
                     content_type = mimetypes.guess_type(image.name)[0] or "application/octet-stream"
-                    self._send_bytes(image.read_bytes(), content_type, cache_control="no-cache")
+                    self._send_bytes(image.read_bytes(), content_type, cache_control="no-store")
                 return
             self._send_error_json(404, "not found")
         except (OSError, sqlite3.DatabaseError, ValueError) as exc:
@@ -1286,7 +1306,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(415, "write requests must use Content-Type: application/json")
             return
         if not secrets.compare_digest(
-            (self.headers.get(CSRF_HEADER) or "").strip(), self.server.csrf_token
+            (self.headers.get(CSRF_HEADER) or "").strip().encode(), self.server.csrf_token.encode()
         ):
             self._send_error_json(403, "missing or invalid dashboard token")
             return
@@ -1349,7 +1369,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 result = save_contact_meta(
                     self.server.db_path,
                     person_name=str(payload.get("person_name") or ""),
-                    updates={key: str(payload.get(key) or "") for key in CONTACT_META_FIELDS},
+                    updates={key: str(payload.get(key) or "") for key in CONTACT_META_FIELDS if key in payload},
                 )
             else:
                 draft = update_outreach_draft(

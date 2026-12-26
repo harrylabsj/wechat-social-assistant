@@ -133,6 +133,16 @@ class ImportStorageTests(unittest.TestCase):
             self.db, image_file=str(self.img), confirmed=confirmed,
             confirmation_text=phrase, ocr_runner=runner or self.runner())
 
+    def test_auto_import_never_claims_an_unverified_namesake(self):
+        store.ingest_capture(self.db, raw_text="张三：已收到资料", contact_hint="张三", source="manual")
+        result = friend_card.import_friend_card(
+            self.db, image_file=str(self.img), confirmed=True,
+            confirmation_text=friend_card.IMPORT_CONFIRM, ocr_runner=self.runner(nickname="张三"),
+            automatic=True, still_allowed=lambda: True)
+        self.assertTrue(result["conflict"])
+        with store.connect(self.db) as conn:
+            self.assertFalse(conn.execute("select wechat_id from people where name='张三'").fetchone()[0])
+
     def test_confirm_required_and_create_update_history(self):
         with self.assertRaises(ValueError):
             self.import_card(confirmed=False)

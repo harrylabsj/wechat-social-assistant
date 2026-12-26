@@ -30,6 +30,19 @@ class DirectTests(unittest.TestCase):
         return ingest_capture(self.db, raw_text="\n".join(r.text for r in rows),
                               observations=rows, source="workbuddy-watch", distinct=True, **kw)
 
+    def test_clock_replies_stay_in_bubbles_and_do_not_change_anchor(self):
+        from wsa.contact_directory import _message_text
+        from types import SimpleNamespace
+        for token in ("15:30", "12月31日"):
+            rows = [box("昨天 21:15", .58, .85), box("明天几点？", .85, .76),
+                    box(token, .30, .65), box("好的", .85, .54)]
+            layout = SimpleNamespace(body=rows, history=False)
+            for geom in (None, (.30, .94, .625)):
+                batch = timeline.bubbles(layout, self.now, geom=geom)
+                self.assertEqual([b.body for b in batch], ["明天几点？", token, "好的"])
+                self.assertEqual(batch[-1].anchor_raw, "昨天 21:15")
+                self.assertEqual(_message_text(batch[1].body, "张三"), token)
+
     def test_header_gate(self):
         for name in ["班级（１２）", "同事( 13 )", "开发群", "公众号", "文件传输助手",
                      "设置", "切换账号", "搜索结果", "朋友 (5", "服务通知"]:

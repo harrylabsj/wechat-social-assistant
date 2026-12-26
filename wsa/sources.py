@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
@@ -300,7 +301,7 @@ def _detect_kind(path: Path, kind: str) -> str | None:
 
 
 def _parse_vcard(path: Path, *, imported_at: str) -> list[RelationshipSource]:
-    cards = _blocks(path.read_text(encoding="utf-8"), "BEGIN:VCARD", "END:VCARD")
+    cards = _blocks(path.read_text(encoding="utf-8-sig"), "BEGIN:VCARD", "END:VCARD")
     sources: list[RelationshipSource] = []
     for card in cards:
         fields = _key_values(card)
@@ -340,7 +341,7 @@ def _parse_vcard(path: Path, *, imported_at: str) -> list[RelationshipSource]:
 
 
 def _parse_ics(path: Path, *, imported_at: str) -> list[RelationshipSource]:
-    events = _blocks(path.read_text(encoding="utf-8"), "BEGIN:VEVENT", "END:VEVENT")
+    events = _blocks(path.read_text(encoding="utf-8-sig"), "BEGIN:VEVENT", "END:VEVENT")
     sources: list[RelationshipSource] = []
     for event in events:
         fields = _key_values(event)
@@ -366,7 +367,7 @@ def _parse_ics(path: Path, *, imported_at: str) -> list[RelationshipSource]:
 
 
 def _parse_meeting_note(path: Path, *, imported_at: str) -> list[RelationshipSource]:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     title = _markdown_title(text) or path.stem
     occurred_at = _date_line(text)
     attendees = _attendees_from_text(text)
@@ -412,10 +413,11 @@ def _parse_obsidian_note(path: Path, *, imported_at: str) -> list[RelationshipSo
 def _parse_email(path: Path, *, imported_at: str) -> list[RelationshipSource]:
     if path.suffix.lower() == ".mbox":
         sources: list[RelationshipSource] = []
-        for message in mailbox.mbox(path):
-            sources.extend(_sources_from_email_message(message, path=path, imported_at=imported_at))
+        with closing(mailbox.mbox(path, create=False)) as archive:
+            for message in archive:
+                sources.extend(_sources_from_email_message(message, path=path, imported_at=imported_at))
         return sources
-    message = Parser(policy=policy.default).parsestr(path.read_text(encoding="utf-8"))
+    message = Parser(policy=policy.default).parsestr(path.read_text(encoding="utf-8-sig"))
     return _sources_from_email_message(message, path=path, imported_at=imported_at)
 
 
@@ -595,7 +597,7 @@ def _email_body(message) -> str:
     if message.is_multipart():
         for part in message.walk():
             if part.get_content_type() == "text/plain":
-                return str(part.get_content())
+                return _email_body(part)
         return ""
     try:
         return str(message.get_content())

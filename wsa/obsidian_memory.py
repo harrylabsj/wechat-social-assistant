@@ -27,7 +27,7 @@ class ObsidianImportResult:
 
 def parse_obsidian_contact_file(path: Path | str) -> ParsedObsidianContact:
     file_path = Path(path)
-    text = file_path.read_text(encoding="utf-8")
+    text = file_path.read_text(encoding="utf-8-sig")
     person_name = _title_from_markdown(text) or file_path.stem
     fields = _manual_fields(text)
     return ParsedObsidianContact(

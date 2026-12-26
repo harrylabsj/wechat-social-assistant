@@ -60,15 +60,12 @@ def run_perception_benchmark(
     speaker_precision = _mean(case.speaker_precision for case in cases)
     speaker_recall = _mean(case.speaker_recall for case in cases)
     stability = _mean(case.stability for case in cases)
-    passed = all(
-        (
-            case.passed
-            and text_precision >= min_text_precision
-            and text_recall >= min_text_recall
-            and speaker_precision >= min_speaker_precision
-            and speaker_recall >= min_speaker_recall
-        )
-        for case in cases
+    passed = (
+        stability == 1.0
+        and text_precision >= min_text_precision
+        and text_recall >= min_text_recall
+        and speaker_precision >= min_speaker_precision
+        and speaker_recall >= min_speaker_recall
     )
     return PerceptionBenchmarkReport(
         fixture_dir=root,

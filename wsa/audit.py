@@ -12,7 +12,6 @@ from .settings import (
     capture_storage_roots,
     ensure_output_directory,
     resolve_captures_dir,
-    secure_file,
 )
 from .store import connect, init_db, now_iso, owned_capture_images
 
@@ -41,6 +40,7 @@ AUDIT_TABLES = (
     "relationship_jobs",
     "relationship_events",
     "relationship_candidates",
+    "outreach_drafts",
     "contact_enrichments",
     "relationship_sources",
 )
@@ -73,6 +73,7 @@ class DeleteContactResult:
     removed_review_events: int
     removed_feedback: int
     removed_candidates: int
+    removed_drafts: int
     removed_enrichments: int
     removed_sources: int
     removed_screenshots: int
@@ -143,7 +144,7 @@ def export_local_data(
     with connect(db_path) as conn:
         tables = {table: _table_rows(conn, table) for table in AUDIT_TABLES}
     if redact:
-        tables = redact_payload(tables)
+        tables = redact_payload(tables, hide_wechat_id=True)
     counts = {table: len(rows) for table, rows in tables.items()}
     payload = {
         "schema_version": "1.4.0",
@@ -152,7 +153,7 @@ def export_local_data(
         "redacted": bool(redact),
         "tables": tables,
     }
-    # Write through a 0600 temp file and rename: a crash mid-write must not
+    # Write through a 0600 temp file and link: a crash mid-write must not
     # leave an unredacted export readable by the group/other bits, and the
     # user-chosen parent directory must keep its own permissions.
     ensure_output_directory(out.parent)
@@ -161,11 +162,11 @@ def export_local_data(
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
         temporary = Path(temporary_name)
-        temporary.replace(out)
+        os.link(temporary, out)  # atomic publication without replacing an existing file
+        temporary.unlink()
     except BaseException:
         Path(temporary_name).unlink(missing_ok=True)
         raise
-    secure_file(out)
     return ExportDataResult(out_path=out, generated_at=generated_at, table_counts=counts)
 
 
@@ -197,6 +198,7 @@ def delete_contact_data(
         removed_review_events=impact["review_events"],
         removed_feedback=impact["feedback"],
         removed_candidates=impact["candidates"],
+        removed_drafts=impact["drafts"],
         removed_enrichments=impact["enrichments"],
         removed_sources=impact["sources"],
         removed_screenshots=len(impact["screenshot_paths"]),
@@ -219,6 +221,7 @@ def delete_result_to_dict(result: DeleteContactResult) -> dict[str, Any]:
         "removed_review_events": result.removed_review_events,
         "removed_feedback": result.removed_feedback,
         "removed_candidates": result.removed_candidates,
+        "removed_drafts": result.removed_drafts,
         "removed_enrichments": result.removed_enrichments,
         "removed_sources": result.removed_sources,
         "removed_screenshots": result.removed_screenshots,
@@ -262,6 +265,7 @@ def _delete_contact_impact(conn, name: str, *, managed_roots: tuple[Path, ...]) 
         "review_events": _count_by_observation_capture_ids(conn, "ocr_review_events", capture_ids),
         "feedback": _count_where(conn, "contact_feedback", "person_name = ?", (name,)),
         "candidates": _count_where(conn, "relationship_candidates", "name = ? or source_chat = ?", (name, name)),
+        "drafts": _count_where(conn, "outreach_drafts", "person_name = ?", (name,)),
         "enrichments": _count_where(conn, "contact_enrichments", "person_name = ?", (name,)),
         "sources": _count_where(conn, "relationship_sources", "person_name = ?", (name,)),
         "perception_runs": _count_by_ids(conn, "perception_runs", "capture_id", capture_ids),
@@ -279,6 +283,7 @@ def _delete_contact_rows(conn, name: str, person_ids: list[int], capture_ids: li
     _delete_by_ids(conn, "people", "id", person_ids)
     conn.execute("delete from contact_feedback where person_name = ?", (name,))
     conn.execute("delete from relationship_candidates where name = ? or source_chat = ?", (name, name))
+    conn.execute("delete from outreach_drafts where person_name = ?", (name,))
     conn.execute("delete from contact_enrichments where person_name = ?", (name,))
     conn.execute("delete from relationship_sources where person_name = ?", (name,))
 

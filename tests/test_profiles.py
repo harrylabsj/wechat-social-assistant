@@ -281,7 +281,7 @@ class ProfileExtractionTests(unittest.TestCase):
                     "群成员A\n"
                     "可以参考这个\n"
                     "https://sunny.example/a\n"
-                    "Alice\n"
+                    "Alice：\n"
                     "我整理了资料\n"
                     "方案.pdf\n"
                     "2.1M\n"
@@ -351,7 +351,7 @@ class ProfileExtractionTests(unittest.TestCase):
                     "昨天 20:30\n"
                     "https://mine.example/outgoing\n"
                     "17:09\n"
-                    "Alice\n"
+                    "Alice：\n"
                     "我整理了资料\n"
                     "方案.pdf"
                 ),
@@ -380,7 +380,7 @@ class ProfileExtractionTests(unittest.TestCase):
                     "项目群（2）\n"
                     "群成员A\n"
                     "可以参考这个方案\n"
-                    "Alice\n"
+                    "Alice：\n"
                     "这个项目怎么推进？需要哪些资源？"
                 ),
                 contact_hint="项目群（2）",
@@ -406,7 +406,7 @@ class ProfileExtractionTests(unittest.TestCase):
                 db_path,
                 raw_text=(
                     "项目群（2）\n"
-                    "Alice\n"
+                    "Alice：\n"
                     "我是 Alice，来自蓝海资本。\n"
                     "群成员A\n"
                     "这个项目怎么推进？需要哪些资源？"

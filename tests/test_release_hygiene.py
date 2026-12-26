@@ -25,9 +25,9 @@ from wsa.cli import DEFAULT_OBSIDIAN_VAULT, build_parser
 ROOT = Path(__file__).parents[1]
 DENYLIST_FILE = ROOT / ".private-denylist"
 
-SCANNED_TREES = ("wsa", "tests", "docs", "agent")
+SCANNED_TREES = ("wsa", "tests", "docs", "agent", "tools")
 SCANNED_FILES = ("README.md", "CHANGELOG.md", "SECURITY.md")
-SCANNED_SUFFIXES = {".py", ".md", ".json", ".js", ".yaml", ".yml", ".txt", ".swift", ".sh"}
+SCANNED_SUFFIXES = {".py", ".md", ".json", ".js", ".yaml", ".yml", ".txt", ".swift", ".sh", ".command", ".toml", ".html"}
 
 FIXTURE_NAME_RE = re.compile(r'(?:contact_hint|contact_name|person_name)="([^"]*)"')
 
@@ -66,6 +66,7 @@ ALLOWED_FIXTURE_NAMES = frozenset(
 
 def _scanned_paths() -> list[Path]:
     paths = [ROOT / name for name in SCANNED_FILES]
+    paths.extend(p for p in ROOT.iterdir() if p.suffix in SCANNED_SUFFIXES)
     for tree in SCANNED_TREES:
         directory = ROOT / tree
         if not directory.is_dir():

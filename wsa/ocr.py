@@ -451,25 +451,27 @@ def crop_image(image_path: Path | str, region: CropRegion) -> None:
             return
         except (OSError, ValueError) as exc:
             raise CaptureError(str(exc), stage="capture", code="crop_failed") from exc
-    temp_path = path.with_name(f"{path.stem}.crop{path.suffix}")
-    result = _run(
-        [
-            "sips",
-            "-c",
-            str(region.height),
-            str(region.width),
-            "--cropOffset",
-            str(region.y),
-            str(region.x),
-            str(path),
-            "--out",
-            str(temp_path),
-        ],
-        timeout=SIPS_TIMEOUT_SECONDS,
-    )
-    if result.returncode != 0:
-        raise CaptureError(result.stderr.strip() or "failed to crop image")
-    temp_path.replace(path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        temp_path = Path(tmp) / path.name
+        result = _run(
+            [
+                "sips",
+                "-c",
+                str(region.height),
+                str(region.width),
+                "--cropOffset",
+                str(region.y),
+                str(region.x),
+                str(path),
+                "--out",
+                str(temp_path),
+            ],
+            timeout=SIPS_TIMEOUT_SECONDS,
+        )
+        if result.returncode != 0:
+            raise CaptureError(result.stderr.strip() or "failed to crop image")
+        secure_file(temp_path).replace(path)
+
 
 
 def frontmost_app_name() -> str | None:

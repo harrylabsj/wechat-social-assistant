@@ -60,6 +60,11 @@ def record_contact_enrichment(
         current = conn.execute("select fields_json from contact_enrichments where person_name=?",(name,)).fetchone()
         if current:
             existing = json.loads(current[0])
+            normalized_fields = {**existing, **normalized_fields}
+            # Older dashboard edits predate the field history.
+            for key in ("category", "tags", "notes"):
+                if key in existing:
+                    normalized_fields[key] = existing[key]
             for event in conn.execute("select after_json from contact_profile_events where person_name=?", (name,)):
                 for field in json.loads(event[0]):
                     if field in existing:
@@ -102,9 +107,8 @@ def update_contact_enrichment_fields(
     the callback always sees the currently committed fields.
 
     The callback receives the stored non-empty fields and returns the new
-    fields.  Returning an empty dict deletes the record when one exists and
-    is a no-op otherwise.  ``source``/``raw_text``/``file_path`` of an
-    existing record are preserved; only ``fields_json`` changes.
+    fields. Keep the row after a clear so field history can prevent a
+    later import from restoring deleted values. Preserve import provenance.
     """
 
     init_db(db_path)
@@ -125,13 +129,9 @@ def update_contact_enrichment_fields(
                 payload = {}
             if isinstance(payload, dict):
                 existing = {str(key): str(value) for key, value in payload.items() if value}
-        merged = update(existing)
-        if not merged:
-            if existing:
-                conn.execute("delete from contact_enrichments where person_name = ?", (name,))
-                conn.commit()
-            else:
-                conn.commit()
+        merged = update(dict(existing))
+        changed = {k for k in existing.keys() | merged.keys() if existing.get(k) != merged.get(k)}
+        if not merged and not existing:
             return None
         _ensure_person(conn, name, timestamp)
         conn.execute(
@@ -145,7 +145,14 @@ def update_contact_enrichment_fields(
             """,
             (name, json.dumps(merged, ensure_ascii=False, sort_keys=True), timestamp, timestamp),
         )
+        if changed:
+            snapshots = [json.dumps({k: fields.get(k) for k in sorted(changed)}, ensure_ascii=False)
+                         for fields in (existing, merged)]
+            conn.execute("""insert into contact_profile_events(person_name, changed_at, before_json, after_json)
+                            values(?,?,?,?)""", (name, timestamp, *snapshots))
         conn.commit()
+    if not merged:
+        return None
     records = list_contact_enrichments(db_path, person_name=name, limit=1)
     return records[0] if records else None
 

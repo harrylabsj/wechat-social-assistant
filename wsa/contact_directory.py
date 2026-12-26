@@ -70,7 +70,7 @@ def _message_text(body, title, *, before_speaker=False):
     lines = []
     for raw in filter_file_fragment_lines(body).splitlines():
         line = raw.strip()
-        if (not line or line == title or _crm_content_noise(line) or CLOCK.fullmatch(normalized(line))
+        if (not line or line == title or (_crm_content_noise(line) and not CLOCK.fullmatch(normalized(line)))
                 or _DRAWER_NOISE_RE.fullmatch(line) or line == f"{title}添加"
                 or re.search(r'^(?:我是|我通过|来自|通过|你通过|对方通过|你已添加).{0,15}群|群聊[“「【"]|群公告|群成员', line)
                 or re.search(r'微信电脑版|微信网页版|^发送$|^搜索$|长按触控板|^语音输入$', line)):
@@ -112,7 +112,7 @@ def _conversation(conn, groups):
 
     def append(row, text, direction, *, anchor=None, inferred=False, anchor_raw=None, salt="", instant=None, original=None):
         body = _message_text(text, row["title"])
-        if not body:
+        if not body or (row["cid"] in group_marks and CLOCK.fullmatch(normalized(body)) and body == group_marks[row["cid"]][1]):
             return None
         if direction == "unknown" and inferred:
             compact = re.sub(r"[\s\W_]+", "", body)

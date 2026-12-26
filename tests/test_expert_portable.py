@@ -122,7 +122,7 @@ class EntryTests(unittest.TestCase):
             py=[sys.executable,"-I","-B","-S","-X","utf8",str(scripts/"bridge.py")]
             def run(cmd):
                 return json.loads(subprocess.check_output(cmd,cwd=root,env=env))["data"]
-            self.assertEqual(run(py+["probe"])["version"],"3.1.1")
+            self.assertEqual(run(py+["probe"])["version"],"3.1.2")
             if os.name!="nt":
                 self.assertEqual(run(["bash",str(scripts/"run.sh"),"probe"]),run(py+["probe"]))
 

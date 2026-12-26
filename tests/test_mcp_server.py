@@ -578,9 +578,9 @@ def _seed_relationship_data(db_path: Path) -> None:
         db_path,
         raw_text=(
             "增长交流群（3）\n"
-            "张三\n"
+            "张三：\n"
             "我是星火科技的张三，最近在做AI社交助手，需要看看是否有合作机会？\n"
-            "李四\n"
+            "李四：\n"
             "谢谢分享，可以下周聊一下。"
         ),
         contact_hint="增长交流群（3）",

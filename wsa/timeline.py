@@ -245,6 +245,23 @@ def _panel_cluster_mode(vals, tol=.016):
     return statistics.median(best)
 
 
+def _clock_row(row, geom=None, boxes=None):
+    if not row.bbox or row.bbox_width >= .23 or not CLOCK.fullmatch(normalized(row.text)):
+        return False
+    x, y, w, h = row.bbox
+    cx, cy = x + w / 2, y + h / 2
+    if any(b["x0"] <= cx <= b["x1"] and b["y0"] <= cy <= b["y1"] for b in boxes or ()):
+        return False
+    if geom:
+        left, right = geom[:2]
+        if ((left is not None and abs(x - left) <= .026)
+                or (right is not None and abs(x + w - right) <= .026)):
+            return False
+        if len(geom) > 2 and geom[2] is not None:
+            return abs(cx - geom[2]) <= .065
+    return .46 <= cx <= .77 and x > .41 and x + w < .90
+
+
 def bubbles(layout, at, *, geom=None, bboxes=None):
     """Group aligned direct-chat text and classify non-text blocks from layout evidence."""
     if not layout or layout.history:
@@ -379,7 +396,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
         # Pixel-segmented bubble boxes: exact bubble region and color-based direction.
         text_rows = [(i, r) for i, r in all_rows
                      if i not in file_first and i not in img_first
-                     and not CLOCK.fullmatch(normalized(r.text))
+                     and not _clock_row(r, geom, bboxes)
                      and not CHROME_OCR.fullmatch(r.text.strip())
                      and r.bbox_height >= .012 and r.bbox_width >= .015]
         n_body_rows = sum(1 for _, r in text_rows if r.bbox_height >= .015)
@@ -419,8 +436,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
             from .timeline import filter_file_fragment_lines as _ffl
             from . import structuring as _st
             clocks = sorted([r for _, r in all_rows
-                             if r.bbox_width < .23 and .25 < (r.bbox_x + r.bbox_width / 2) < .88
-                             and CLOCK.fullmatch(normalized(r.text))], key=lambda r: -r.bbox_y)
+                             if _clock_row(r, geom, bboxes)], key=lambda r: -r.bbox_y)
             # Assign most recent clock separator above each bubble in top-down order.
             clock_assign = {}
             ci_idx = 0
@@ -469,7 +485,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
     # from this frame's clock center. When insufficient evidence exists, keep unknown.
     cand_rows = [(i, r) for i, r in all_rows
                  if i not in file_consumed and i not in img_consumed and r.bbox_height >= .013
-                 and r.bbox_width >= .02 and not CLOCK.fullmatch(normalized(r.text))
+                 and r.bbox_width >= .02 and not _clock_row(r, geom, bboxes)
                  and not CHROME_OCR.fullmatch(r.text.strip())]
     if geom is not None:
         L_in, R_out = geom[0], geom[1]
@@ -477,8 +493,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
     else:
         L_in = R_out = C = None
         _cc = [r.bbox_x + r.bbox_width / 2 for _, r in all_rows
-               if r.bbox_width < .23 and .25 < r.bbox_x + r.bbox_width / 2 < .88
-               and CLOCK.fullmatch(normalized(r.text))]
+               if _clock_row(r, geom, bboxes)]
         if _cc:
             C = statistics.median(_cc)
             est = _calib_pair_from_cand([r for _, r in cand_rows], C)
@@ -511,7 +526,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
         x, y, width, height = row.bbox
         right = x + width
         text = row.text.strip()
-        if .25 < x+width/2 < .88 and width < .23 and CLOCK.fullmatch(normalized(text)):
+        if _clock_row(row, geom, bboxes):
             mark = separator(text, at)
             mark_raw = row.text
             prev = None
@@ -550,14 +565,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
             dy = prev.bbox_y - y
             bxs = [layout.body[sl].bbox_x for sl in out[open_block_idx].slots if sl < len(layout.body)]
             dx = abs((statistics.median(bxs) if bxs else prev.bbox_x) - x)
-            ws = [layout.body[sl].bbox_width for sl in out[open_block_idx].slots if sl < len(layout.body)]
-            med_w = statistics.median(ws) if ws else width
-            wide_ctx = med_w >= .24 or width >= .24
-            max_dy = .038
-            if dy <= max_dy and dx < .038 and dy >= -0.01:
-                # Two narrow short utterances separated by a clear bubble gap stay separate.
-                if not (dy > .038 and not wide_ctx):
-                    can_merge = True
+            can_merge = -.01 <= dy <= .038 and dx < .038
         if can_merge:
             out[open_block_idx].slots += (i,)
             out[open_block_idx].body = _join_bubble_rows(
@@ -959,8 +967,7 @@ def frames(conn, since=None, until=None, watch_only=False):
                        and o.bbox and o.bbox_y > .92 and o.text.strip() == layout.title), None)
         tx = round(tx_row.bbox_x, 2) if tx_row is not None else None
         cc = [o.bbox_x + o.bbox_width / 2 for o in layout.body
-              if o.bbox and o.bbox_width < .23 and .25 < o.bbox_x + o.bbox_width / 2 < .88
-              and CLOCK.fullmatch(normalized(o.text))]
+              if _clock_row(o)]
         prepared.append((cid, owner, name, at, layout, tx, statistics.median(cc) if cc else None, obs_list, stamp))
 
     by_tx = {}

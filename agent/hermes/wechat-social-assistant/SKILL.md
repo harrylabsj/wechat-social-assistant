@@ -38,7 +38,7 @@ Use this skill when the user asks to work with `wechat-social-assistant`, `wsa`,
 12. To merge local sources such as vCard, ICS, notes, Obsidian people notes, or EML files, preview with `wsa import-source PATH --dry-run`, then import with `wsa import-source PATH --yes` after confirmation. To merge a WeChat archive manifest safely, use `wsa import-wechat-archive --dry-run`, then `wsa import-wechat-archive --yes` after confirmation.
 13. For export/delete, run `wsa export-data --out PATH --yes` (redacted by default) or `wsa delete-contact NAME --dry-run` then `--yes` only after confirmation. Use `wsa privacy purge --dry-run` before any retention deletion; encrypted backups require `WSA_BACKUP_PASSPHRASE`.
 14. For reports, use `wsa analyze` after user confirmation.
-15. For Obsidian export/import, use `wsa export-obsidian --vault PATH` or `wsa import-obsidian --vault PATH --yes` after user confirmation.
+15. For Obsidian export/import, use `wsa export-obsidian --yes --vault PATH` or `wsa import-obsidian --vault PATH --yes` after user confirmation.
 
 ## Common Commands
 
@@ -54,7 +54,7 @@ wsa contacts --query NAME
 wsa brief NAME
 wsa dashboard
 wsa cockpit --dry-run
-wsa cockpit --vault "$HOME/Hbrain" --yes --replace-wechat-archive
+wsa cockpit --vault "$HOME/Documents/Obsidian Vault" --yes --replace-wechat-archive
 wsa quality --contact NAME
 wsa candidates --min-confidence 45
 wsa candidate-confirm NAME --source-chat GROUP --yes
@@ -71,7 +71,7 @@ wsa feedback NAME too_pushy --note "draft was too direct"
 wsa next --contact NAME
 wsa suggest --contact NAME
 wsa analyze
-wsa export-obsidian --vault "$HOME/Documents/Obsidian Vault"
+wsa export-obsidian --yes --vault "$HOME/Documents/Obsidian Vault"
 wsa import-obsidian --vault "$HOME/Documents/Obsidian Vault" --yes
 wsa import-image ./screenshot.png --contact NAME
 wsa quick-capture

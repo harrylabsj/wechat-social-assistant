@@ -57,7 +57,7 @@ The v1.4 MCP server adds read-only `get_perception_diagnostics`, `capture_previe
 - `wsa watch --interval 60` - starts explicit foreground WeChat polling.
 - `wsa stop-watch` - stops matching local watch processes.
 - `wsa analyze` - refreshes derived data and writes report files.
-- `wsa export-obsidian --vault PATH` - writes Markdown files into an Obsidian vault.
+- `wsa export-obsidian --yes --vault PATH` - writes Markdown files into an Obsidian vault.
 - `wsa reset --dry-run` then `wsa reset --yes` - previews or clears local memory.
 
 ## Wrapper

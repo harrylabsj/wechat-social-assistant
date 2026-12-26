@@ -312,7 +312,7 @@ def meaningful_content_lines(lines: list[str], *, chat_name: str | None = None) 
         cleaned = clean_line(line)
         if not cleaned:
             continue
-        if cleaned == chat_name or cleaned in speakers:
+        if cleaned == chat_name or cleaned in speakers or _speaker_label(cleaned, chat_name or "") in speakers:
             continue
         if not is_meaningful_content_line(cleaned) and not _is_wrapped_tail_candidate(cleaned):
             continue
@@ -397,14 +397,23 @@ def is_meaningful_content_line(line: str) -> bool:
     return True
 
 
+def _speaker_label(line: str, chat_name: str) -> str | None:
+    from .perception import explicit_speaker_label
+    label = explicit_speaker_label(line)
+    # An anonymized member identifier is itself a role label.
+    if re.fullmatch(r"群成员[A-Za-z0-9]+", line):
+        label = line
+    return label if label and _is_speaker_name(label, chat_name=chat_name) else None
+
+
 def extract_speakers(lines: list[str], *, chat_name: str) -> list[str]:
     if not is_group_chat_name(chat_name) or looks_like_chat_list(lines):
         return []
     counts: dict[str, int] = defaultdict(int)
     for index, line in enumerate(lines[:-1]):
-        candidate = clean_line(line)
+        candidate = _speaker_label(clean_line(line), chat_name)
         next_line = clean_line(lines[index + 1])
-        if _is_speaker_name(candidate, chat_name=chat_name) and is_meaningful_content_line(next_line):
+        if candidate and is_meaningful_content_line(next_line):
             counts[candidate] += 1
     return sorted(counts, key=lambda name: (-counts[name], name))
 
@@ -418,22 +427,15 @@ def annotate_speaker_candidates(
 
     if not is_group_chat_name(chat_name):
         return observations
-    annotated: list[OCRObservation] = []
-    for index, observation in enumerate(observations):
-        candidate = observation.text
-        next_text = observations[index + 1].text if index + 1 < len(observations) else ""
-        if _is_speaker_name(candidate, chat_name=chat_name) and is_meaningful_content_line(next_text):
-            ocr_confidence = observation.confidence if observation.confidence is not None else 0.55
-            speaker_confidence = min(0.55, max(0.0, ocr_confidence))
-            annotated.append(
-                replace(
-                    observation,
-                    speaker_candidate=candidate,
-                    speaker_confidence=speaker_confidence,
-                )
+    annotated = list(observations)
+    for index, label in enumerate(observations[:-1]):
+        target = observations[index + 1]
+        candidate = _speaker_label(label.text.strip(), chat_name)
+        if candidate and not target.speaker_candidate and is_meaningful_content_line(target.text):
+            annotated[index + 1] = replace(
+                target, speaker_candidate=candidate,
+                speaker_confidence=min(.55, label.confidence if label.confidence is not None else .55),
             )
-        else:
-            annotated.append(observation)
     return tuple(annotated)
 
 
@@ -447,8 +449,8 @@ def speaker_message_map(lines: list[str], *, chat_name: str) -> dict[str, list[s
         if _is_speaker_boundary(cleaned):
             current_speaker = None
             continue
-        if _is_speaker_name(cleaned, chat_name=chat_name):
-            current_speaker = cleaned
+        if label := _speaker_label(cleaned, chat_name):
+            current_speaker = label
             continue
         if current_speaker and (
             is_meaningful_content_line(cleaned) or _is_wrapped_tail_candidate(cleaned)
@@ -470,8 +472,8 @@ def speaker_artifact_map(lines: list[str], *, chat_name: str) -> dict[str, tuple
         if _is_speaker_boundary(cleaned):
             current_speaker = None
             continue
-        if _is_speaker_name(cleaned, chat_name=chat_name):
-            current_speaker = cleaned
+        if label := _speaker_label(cleaned, chat_name):
+            current_speaker = label
             artifacts.setdefault(current_speaker, ([], []))
             continue
         if not current_speaker:

@@ -64,9 +64,9 @@ def _seed_dashboard_data(root: Path, db_path: Path) -> None:
         db_path,
         raw_text=(
             "医疗AI路演群（6）\n"
-            "赵六\n"
+            "赵六：\n"
             "我是未来医院的赵六，最近负责医疗AI落地，想看看是否有合作机会？\n"
-            "王五\n"
+            "王五：\n"
             "谢谢分享，下周可以聊一下。"
         ),
         contact_hint="医疗AI路演群（6）",
