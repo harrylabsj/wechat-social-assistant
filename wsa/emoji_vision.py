@@ -253,6 +253,10 @@ def detect_and_mask_emojis(
 
             sig = _signature_8x8(width, rgba, tx0, ty0, tx1, ty1)
             symbol, conf = match_emoji(sig, templates)
+            # Only mask and replace verified known emoji templates so colored URL links
+            # (e.g. blue http:// text) or colored UI glyphs are never overwritten with [表情].
+            if symbol == "[表情]":
+                continue
 
             # Mask emoji area with sampled bubble background so OCR never outputs garbled text.
             br, bg, bb = bg_rgb

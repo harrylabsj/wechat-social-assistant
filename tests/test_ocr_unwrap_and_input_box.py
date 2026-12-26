@@ -101,15 +101,27 @@ class OcrUnwrapAndInputBoxTests(unittest.TestCase):
             self.assertEqual(matched, sym)
             self.assertGreaterEqual(score, 0.99)
 
-        # Synthetic white bubble with a 24x24 orange-colored icon gets detected and masked to white.
+        # Synthetic white bubble with a template-matched 32x32 emoji gets detected and masked to white,
+        # while an unmatched pure-blue URL-like block is NOT overwritten with [表情].
         w, h = 400, 200
         rgba = bytearray([255] * (w * h * 4))
+        smile_grid = tpls["😊"]
+        for dy in range(24):
+            gy = dy // 3
+            for dx in range(24):
+                gx = dx // 3
+                cell = smile_grid[gy * 8 + gx]
+                if cell[0] >= 50:
+                    idx = ((80 + dy) * w + (120 + dx)) * 4
+                    rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3] = cell[1], cell[2], cell[3], 255
+        # Add an unmatched pure-blue block (like WeChat URL text) that must NOT be masked.
         for y in range(80, 104):
-            for x in range(120, 144):
+            for x in range(200, 224):
                 idx = (y * w + x) * 4
-                rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3] = 245, 180, 40, 255
+                rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3] = 30, 100, 220, 255
         found, masked = emoji_vision.detect_and_mask_emojis(w, h, rgba)
         self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].symbol, "😊")
         # Masked pixel should now match white bubble background.
         center = (92 * w + 132) * 4
         self.assertGreaterEqual(masked[center], 235)

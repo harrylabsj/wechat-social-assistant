@@ -36,6 +36,23 @@ _INCOMING_HOT_RE = re.compile(
 _QUESTION_OR_INVITE_RE = re.compile(
     r"[?？]|邀请|参加|有空|方便|怎么|能否|可以吗|要不要|怎么样|报名|链接|沙龙|见面|约饭|聊聊|帮忙"
 )
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。！？、）】\]]+|\[URL\]|报名表|报名链接", re.IGNORECASE)
+_DATE_CUE_RE = re.compile(
+    r"\d{1,2}月\d{1,2}[日号]?|(?:这|本|下)周[一二三四五六日天]|周[一二三四五六日天](?:上午|中午|下午|晚上)?|明天|后天|大后天|月底|月初|圣诞|元旦|春节"
+)
+
+
+def _extract_action_cues(bubbles: list[dict]) -> tuple[bool, list[str]]:
+    has_link = False
+    dates: list[str] = []
+    for b in bubbles:
+        txt = b.get("text") or ""
+        if _URL_RE.search(txt):
+            has_link = True
+        for d in _DATE_CUE_RE.findall(txt):
+            if d and d not in dates:
+                dates.append(d)
+    return has_link, dates[:4]
 
 
 def parse_cadence_days(value) -> int | None:
@@ -173,6 +190,8 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "generated_at": clock.isoformat(timespec="seconds"),
             "window_days": days,
             "counts": {"hot_unfulfilled": 0, "unreplied_incoming": 0, "stalled_outgoing": 0, "open_commitments": 0, "active_contacts": 0},
+            "top_actions": [],
+            "remaining_count": 0,
             "hot_unfulfilled": [],
             "unreplied_incoming": [],
             "stalled_outgoing": [],
@@ -282,6 +301,50 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
     stalled_outgoing.sort(key=lambda x: x["days_ago"])
     active_threads.sort(key=lambda x: x["hours_ago"])
 
+    # Build focused Top 3 actionable list (Alma-style high-leverage morning push) with URLs & date cues.
+    thread_by_name = {t["name"]: t for t in active_threads}
+    top_candidates: list[dict] = []
+    seen_top: set[str] = set()
+
+    def _add_top(name: str, kind: str, urgency_label: str, why_now: str) -> None:
+        if name in seen_top or name not in thread_by_name:
+            return
+        seen_top.add(name)
+        th = thread_by_name[name]
+        has_link, date_cues = _extract_action_cues(th["recent_messages"])
+        # Pick the most informative incoming/recent hook quote for drafting.
+        incoming_msgs = [b for b in th["recent_messages"] if b.get("direction") == "incoming"]
+        hook = (incoming_msgs[-1]["text"] if incoming_msgs else th["last_message"])[:180]
+        top_candidates.append({
+            "rank": len(top_candidates) + 1,
+            "name": name,
+            "action_kind": kind,
+            "urgency_label": urgency_label,
+            "why_now": why_now,
+            "days_ago": th["days_ago"],
+            "hours_ago": th["hours_ago"],
+            "has_link": has_link,
+            "date_cues": date_cues,
+            "hook_quote": hook,
+            "category": th["category"],
+            "priority": th["priority"],
+            "notes": th["notes"],
+            "recent_messages": th["recent_messages"][-4:],
+        })
+
+    for item in hot_unfulfilled:
+        _add_top(item["name"], "hot_unfulfilled", "刚答应待闭环", item["signal"])
+    for item in unreplied_incoming:
+        days_int = int(round(item["days_ago"]))
+        label = f"已拖 {days_int} 天未回" if days_int >= 1 else "对方刚发消息待回"
+        _add_top(item["name"], "unreplied_incoming", label, item["signal"])
+    for item in stalled_outgoing:
+        days_int = max(2, int(round(item["days_ago"])))
+        _add_top(item["name"], "stalled_outgoing", f"已沉默 {days_int} 天卡点", item["signal"])
+
+    top_actions = top_candidates[:3]
+    remaining_count = max(0, len(top_candidates) - len(top_actions))
+
     open_commitments = [
         {
             "task_id": t["task_id"],
@@ -310,6 +373,8 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "open_commitments": len(open_commitments),
             "active_contacts": len(active_threads),
         },
+        "top_actions": top_actions,
+        "remaining_count": remaining_count,
         "hot_unfulfilled": hot_unfulfilled[:limit],
         "unreplied_incoming": unreplied_incoming[:limit],
         "stalled_outgoing": stalled_outgoing[:limit],

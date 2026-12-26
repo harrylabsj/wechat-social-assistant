@@ -38,8 +38,8 @@ class MaintenanceAndDigestTests(unittest.TestCase):
     def test_daily_followup_digest_classifies_hot_unreplied_and_stalled(self):
         # 1. Hot promise within 48h
         self._add("索纪", "索纪：好，那怎么用呢，我有 WorkBuddy\n我：稍晚拉群哈", "2026-12-25T11:45:00+08:00")
-        # 2. Incoming invitation unanswered
-        self._add("郭伟", "郭伟：1月9日周六CIO沙龙邀请你来参加，方便报名吗？", "2026-12-22T16:00:00+08:00")
+        # 2. Incoming invitation unanswered (with URL & date cue)
+        self._add("郭伟", "郭伟：1月9日周六CIO沙龙邀请你来参加，报名链接 http://a.d1net.com/reg 方便报名吗？", "2026-12-22T16:00:00+08:00")
         # 3. Outgoing stalled > 48h
         self._add("吴勇智", "吴勇智：这个想法不错\n我：脱敏表结构请安排人提供一下", "2026-12-22T10:00:00+08:00")
         # 4. Hidden contact must not appear
@@ -58,6 +58,13 @@ class MaintenanceAndDigestTests(unittest.TestCase):
         all_names = {x["name"] for x in digest["recent_active_threads"]}
         self.assertNotIn("测试隐藏", all_names)
         self.assertEqual(all_names, {"索纪", "郭伟", "吴勇智"})
+        # Top 3 focused actions carry URLs, date cues and hook quotes.
+        self.assertEqual([x["name"] for x in digest["top_actions"]], ["索纪", "郭伟", "吴勇智"])
+        self.assertEqual(digest["remaining_count"], 0)
+        gw = digest["top_actions"][1]
+        self.assertTrue(gw["has_link"])
+        self.assertIn("1月9日", gw["date_cues"])
+        self.assertIn("CIO沙龙", gw["hook_quote"])
 
     def test_maintenance_due_supports_dunbar_defaults_custom_cadence_and_exempt(self):
         # 3-day custom cadence, 4 days ago -> due

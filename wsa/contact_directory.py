@@ -55,6 +55,14 @@ def _eligible(conn, path):
             yield row
 
 
+_DRAWER_NOISE_RE = re.compile(
+    r"^(?:查找聊天内容|消息免打扰|置顶聊天|折叠该聊天|清空聊天记录|设置当前聊天背景|投诉|\+|添加)$"
+)
+_UNKNOWN_CARD_CHROME_RE = re.compile(
+    r"^(?:[•·●○0OoVv口♥♡↓↑→←C□■△▲◆◇★☆]\s*[，,.:：]?\s*\S{1,16}|[A-Z]{2,5}\s+\S{2,10}|\d{4})$"
+)
+
+
 def _message_text(body, title):
     """Keep short replies and multi-line bubbles, but exclude interface and file-card chrome text."""
     from .timeline import filter_file_fragment_lines
@@ -62,6 +70,7 @@ def _message_text(body, title):
     for raw in filter_file_fragment_lines(body).splitlines():
         line = raw.strip()
         if (not line or line == title or _crm_content_noise(line) or CLOCK.fullmatch(normalized(line))
+                or _DRAWER_NOISE_RE.fullmatch(line) or line == f"{title}添加"
                 or re.search(r'^(?:我是|我通过|来自|通过|你通过|对方通过|你已添加).{0,15}群|群聊[“「【"]|群公告|群成员', line)
                 or re.search(r'微信电脑版|微信网页版|^发送$|^搜索$|长按触控板|^语音输入$', line)):
             continue
@@ -90,6 +99,10 @@ def _conversation(conn, groups):
         body = _message_text(text, row["title"])
         if not body:
             return None
+        if direction == "unknown" and inferred:
+            compact = re.sub(r"[\s\W_]+", "", body)
+            if len(compact) <= 2 or _UNKNOWN_CARD_CHROME_RE.fullmatch(body.strip()):
+                return None
         info = structuring.classify(body)
         if info["kind"] in ("system", "file"):
             return None
