@@ -162,8 +162,16 @@ def load_known_friends(db: Path | str) -> dict[str, str]:
         if conn.execute(
             "select 1 from sqlite_master where type='table' and name='contact_friend_cards'"
         ).fetchone():
-            for pid, nick, remark in conn.execute(
-                "select person_id, nickname, remark from contact_friend_cards"
+            columns = {r[1] for r in conn.execute("pragma table_info(contact_friend_cards)")}
+            account_column = "wechat_id" if "wechat_id" in columns else "null"
+            kind_column = "source_kind" if "source_kind" in columns else "null"
+            wx_owners = {}
+            if any(r[1]=="wechat_id" for r in conn.execute("pragma table_info(people)")):
+                for pid,wx in conn.execute("select id,wechat_id from people where wechat_id is not null"):
+                    if wx.strip():
+                        wx_owners.setdefault(wx.strip().casefold(),set()).add(id_to_canonical.get(pid))
+            for pid, nick, remark, wx, kind in conn.execute(
+                f"select person_id, nickname, remark, {account_column}, {kind_column} from contact_friend_cards"
             ):
                 aliases = {_norm_key(value) for value in (nick, remark) if value}
                 # Separate cards can share a display name even when neither has a people row.
@@ -173,6 +181,15 @@ def load_known_friends(db: Path | str) -> dict[str, str]:
                 if pid is not None and not target:
                     blocked_keys.update(aliases)
                     continue  # Never resurrect a hidden person through a card alias.
+                owners = wx_owners.get((wx or "").strip().casefold(),set())
+                if owners and (len(owners)!=1 or None in owners or (target and target not in owners)):
+                    blocked_keys.update(aliases)
+                    continue
+                if not target and owners:
+                    target = next(iter(owners))
+                if not target and kind == "wechat_friend_profile_auto":
+                    blocked_keys.update(aliases)
+                    continue
                 if not target:
                     cand = (remark or nick or "").strip()
                     if cand and direct.acceptable(cand) and cand not in hidden:

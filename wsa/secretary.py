@@ -26,7 +26,7 @@ def snapshot(db,now=None):
 def query(db,args,*,now=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by"},"resources":{"query"},
+    allowed={"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by"},"resources":{"query"},
              "matches":set(),"network":{"start","end"},"report":{"period","day"},"draft":{"name","scene","topic"},
              "brief":set(),"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
@@ -35,10 +35,42 @@ def query(db,args,*,now=None):
     if type(page) is not int or not 1<=page<=100000 or any(
             not isinstance(v,str) or not v.strip() or len(v)>120 for k,v in args.items() if k!="page"):
         raise ValueError("请核对页码和查询条件。")
+    if view=="identity":
+        from .identity_review import audit
+        return audit(db,args)
     if view in ("archive","archive_summary"):
         from .backfill import archive
         return archive(db,args)
+    def output(rows,**more):
+        return dict(view=view,page=page,total=len(rows),items=rows[(page-1)*20:page*20],more=len(rows)>page*20,**more)
     cards,history,events=snapshot(db,clock)
+    if view in ("profiles","profile_summary","availability"):
+        from . import profile_signals
+        items = profile_signals.inventory(cards)
+        kinds = ("offers","needs","interests","relationship","topics","changes")
+        if args.get("name"):
+            items = [item for item in items if item["name"] == args["name"]]
+        counts = {key:sum(bool(item["signals"].get(key)) for item in items) for key in kinds}
+        if view == "profile_summary":
+            return dict(view=view,contacts=len(cards),with_signals=len(items),counts=counts)
+        if view == "availability":
+            opps = opportunities.discover(cards,history)
+            pool = opportunities.resources(cards)
+            from .backfill import archive
+            archive_counts = archive(db,dict(view="archive_summary"))
+            return dict(view=view,profiles=len(items),resources=len(pool),opportunities=len(opps),
+                        review=archive_counts["review"], conflicts=archive_counts["conflict"],
+                        active=sum(o["active"] for o in opps),matches=len(opportunities.pairings(opps,pool)),
+                        network=len(insights.graph(cards)["edges"]))
+        section = args.get("section")
+        if section and section not in kinds:
+            raise ValueError("画像筛选条件无效。")
+        if section:
+            items = [dict(name=r["name"],signals={section:r["signals"][section]}) for r in items
+                     if r["signals"].get(section)]
+        items.sort(key=lambda r:(not bool(r["signals"].get("changes")),not bool(r["signals"].get("needs")),
+                                 not bool(r["signals"].get("offers")),r["name"]))
+        return output(items,counts=counts)
     if view=="summary":
         q=insights.quality(cards,clock.date())["coverage"]
         brief=query(db,{"view":"brief"},now=clock)
@@ -46,8 +78,6 @@ def query(db,args,*,now=None):
                     active_opportunities=brief["opportunities"],matches=brief["matches"],
                     pending_review=brief["pending_review"],
                     open_tasks=sum(t["status"]=="open" and not t.get("group_name") for c in cards for t in c["tasks"]))
-    def output(rows,**more):
-        return dict(view=view,page=page,total=len(rows),items=rows[(page-1)*20:page*20],more=len(rows)>page*20,**more)
     if view=="group_review":
         from .privacy import redact_text
         rows = [dict(name=c["name"], group_name=e["group_name"], evidence_id=e["evidence_id"],
@@ -76,6 +106,9 @@ def query(db,args,*,now=None):
         rows=result.pop("items")
         if "kind" in args:
             rows=[r for r in rows if r["kind"]==args["kind"]]
+        else:
+            rows=[r for r in rows if r["kind"]!="time" or not r.get("estimate")]
+            rows.sort(key=lambda r:{"identity":0,"noise":1,"duplicate":2,"task":3}.get(r["kind"],4))
         return output(rows,**result)
     if view=="history":
         from . import direct
@@ -115,7 +148,12 @@ def query(db,args,*,now=None):
         return output(filtered)
     pool=opportunities.resources(cards)
     if view=="resources":
-        return output(opportunities.match(pool,args["query"]) if args.get("query") else pool)
+        if not args.get("query"):
+            return output(pool)
+        from .profile_signals import related
+        matches = opportunities.match(pool,args["query"])
+        known = {row["name"] for row in matches}
+        return output(matches + [r for r in related(cards,args["query"]) if r["name"] not in known])
     if view=="report":
         day=date.fromisoformat(args["day"]) if args.get("day") else clock.date()
         if day>clock.date() or day.year<1901:
@@ -143,8 +181,6 @@ def query(db,args,*,now=None):
             break
     for r in digest["maintenance_picks"]:
         pick("维护",r["name"],r["reason"],draft=r["draft"])
-    for r in digest["maintenance_checks"]:
-        pick("核实日期",r["name"],r["reason"])
     return dict(view=view,generated_at=clock.isoformat(),actions=picks,opportunities=len(active),
                 matches=len(matches),pairing=matches[0] if matches else None,
                 pending_review=sum(t["status"]=="candidate" for c in cards for t in c["tasks"]),

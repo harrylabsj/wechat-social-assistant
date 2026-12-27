@@ -41,41 +41,8 @@ def _key(value):
 
 def identities(cards_meta, cards):
     """Only suggest links between visible contacts. Never merge by a fuzzy name."""
-    by_name = {}
-    for item in cards_meta:
-        k = _key(item["name"])
-        by_name[k] = item if k not in by_name else None
-    groups = defaultdict(list)
-    result = defaultdict(list)
-    for item in cards_meta:
-        if item.get("wechat_id"):
-            groups[_key(item["wechat_id"])].append(item)
-    def pair(a, b, reason):
-        if a is None or b is None or a is b:
-            return
-        if a.get("wechat_id") and b.get("wechat_id") and _key(a["wechat_id"]) != _key(b["wechat_id"]):
-            return
-        for x,y in ((a,b),(b,a)):
-            if not any(i["name"] == y["name"] for i in result[x["name"]]):
-                result[x["name"]].append(dict(name=y["name"], reason=reason))
-    for items in groups.values():
-        if len(items) == 2:
-            pair(*items, "微信号相同，需确认是否合并")
-    owners = defaultdict(set)
-    for fc in cards:
-        for k in ("nickname","remark"):
-            if fc.get(k):
-                owners[_key(fc[k])].add(fc.get("card_id") or fc.get("wechat_id"))
-    for fc in cards:
-        if any(len(owners[_key(fc.get(k))]) > 1 for k in ("nickname","remark")):
-            continue
-        a,b = (by_name.get(_key(fc.get(k))) for k in ("nickname","remark"))
-        if not a or not b or not fc.get("wechat_id"):
-            continue
-        if any(x.get("wechat_id") and _key(x["wechat_id"]) != _key(fc["wechat_id"]) for x in (a,b)):
-            continue
-        pair(a,b,"同一资料卡的昵称和备注，需确认是否同一人")
-    return result
+    from .identity_review import review
+    return review(cards_meta, cards, {})[0]
 
 
 def _incoming(events):
@@ -86,7 +53,7 @@ def _incoming(events):
 
 def dossier(card, events, cleared):
     """Derive current values and a compact, reversible change history from surviving evidence."""
-    from . import backfill
+    from . import backfill, profile_signals
     claims = defaultdict(list)
     event_map = {e["evidence_id"]:e for e in events if e.get("evidence_id")}
     sequence = {key:i for i,key in enumerate(event_map)}
@@ -103,6 +70,8 @@ def dossier(card, events, cleared):
             seq.append(item)
     if not card.get("identity_warning") and not card.get("alias_candidates"):
         private = _incoming(events)
+        for claim in profile_signals.career_updates(private):
+            record(*claim)
         for claim in backfill.claims(card,private):
             record(*claim)
         for e in private:
@@ -190,12 +159,17 @@ def card_changes(conn, card_id):
 def build(card, provider="rules"):
     if provider not in local_model.PROVIDERS:
         raise ValueError("仅支持 rules、apple 或 ollama。")
-    events = [] if card.get("identity_warning") else _incoming(card["timeline"])[-12:]
+    from . import profile_signals
+    blocked = bool(card.get("identity_warning") or card.get("alias_candidates"))
+    signals = profile_signals.derive(card)
+    events = [] if blocked else sorted(_incoming(card["timeline"]),key=profile_signals._order)[-12:]
     tasks = [t for t in card.get("tasks",[]) if t.get("status")=="open" and not t.get("group_name")
              and not t.get("historical_review")]
     # A later cancellation must supersede a model's choice of an older request.
     boundary = max((i for i,e in enumerate(events) if _STOP.search(e["summary"])),default=-1)
     active = events[boundary+1:]
+    active = [e for e in active if not profile_signals._REPORTED.search(e["summary"])
+              and not profile_signals._PAST.search(e["summary"])]
     selected,source,fallback = _select(active,provider)
     # Always retain the most recent incoming message even if the model selected older context.
     if active and active[-1] not in selected:
@@ -206,7 +180,7 @@ def build(card, provider="rules"):
     topics = {}
     for event in reversed(selected):
         for topic in _TOPICS:
-            if topic in event["summary"] and topic not in topics:
+            if not profile_signals._REPORTED.search(event["summary"]) and topic in event["summary"] and topic not in topics:
                 topics[topic] = dict(label=topic, **evidence(event))
     need = next((e for e in reversed(selected) if _NEED.search(e["summary"])),None)
     stage = None
@@ -220,7 +194,7 @@ def build(card, provider="rules"):
             stage = dict(label=label, **evidence(event))
             break
     next_step = None
-    if card.get("identity_warning") or card.get("outreach_paused"):
+    if blocked or card.get("outreach_paused"):
         next_step = None
     elif tasks:
         t = tasks[0]
@@ -244,11 +218,11 @@ def build(card, provider="rules"):
         summary.append(next_step["source"] + "：" + next_step["text"][:90])
     if card.get("outreach_paused"):
         summary.append("已暂停主动联系")
-    return dict(source=source, fallback=fallback, evidence_count=len(events),
+    return dict(source=source, fallback=fallback, evidence_count=len(events), signals=signals,
                 last_private_capture_at=latest.get("captured_at"), last_direction=latest.get("direction"),
                 card_changes=card.get("card_changes",[]),
                 summary="。".join(summary), outreach_paused=bool(card.get("outreach_paused")),
-                evidence_version=_ref([events,card.get("profile_candidates"),tasks,card.get("identity_warning"),
+                evidence_version=_ref([events,signals,card.get("profile_candidates"),tasks,card.get("identity_warning"),
                                        card.get("outreach_paused"),next_step,latest,card.get("card_changes"),
                                        {k:card.get(k) for k in (*LABELS,"category","priority","next_followup")}]),
                 last_incoming_at=events[-1].get("captured_at") if events else None,

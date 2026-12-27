@@ -8,9 +8,9 @@ import re
 import sqlite3
 import sys
 
-VERSION = "3.3.2"
+VERSION = "3.5.0"
 READ = {
-    "secretary", "preview_workspace",
+    "secretary", "preview_workspace", "preview_contact_link",
     "open_workbench",
     "query_crm", "get_contact_profile", "list_hidden_contacts", "list_contact_links", "list_crm_suggestions", "preview_crm_changes",
     "daily_followup_digest", "maintenance_due",
@@ -167,6 +167,8 @@ def handle(argv):
     if name=="get_reminder":
         # This operation returns a fixed sentence and does not read any database.
         return workbuddy.call(Path.home(),name,data)
+    if name == "link_contacts" and not data.get("preview_ref"):
+        raise ValueError("请先用 preview_contact_link 核对双方和影响范围。")
     if name in WRITE and data.get("confirmed") is not True:
         raise ValueError("本次写入尚未确认。")
     if name=="update_handoff" and data.get("action") not in {"return","accept","cancel"}:

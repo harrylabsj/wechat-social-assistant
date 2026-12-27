@@ -70,7 +70,8 @@
 | update_friend_card | update friend card | card_id、patch（可更新 name/nickname、remark、phone、relationship、tags、memo、permission、signature、source_info、region、ai_summary），必填 expected_updated_at（取 card.source.updated_at），可选 summary_source（workbuddy_ai/local_model/manual）、summary_basis（message_count、capture_ids、note）。必须先向用户回显修改字段前后值并取得明确同意后调用；写入 action=update 审计事件，照片 BLOB 不进入审计 JSON |
 | apply_crm_changes | apply reviewed crm changes | preview_ref、selected（选中的 item_id 列表）、request_id（助手生成的 1–128 位字母数字/._:-；同一次预览重试复用原值）。必须先向用户回显实名、前后差异、证据与原因，并取得针对该版本变更的明确同意后调用；返回 ok=false 且 code 为 STALE/PREVIEW_EXPIRED/NOT_VISIBLE/UNAVAILABLE/INVALID 时 written=0，需重新预览，禁止自动覆盖 |
 | set_contact_visibility | update contact visibility | name、visible（false 表示删除/后台标注不显示，true 表示恢复显示），可选 reason。隐藏仅标注不显示，不删除底层聊天记录或截图，隐藏后联系人及其待办不在工作台、检索与简报中展示 |
-| link_contacts | update contact links | action（link 合并或 unlink 撤销合并）、member_name（被合并别名）、primary_name（主显示名）。仅建立可撤销关联，不改写原始聊天记录 |
+| preview_contact_link | 预览 | action、primary_name 和 member_name 或 card_id |
+| link_contacts | update contact links | 原预览参数、preview_ref 和确认字段 |
 | update_commitment | update local commitment | task_id、revision、action 为 confirm、progress、postpone、complete、ignore 或 reopen。支持可选 progress_status（not_started、in_progress、waiting、blocked、done、cancelled）和 progress_note（进展备注，最多 500 字）。确认时 actor 必填 me 或 other，可修改 title、due；progress 可更新进展状态/备注/责任人/期限/标题（候选待办更新进展时自动转为进行中）；complete 完成进行中待办并同步 progress_status=done；延期需晚于原期限的 due |
 | review_draft | prepare workbuddy review | name、context_key、request_id，另可选 provider、tone。context_key 来自 prepare_followup。request_id 为助手生成的 8 至 80 位字母数字、短横线或下划线。重试及退回重写复用原值，replayed 时查询原稿 |
 | update_handoff | change relationship handoff | job_id、revision、action 仅 return、accept 或 cancel。accept 只存入人工草稿箱 |
@@ -217,3 +218,18 @@ bash scripts/run.sh watch_status
 - 用户指出好友群聊内容疑似图片小字或 OCR 乱码时，使用 secretary 的 group_review 视图。指定 name 返回该好友可见的群消息短摘、来源群、采集时间和证据引用。不指定姓名只报告数量。采集时间不代表发言时间。
 - 只在用户明确要求排除且已核对唯一记录时，用 preview_workspace 单独预览，items 中每项为 {"kind":"group_exclude","name":"联系人","evidence_id":"查询所得","value":true}。核对预览中的来源群和短摘，用户确认后再用 apply_workspace 提交相同项目和本次预览凭据。不得用图片中的字替换发言。该操作保留原始截图和记录，在工作台、检索和待办中过滤对应来源。
 - 恢复用 history 找回 group_exclude 批次，按 undo 流程预览、确认和撤销。不得借此排除私聊或隐藏整个联系人。
+
+## V3.4.0 身份核对
+
+- 问“有没有重名或改名的联系人”先用 secretary 的 {"view":"identity"} 返回匿名汇总。review 按候选对计数，conflict 按需核对的联系人计数，linked 按已关联别名计数。仅在用户要看明细时加 state=review、conflict、linked 或 independent，可指定 name 和 page。独立资料卡不等于重复联系人。
+- 姓名、历史昵称和备注只作线索。禁止猜测合并、将群聊同名者直接归属给私聊或用候选人材料生成对方画像。冲突先核对。两人同名时用用户提供的区分信息询问具体对象，不展示完整微信号、电话或内部引用。
+- 合并或撤销先调用 preview_contact_link，传 action=link 或 unlink、member_name（别名）、primary_name（保留的主显示名）。回显双方、方向、私聊采集数和相关资料卡数量，说明不改原始记录。unverified 表示未得到共同账号佐证，用户必须明确确认是同一人。
+- 关联独立资料卡或撤销本功能的手工关联，先通过 identity 的 independent 或 get_friend_card 核对准确的 card_id。用 preview_contact_link 传 action=bind_card 或 unbind_card、card_id、primary_name。核对昵称、备注及目标联系人。只修改资料卡关联，不改聊天记录和微信号。
+- 用户确认本次预览后才调用 link_contacts，原样带上预览参数、preview_ref、confirmed=true 和 confirmation_text="update contact links"。每个预览只能用一次。会话、证据或关系变化后须重新预览。之后回读 identity 汇总并核实结果。工作台保持只读。
+
+## V3.5.0 动态人脉画像
+
+- 工作台优先展示通讯录、今日行动、商业机会、人脉洞察和经营分析。没有内容的入口会隐藏。资料完善、身份核对在通讯录，草稿从联系人或行动进入，所有维护在对话里预览并确认。
+- 匿名查询用 secretary 的 {"view":"profile_summary"} 和 {"view":"availability"}。with_signals 是有人脉线索的去重人数。counts 按维度分别计人，同一人可出现在多个维度，不要相加。
+- 查询画像线索使用 secretary 的 {"view":"profiles"}，可按 name 或 section 筛选，page 从 1 开始。offers 为能力自述，needs 为本人需求，interests 为本人关注，relationship 为关系自述，topics 仅表示聊过，changes 为资料变化待核实。只概括有依据的项目。具体档案用 get_contact_profile 并传 portrait=true，查看证据和已有档案。资料候选需要通过 preview_crm_changes 核对后确认，不能自动写回。
+- 找人用 resources 和 query。level 为 topics、interests、needs 时不能说对方能提供资源。问题没有明确结果时只说明缺哪项依据，不要堆空栏目。弱商机不作为行动建议，严禁自动发消息。

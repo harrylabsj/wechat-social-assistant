@@ -209,13 +209,9 @@ def resources(cards):
         if c.get("tag_list"):
             fields["tags"]="、".join(c["tag_list"])
         confirmed=" ".join(fields.values())
-        clues={}
-        for e in incoming(c):
-            text=e["summary"]
-            if STOP.search(text) or not SUPPLY.search(text) or re.search(r"需要|想找|想采购|打算买|有没有|能否|计划|[?？]",text):
-                continue
-            for topic in topics(text):
-                clues[topic]=proof(e)
+        from .profile_signals import derive
+        signals = derive(c)
+        clues = {row["label"]: row for row in signals.get("offers", [])}
         tags=sorted(set(topics(confirmed))|set(clues))
         if fields or tags:
             rows.append(dict(name=c["name"],fields=fields,topics=tags,clues=clues,

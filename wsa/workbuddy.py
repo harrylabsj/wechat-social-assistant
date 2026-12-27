@@ -14,7 +14,7 @@ from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
 OPERATIONS = (*SHARED, "secretary", "preview_workspace", "apply_workspace", "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
-             "set_contact_visibility", "list_hidden_contacts", "link_contacts", "list_contact_links",
+             "set_contact_visibility", "list_hidden_contacts", "preview_contact_link", "link_contacts", "list_contact_links",
              "daily_followup_digest", "maintenance_due",
              "list_crm_suggestions", "preview_crm_changes", "apply_crm_changes", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
               "get_reminder", "list_drafts", "update_draft", "review_draft", "retention_preview",
@@ -298,6 +298,9 @@ def _dispatch(db, operation, args):
     elif operation in ("daily_followup_digest", "maintenance_due"):
         from . import maintenance
         result = maintenance.daily_followup_digest(db, data) if operation == "daily_followup_digest" else maintenance.maintenance_due(db, data)
+    elif operation=="preview_contact_link":
+        from . import identity
+        result = identity.preview_contact_link(db, data)
     elif operation in ("link_contacts", "list_contact_links"):
         from . import identity
         result = identity.link_contacts(db, data) if operation == "link_contacts" else identity.list_contact_links(db, data)

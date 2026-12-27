@@ -594,13 +594,27 @@ def _tables_exist(conn) -> bool:
     return bool(row)
 
 
+def _confirmed_owner(conn, pid):
+    if not conn.execute("select 1 from sqlite_master where name='contact_link_confirmations'").fetchone():
+        return pid
+    row = conn.execute("""select l.primary_id from contact_links l join contact_link_confirmations c
+                         on l.member_id=c.member_id and l.primary_id=c.primary_id
+                         where l.member_id=?""", (pid,)).fetchone()
+    return row[0] if row else pid
+
+
 def _link_person_id(conn, parsed, *, automatic=False) -> int | None:
     wx = parsed.get("wechat_id")
     has_wx = any(r[1] == "wechat_id" for r in conn.execute("pragma table_info(people)"))
     if wx and has_wx:
-        matches = conn.execute("select id from people where wechat_id=?", (wx,)).fetchall()
+        matches = conn.execute("select id from people where lower(trim(wechat_id))=lower(trim(?))", (wx,)).fetchall()
         if matches:
-            return int(matches[0][0]) if len(matches) == 1 else None
+            owners = {_confirmed_owner(conn, int(row[0])) for row in matches}
+            if len(owners) == 1:
+                return next(iter(owners))
+            if automatic:
+                raise CardConflict("微信号对应多位联系人，请人工核实。")
+            return None
     if automatic:
         return None
     names = {n for n in (parsed.get("nickname"), parsed.get("remark")) if n}
@@ -802,8 +816,12 @@ def _card_row(conn, parsed):
     wx = parsed.get("wechat_id")
     key = "wx:" + wx if wx else "nick:" + parsed["nickname"]
     row = conn.execute("select * from contact_friend_cards where dedupe_key=?", (key,)).fetchone()
-    if row is None and wx:
-        row = conn.execute("select * from contact_friend_cards where wechat_id=?", (wx,)).fetchone()
+    if wx:
+        exact = conn.execute("select * from contact_friend_cards where lower(trim(wechat_id))=lower(trim(?))", (wx,)).fetchall()
+        if len(exact) > 1:
+            raise CardConflict("多个资料卡使用同一微信号，请人工核实。")
+        if exact:
+            row = exact[0]
     return _row_dict(row) if row is not None else None
 
 
@@ -883,12 +901,12 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             if expected_digest is not None and expected_digest != _review_digest(dbp, parsed, image_sha, row_d, person_id):
                 raise ValueError("截图、识别结果或联系人已变化，请重新预览。")
             if row_d and row_d.get("person_id") is not None:
-                if person_id and person_id != row_d["person_id"]:
+                if person_id and _confirmed_owner(conn, person_id) != _confirmed_owner(conn, row_d["person_id"]):
                     raise CardConflict("资料卡关联人冲突，请人工核对。")
                 person_id = row_d["person_id"]
                 if any(r[1] == "wechat_id" for r in conn.execute("pragma table_info(people)")):
                     linked = conn.execute("select wechat_id from people where id=?", (person_id,)).fetchone()
-                    if linked and linked[0] and linked[0] != snap.get("wechat_id"):
+                    if linked and linked[0] and linked[0].strip().casefold() != (snap.get("wechat_id") or "").strip().casefold():
                         raise CardConflict("联系人微信号冲突，请人工核对。")
             if automatic and not still_allowed():
                 conn.rollback()
@@ -904,7 +922,7 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             ).fetchone():
                 conn.rollback()
                 return {"conflict": True}
-            if row_d and (row_d.get("wechat_id") or "") != (snap.get("wechat_id") or ""):
+            if row_d and (row_d.get("wechat_id") or "").strip().casefold() != (snap.get("wechat_id") or "").strip().casefold():
                 raise CardConflict("资料卡微信号冲突，请人工核对。")
 
             tags_json = json.dumps(snap["tags"], ensure_ascii=False)
@@ -1000,7 +1018,8 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             set_keys = [k for k in mapping if k != "updated_at"] + ["updated_at"]
             conn.execute("update contact_friend_cards set " + ",".join(f"{k}=?" for k in set_keys) + " where card_id=?",
                          [mapping[k] for k in set_keys[:-1]] + [stamp, card_id])
-            _sync_person_wechat_id(conn, mapping["person_id"], mapping["wechat_id"])
+            if not automatic:
+                _sync_person_wechat_id(conn, mapping["person_id"], mapping["wechat_id"])
 
             if changed:
                 conn.execute("""insert into contact_friend_card_events
@@ -1262,7 +1281,7 @@ def match_friend_cards_to_contacts(cards: list[dict], contacts_info: list[dict])
         wx = (c.get("wechat_id") or "").strip().casefold()
         for info in contacts_info or ():
             gname = info.get("name")
-            if not gname:
+            if not gname or info.get("id_conflict"):
                 continue
             other = (info.get("wechat_id") or "").strip().casefold()
             if pid is None and (c.get("source") or {}).get("kind") == "wechat_friend_profile_auto" and not (wx and wx == other):
@@ -1275,6 +1294,7 @@ def match_friend_cards_to_contacts(cards: list[dict], contacts_info: list[dict])
                 ok = (pid in info.get("person_ids", set())) or (pid in info.get("resolved_person_ids", set()))
             else:
                 cal = {str(x).strip() for x in (info.get("remark") or "", gname) if str(x or "").strip()}
+                cal.update(info.get("source_chats", ()))
                 ok = bool((wx and wx == other) or (aliases and (cal & aliases)))
             if ok:
                 card_to_contacts.setdefault(cid, set()).add(gname)

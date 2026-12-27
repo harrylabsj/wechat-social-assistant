@@ -232,13 +232,14 @@ def _conversation(conn, groups):
 
 
 def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
-    from . import care
+    from . import care, identity_review
     if maintenance_at is not None:
         preferences = care.preferences(conn, maintenance_at)
     metadata = _crm_enrichment_map(conn)
     groups_all = defaultdict(list)
+    hidden = crm.hidden_names(conn)
     for row in _eligible(conn, path):
-        if crm.is_hidden(metadata.get(row["display_name"])):
+        if row["title"] in hidden or row["owner"] in hidden or row["display_name"] in hidden:
             continue
         groups_all[row["display_name"]].append(row)
     confirmed_links = set()
@@ -263,16 +264,17 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
     cards_meta = []
     for name, rows in groups_all.items():
         fields = metadata.get(name, {})
-        wid = fields.get("wechat_id") or next((people_wechat_ids[r["person_id"]] for r in rows
-                                               if r["person_id"] in people_wechat_ids), "")
-        cards_meta.append(dict(name=name, wechat_id=wid, remark=fields.get("remark") or "",
+        labels = {r["title"] for r in rows} | {name}
+        identifiers = {identity_review.key(x) for x in (
+            *(metadata.get(label, {}).get("wechat_id") for label in labels),
+            *(people_wechat_ids.get(r["person_id"]) for r in rows)
+        ) if identity_review.key(x)}
+        cards_meta.append(dict(name=name, wechat_id=next(iter(identifiers)) if len(identifiers)==1 else "",
+                              id_conflict=len(identifiers)>1, source_chats=labels, remark=fields.get("remark") or "",
                               person_ids={r["person_id"] for r in rows},
-                              resolved_person_ids={(r["resolved_person_id"] if "resolved_person_id" in r.keys() else r["person_id"]) for r in rows}))
-    aliases = portrait.identities(cards_meta, friend_cards_all)
-    id_counts=defaultdict(int)
-    for item in cards_meta:
-        if item["wechat_id"]:
-            id_counts[item["wechat_id"].strip().casefold()]+=1
+                              resolved_person_ids={r["resolved_person_id"] for r in rows}))
+    aliases, warnings = identity_review.review(cards_meta, friend_cards_all,
+                                               identity_review.history_names(conn, friend_cards_all))
     card_to_contact = _fc.match_friend_cards_to_contacts(friend_cards_all, cards_meta)
     card_pub_by_id = {c["card_id"]: c for c in friend_cards_all}
     contact_card_map = {}
@@ -320,7 +322,11 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
             ("link_member_id" in r.keys()) and r["link_member_id"] is not None
             and (r["link_member_id"], r["link_primary_id"]) not in confirmed_links
             for r in rows)
-        identity_warn = bool(len(person_ids) > 1 or unconfirmed_link)
+        warning = warnings.get(name, "")
+        if unconfirmed_link:
+            warning = "原有关联未经确认，请核对"
+        if len(person_ids)>1:
+            warning = "同名显示名对应多个联系人记录，请核对"
         linked_tasks = by_name[name]
         tag_list = crm.tags(fields.get("tags",""))
         _fc_match = contact_card_map.get(name)
@@ -328,8 +334,10 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
         identifiers = {str(v).strip().casefold() for v in
                        [fields.get("wechat_id"), (_fc_match or {}).get("wechat_id"),
                         *(people_wechat_ids.get(r["person_id"]) for r in rows)] if v}
-        if len(identifiers) > 1 or any(id_counts[k]>2 for k in identifiers):
-            identity_warn = True
+        if len(identifiers) > 1:
+            warning = "同一档案有多个微信号，请核对"
+        identity_warn = bool(warning)
+        if identity_warn:
             _fc_match = None
         resolved_wechat_id = (fields.get("wechat_id") or "").strip() or db_wechat_id or ((_fc_match.get("wechat_id") or "") if _fc_match else "")
         field_values = {field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}
@@ -342,7 +350,7 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
                           candidate_count=sum(t["status"]=="candidate" for t in linked_tasks),
                           contact_status="manual_entry" if manual else "direct_evidence",
                           interaction_known=last is not None,
-                          identity_warning="同名显示名对应多个联系人记录，请核对" if identity_warn else "",
+                          identity_warning=warning,
                           kind_label="手动录入" if manual else ("群聊好友识别" if all_group else "私聊识别"),
                           last_seen_at=rows[0]["captured_at"], last_interaction_at=last.isoformat() if last else None,
                           interaction_count=len(ids), summary=preview, timeline=timeline, message_count=total,
