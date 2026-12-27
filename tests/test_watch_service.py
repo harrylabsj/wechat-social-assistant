@@ -208,7 +208,34 @@ class ServiceTests(unittest.TestCase):
             self.assertIsNone(conn.execute("select image_path from captures").fetchone()[0])
             self.assertIsNone(conn.execute("select last_interaction_at from people").fetchone()[0])
         self.assertFalse((self.db.parent / "captures").exists())
-        self.assertEqual(service.status(self.db)["today"], {"fragments": 1, "conversations": 1})
+        status = service.status(self.db)
+        self.assertEqual(status["today"]["conversations"], 1)
+        self.assertEqual(status["today"]["fragments"], 1)
+        self.assertEqual((status["saved_frames"], status["inserted"], status["ocr_pending"]), (0,1,0))
+
+    def test_stopped_daily_receipts_and_session_counters(self):
+        from datetime import timedelta
+        from wsa import frame_archive, store
+        self.db.parent.mkdir()
+        store.init_db(self.db, upgrade=True)
+        frame = self.root/"sample.png"
+        frame.write_bytes(b"fixture")
+        now = datetime.now().astimezone()
+        frame_archive.save(self.db,frame,now-timedelta(days=1))
+        frame_archive.save(self.db,frame,now)
+        before = self.db.read_bytes()
+        status = service.status(self.db)
+        self.assertEqual(status["counter_scope"], "today")
+        self.assertEqual(status["diagnosis"]["code"], "stopped")
+        self.assertTrue(status["diagnosis"]["summary"])
+        self.assertEqual((status["saved_frames"],status["inserted"],status["ocr_pending"]),(1,0,0))
+        with patch.object(service,"_live",return_value=dict(session="demo",saved_frames=0,inserted=0,ocr_pending=2)):
+            live = service.status(self.db)
+        self.assertEqual(live["counter_scope"], "session")
+        self.assertEqual((live["saved_frames"],live["today"]["saved_frames"],live["today"]["ocr_pending"]),(0,1,2))
+        self.assertEqual(before,self.db.read_bytes())
+        with patch.object(frame_archive,"_open",side_effect=OSError):
+            self.assertIsNone(service.status(self.db)["today"]["saved_frames"])
 
     def test_transient_filter_retries_but_group_caches(self):
         ocr = self.simulate_frame()

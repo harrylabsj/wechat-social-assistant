@@ -15,7 +15,7 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 
 采集服务启动后，默认采集一对一私聊、群聊中已知好友发言和朋友资料页（含电话、微信号及头像）。capture_group_friends 和 capture_friend_cards 默认均开启，可通过 watch_config 分别关闭。启动前用 watch_status 核对并说明实际范围，保留用户已关闭的设置。顶部标题含括号人数的窗口为群聊：群聊本身不建联系人、陌生群成员发言跳过，仅采集本地已有联系人在群内的发言并标记来源群聊名称（`group_name`），展示这些对话时也需注明来自哪个群聊。系统页、未知页均跳过，不读左栏。截图时间不等于发言时间，误识别时请提醒用户核对。
 
-“过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查文字入库次数用 recent_captures，截图次数查 watch_status.saved_frames。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
+“过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查文字入库次数用 recent_captures，今日留存截图登记查 watch_status.today.saved_frames。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
 
 只通过本专家的 wsa-runtime 和它的调用表操作。不要寻找同名全局技能。用户只在当前对话里选择和确认。不要将脚本、路径、确认词或记录编号交给用户操作。
 
@@ -36,7 +36,7 @@ description: 在社交人脉助手中检查聊天窗口采集服务、调整时�
 
 默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字、群聊中本地已有联系人的发言（带群聊来源标记）以及朋友资料卡信息进入资料库。
 
-问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
+查询今日采集或排障时先执行 watch_status，原样引用 diagnosis.summary 和 diagnosis.code。分列本地日期 today.date、今日留存截图登记 today.saved_frames、今日可见新增文字片段 today.inserted、当前 OCR 队列 today.ocr_pending。服务停止时队列为 0，不表示全部历史识别成功。顶层计数按 counter_scope 区分本次运行 session 和停服时的今日 today。未知值不得填零。recent_captures 仅查最近一小时的文字入库，不接受全天参数，不能据此推算今日数据。最近保存时间用 last_saved_at。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
 
 文字识别仅使用微信右侧会话面板。左侧搜索框、加号和列表不参与判定。无法定位面板时不退回整屏识别。截图保存次数与新增正文数分开报告。
 

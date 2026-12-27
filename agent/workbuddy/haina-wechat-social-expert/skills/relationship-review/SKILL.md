@@ -9,7 +9,9 @@ description: 在当前 WorkBuddy 对话中查询今日优先事项、私聊原�
 
 采集服务启动后，默认采集一对一私聊、群聊中已知好友发言和朋友资料页（含电话、微信号及头像）。capture_group_friends 和 capture_friend_cards 默认均开启，可通过 watch_config 分别关闭。启动前用 watch_status 核对并说明实际范围，保留用户已关闭的设置。群聊本身不建联系人、陌生群成员发言跳过，仅采集本地已有联系人在群内的发言并标记来源群聊名称（`group_name`），展示或分析这些对话时也需注明来自哪个群聊。系统页、未知页均跳过，不读左栏。截图时间不等于发言时间，误识别时请提醒用户核对。
 
-“过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。查截图入库次数才用 recent_captures。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
+查询今日采集或排障时先执行 watch_status，原样引用 diagnosis.summary 和 diagnosis.code。分列本地日期 today.date、今日留存截图登记 today.saved_frames、今日可见新增文字片段 today.inserted、当前 OCR 队列 today.ocr_pending。服务停止时队列为 0，不表示全部历史识别成功。顶层计数按 counter_scope 区分本次运行 session 和停服时的今日 today。未知值不得填零。recent_captures 仅查最近一小时的文字入库，不接受全天参数，不能据此推算今日数据。
+
+“过去一小时私聊有哪些消息”调用 recent_messages，按采集时间查看去重后的可辨识文字气泡。最近一小时文字入库用 recent_captures。只问数量用 summary_only=true。search_messages 同时检索有明确时间的记录和还原结果。direction 为 incoming 时推测对方发送，outgoing 时推测本人发送，未知不要猜测。time_anchor 是附近的界面分隔时间，含推断，不可替代 message_at，不据此自动指派责任人、计算期限或写入记忆。
 
 按 wsa-runtime 的调用表执行。定时触发只提醒时，使用 get_reminder 或固定通用提示，不查询私人数据。定时任务由 WorkBuddy 管理，调整前先查重，不能同时创建本机第二个提醒。没有调度回执时不说已设置。
 

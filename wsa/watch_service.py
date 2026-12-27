@@ -5,7 +5,7 @@ from contextlib import closing, contextmanager
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 import os
@@ -353,7 +353,24 @@ def login_db():
     return Path(job["ProgramArguments"][5]) if job else None
 
 
-def _today(db):
+def _daily_status(db, info):
+    """Read local-day receipts and visible inserts across process restarts."""
+    start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1)
+    frames = 0
+    try:
+        if frame_archive.receipts(db).exists():
+            with closing(frame_archive._open(db, False)) as ledger:
+                frames = ledger.execute("select count(*) from frames where saved>=? and saved<?",
+                                        (start.timestamp(), end.timestamp())).fetchone()[0]
+    except (OSError, ValueError, sqlite3.Error):
+        frames = None
+    today = _today(db, start, end) or {"fragments": None, "conversations": None}
+    return dict(today, date=start.date().isoformat(), saved_frames=frames,
+                inserted=today["fragments"], ocr_pending=info.get("ocr_pending") if info else 0)
+
+
+def _today(db, start, end):
     # Count saved service fragments and distinct conversation labels only.
     # Do not create, migrate or return chat records for a status check.
     if not db.is_file():
@@ -365,8 +382,8 @@ def _today(db):
             row = conn.execute("""
                 select count(*), count(distinct person_id) from captures
                 where source in ('workbuddy-watch','verified:workbuddy-watch')
-                  and captured_at like ?
-            """, (datetime.now().strftime("%Y-%m-%d") + "%",)).fetchone()
+                  and julianday(captured_at)>=julianday(?) and julianday(captured_at)<julianday(?)
+            """, (start.astimezone().isoformat(), end.astimezone().isoformat())).fetchone()
             return {"fragments": row[0], "conversations": row[1]}
     except sqlite3.Error:
         return None
@@ -443,7 +460,10 @@ def status(db):
         state = "stopping"
     until = policy.get("pause_until")
     supported = sys.platform in ("darwin", "win32")
+    today = _daily_status(db, info)
     return {"state": state, "diagnosis": _diagnosis(state, info),
+            "counter_scope": "session" if info else "today",
+            **{k: (info.get(k) if info else today[k]) for k in ("saved_frames", "inserted", "ocr_pending")},
             "capture_quality": {
                 "ocr_skipped": info.get("ocr_skipped", 0),
                 "empty_streak": info.get("empty_streak", 0),
@@ -454,7 +474,7 @@ def status(db):
             "capture_supported": supported, "policy_supported": True,
             "policy_only": not supported, "last_capture": info.get("last_capture"),
             "last_result": info.get("last_result"), "last_stored_at": _last_record(db),
-            "database": str(db), "today": _today(db),
+            "database": str(db), "today": today,
             "scope": "foreground_wechat_window",
             "group_friends_enabled": bool(policy["capture_group_friends"]),
             "scope_summary": ("一对一私聊"
@@ -465,8 +485,8 @@ def status(db):
             "paused": phase == "paused",
             "resume_at": datetime.fromtimestamp(until).astimezone().isoformat() if until else None,
             **{k: policy[k] for k in OPTIONS},
-            **{k: info[k] for k in ("pid", "started", "inserted", "duplicates", "unchanged", "filtered",
-                                     "saved_frames", "last_saved_at", "ocr_pending",
+            **{k: info[k] for k in ("pid", "started", "duplicates", "unchanged", "filtered",
+                                     "last_saved_at",
                                      "errors", "consecutive_errors", "last_error_stage", "last_error_reason",
                                      "last_error_at", "recovered_at", "backoff_until",
                                      "last_filter_reason", "last_filter_at", "skip_reasons") if k in info}}

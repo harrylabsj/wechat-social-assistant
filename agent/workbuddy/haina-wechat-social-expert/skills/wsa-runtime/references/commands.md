@@ -93,7 +93,7 @@ bash scripts/run.sh watch_status
 
 默认不保存完整窗口。仅用户明确同意完整微信窗口（含群聊、登录页、侧栏、草稿）落盘后，才能在 watch_config 同时设置 keep_images=true 和 save_full_window=true，沿用用户选定的间隔和保留期。save_full_window=false 恢复私聊裁剪模式（仅通过标题检查的窗口留图，每次均保存，正文识别失败仍保留），keep_images=false 关闭所有留图。存档在本机，勿打开或上传存档中的群聊。只有成功识别的一对一私聊文字、群聊中本地已有联系人的发言（带群聊来源标记）以及朋友资料卡信息进入资料库。
 
-问“有几张截图”时回读 watch_status，报告本次服务截图保存次数 saved_frames、最近保存时间 last_saved_at、待处理数 ocr_pending。inserted 为文字新增条数，filtered 为跳过正文识别或入库的次数。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
+查询今日采集或排障时先执行 watch_status，原样引用 diagnosis.summary 和 diagnosis.code。分列本地日期 today.date、今日留存截图登记 today.saved_frames、今日可见新增文字片段 today.inserted、当前 OCR 队列 today.ocr_pending。服务停止时队列为 0，不表示全部历史识别成功。顶层计数按 counter_scope 区分本次运行 session 和停服时的今日 today。未知值不得填零。recent_captures 仅查最近一小时的文字入库，不接受全天参数，不能据此推算今日数据。最近保存时间用 last_saved_at。存档模式下即使 OCR 跳过、失败或重复也保留截图。retention_preview 包括独立存档和旧版已登记图片。
 
 ## CRM 调用
 
