@@ -203,6 +203,20 @@ def _looks_like_sender_label(row: OCRObservation, known_friends: dict[str, str],
     return known_friends.get(key)
 
 
+def body_rejection(row):
+    """An OCR line can be inside a picture, even when it follows a real sender."""
+    if not row.bbox or not row.text.strip():
+        return "missing_geometry"
+    text = normalized(row.text)
+    if row.role in ("AXImage", "image") or row.source in ("image", "vision-image"):
+        return "image"
+    if row.bbox_height < .009 or (len(text) >= 12 and row.bbox_width / len(text) < .0045):
+        return "image_detail"
+    if row.confidence is not None and row.confidence < .45:
+        return "low_confidence"
+    return None
+
+
 def extract_group_friend_messages(
     observations: list[OCRObservation] | tuple[OCRObservation, ...],
     group_name: str,
@@ -300,7 +314,7 @@ def extract_group_friend_messages(
             # A name inside a body is not a sender. Require a smaller label
             # immediately above the first body row.
             following = rows[idx_r + 1] if idx_r + 1 < len(rows) else None
-            if (not following or r.bbox_height >= following.bbox_height * .95
+            if (not following or body_rejection(following) or r.bbox_height >= following.bbox_height * .95
                     or abs(r.bbox_x-following.bbox_x) > .08
                     or not reliable_label(r, following, matched_friend)
                     or not -.005 <= r.bbox_y - following.bbox_y - following.bbox_height <= .032):
@@ -320,6 +334,9 @@ def extract_group_friend_messages(
         # 2) Even with tight spacing, a short, punctuation-free, smaller/label-like left line
         #    followed immediately by another left body line is treated as an unknown member label.
         if active_friend is not None:
+            if body_rejection(r):
+                flush()
+                continue
             gap = (last_y - (r.bbox_y + r.bbox_height)) if last_y is not None else 0.0
             prev_row = active_rows[-1] if active_rows else None
             if prev_row is None:
@@ -421,6 +438,9 @@ def ingest_group_friend_messages(
 
     occurrences = {}
     for msg in messages:
+        # Recheck callers that pass OCR observations directly into the importer.
+        if any(body_rejection(row) for row in msg.observations):
+            continue
         key = (msg.group_name, msg.person_name, msg.time_anchor_raw, normalized(msg.body))
         occurrences[key] = occurrences.get(key, 0) + 1
         msg = replace(msg, occurrence=occurrences[key])

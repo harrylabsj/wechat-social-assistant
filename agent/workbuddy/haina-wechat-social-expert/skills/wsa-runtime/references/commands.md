@@ -205,3 +205,15 @@ bash scripts/run.sh watch_status
 
 ### 截图时间估算
 优先使用已核实的消息时间、明确发言日期和微信日期标记。实时采集缺少日期且无旧记录冲突时，用截图时间戳推算至小时。date_source 为 screenshot_clock 表示微信时分搭配截图日期，screenshot 表示仅用截图小时。显示 estimated_date、estimated_hour，标为估算，原始 captured_at 保留。跨午夜两小时内能明确匹配前晚的时分按前日估算；无法判定就保留未知。手动导入和回看旧记录不按今天补日期。coverage.screenshot_estimated 是估算总数的子集，dated_percent 表示含估算的日期覆盖率，不能称为准确率。不得用截图推算时间确认承诺截止日。
+
+## 独立核验发言日期
+
+- 匿名汇总用 secretary 的 {"view":"time_check"}，需要抽查时加 "state":"blind"。可使用 since 和 until 按采集日期筛选，格式 YYYY-MM-DD，包含首尾两天。盲核名单限可见、身份明确、未确认且有日期估算的私聊来信文本，按来源轮流抽取。只向用户展示待核对消息，不能提示答案。
+- 参考日期由用户对照原记录提供。preview_workspace 接收独立批次的 time_check 项，每项提供 name、evidence_id 和 value。经用户确认后用 apply_workspace 提交同一批次。核验仅用于统计，不改发言日期。也不自动核验其他相似消息。
+- 复查差异使用 state=disagreements。总结时分别报告各版本样本量与一致率。不能由日期覆盖率推断准确率，也不把用户纠错记录作为独立盲核样本。
+
+## 群聊误识别复核
+
+- 用户指出好友群聊内容疑似图片小字或 OCR 乱码时，使用 secretary 的 group_review 视图。指定 name 返回该好友可见的群消息短摘、来源群、采集时间和证据引用。不指定姓名只报告数量。采集时间不代表发言时间。
+- 只在用户明确要求排除且已核对唯一记录时，用 preview_workspace 单独预览，items 中每项为 {"kind":"group_exclude","name":"联系人","evidence_id":"查询所得","value":true}。核对预览中的来源群和短摘，用户确认后再用 apply_workspace 提交相同项目和本次预览凭据。不得用图片中的字替换发言。该操作保留原始截图和记录，在工作台、检索和待办中过滤对应来源。
+- 恢复用 history 找回 group_exclude 批次，按 undo 流程预览、确认和撤销。不得借此排除私聊或隐藏整个联系人。

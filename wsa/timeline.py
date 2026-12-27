@@ -26,9 +26,9 @@ def normalized(text):
 _DAY = (r"(?P<relative>今天|昨天|前天|(?:星期|周)[一二三四五六日天])|"
         r"(?:(?P<year>\d{4})[年./-])?(?P<month>\d{1,2})[月./-](?P<day>\d{1,2})日?(?:(?:星期|周)[一二三四五六日天])?")
 _CLOCK = r"(?P<period>上午|下午|晚上|中午|凌晨)?(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?"
-# Standalone date labels require a full year or a Chinese month/day marker.
+# Accept standalone relative labels and unambiguous calendar formats.
 CLOCK = re.compile(r"(?:(?:" + _DAY + r")?" + _CLOCK + r")|"
-                   r"(?P<day_only>(?:今天|昨天|前天|(?:星期|周)[一二三四五六日天]|\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?|\d{1,2}月\d{1,2}日))")
+                   r"(?P<day_only>(?:今天|昨天|前天|(?:星期|周)[一二三四五六日天]|\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?|\d{1,2}月\d{1,2}日)(?:(?:星期|周)[一二三四五六日天])?)")
 
 
 def separator(text, at):
@@ -50,12 +50,11 @@ def separator(text, at):
     try:
         t = at.replace(hour=hour, minute=minute, second=second, microsecond=0)
         if m["month"]:
-            t = t.replace(year=int(m["year"] or at.year), month=int(m["month"]), day=int(m["day"]))
-            if not m["year"] and t > at:
-                if t.date() == at.date():
-                    # A slightly future clock on the same calendar day is not last year.
-                    return None
-                t = t.replace(year=t.year - 1)
+            month, day = int(m["month"]), int(m["day"])
+            # Choose the candidate year before validating February 29. Never
+            # search older years merely to make a conflicting weekday fit.
+            year = int(m["year"]) if m["year"] else at.year - int((month,day) > (at.month,at.day))
+            t = t.replace(year=year, month=month, day=day)
             weekday = re.search(r"(?:星期|周)([一二三四五六日天])",normalized(text))
             if weekday and t.weekday() != "一二三四五六日".index(weekday[1].replace("天","日")):
                 return None
@@ -367,6 +366,16 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
     if cur:
         tiny_runs.append(cur)
     for run in tiny_runs:
+        # A single dense caption can occupy a whole image. Keep its media
+        # marker out of the text path, including pixel-based reconstruction.
+        if len(run) < 3 and any(len(normalized(r.text)) >= 12 and
+                                (r.bbox_height < .009 or (r.confidence is not None and r.confidence < .45))
+                                for _,r in run):
+            first = run[0][0]
+            slots = tuple(i for i,_ in run)
+            img_consumed.update(slots)
+            img_first[first] = Bubble("[图片]", side_of(run[0][1].bbox_x, run[0][1].bbox_width),
+                                      "", None, slots, None, "image")
         if len(run) >= 3 and not (set(j for j, _ in run) & img_consumed):
             first = max((j for j, _ in run), key=lambda j: layout.body[j].bbox_y)
             side = side_of(layout.body[first].bbox_x, layout.body[first].bbox_width)
@@ -398,7 +407,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
     if bboxes:
         # Pixel-segmented bubble boxes: exact bubble region and color-based direction.
         text_rows = [(i, r) for i, r in all_rows
-                     if i not in file_first and i not in img_first
+                     if i not in file_first and i not in img_consumed
                      and not _clock_row(r, geom, bboxes)
                      and not CHROME_OCR.fullmatch(r.text.strip())
                      and r.bbox_height >= .012 and r.bbox_width >= .015]

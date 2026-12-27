@@ -132,3 +132,16 @@ capture_friend_cards 开启时（默认开启），自动识别右侧资料区�
 - 按需传 state 为 unknown、estimated、sample 或 verified，每页 20 条，page 从 1 开始。sample 按来源轮流抽取，支持 name 或 source 筛选。不要默认披露姓名或原文。date_bounds.latest 只表示日期上限，segment_clock 是混合历史末段的低置信度估算，first_seen 是连续画面观测区间。不得用于确认逾期或推断真实发送时刻。
 - 用户提供日期并核实联系人和消息后，对 reviewable 为真的项目逐条使用 preview_workspace，items 中每项形如 {"kind":"time","name":"联系人","evidence_id":"来自查询","value":"YYYY-MM-DD"}。先预览再经用户确认 apply_workspace，保留批次供 undo。不能用系统推算结果自行确认，也不能依截图覆盖已确认日期。
 - 排查漏采时看 watch_status 的 capture_quality。ocr_skipped 是未识别帧数，empty_streak 是连续空读次数，不能将它们当作丢失的消息数量。工作台只读。
+
+## V3.3.1 独立日期核验
+
+- 询问独立核验结果时用 secretary 的 {"view":"time_check"}。按 versions 下的算法版本分别报告样本数、一致率和小时样本数。没有对照就说明暂不可评估。time_audit 仍用于覆盖率和已更正消息的回算，两种样本不要混算。
+- 用户明确要求抽查时使用 {"view":"time_check","state":"blind"}，可按 name 和 page 筛选。每页最多 20 条。只展示用户要核对的消息短摘，不能提示推算日期或替用户猜答案。请用户对照原始记录提供日期，不能确定就跳过。确认一批后从第一页重新读取剩余样本。
+- 用户给出独立参考日期后，单独预览 preview_workspace，items 中每项为 {"kind":"time_check","name":"联系人","evidence_id":"来自盲核列表","value":"YYYY-MM-DD"}，也可提供 ISO 时间。明确确认后再 apply_workspace。只保存核验记录，不更改发言时间。撤销用原批次 undo。如需更正消息日期，另行预览 time 并确认。
+- 仅当用户需要排查误差时用 {"view":"time_check","state":"disagreements"}。列出日期不同或时间误差超过一小时的样本，保留核验时版本和预测。不要把抽样一致率当作全库准确率。
+
+## 群聊误识别复核
+
+- 用户指出好友群聊内容疑似图片小字或 OCR 乱码时，使用 secretary 的 group_review 视图。指定 name 返回该好友可见的群消息短摘、来源群、采集时间和证据引用。不指定姓名只报告数量。采集时间不代表发言时间。
+- 只在用户明确要求排除且已核对唯一记录时，用 preview_workspace 单独预览，items 中每项为 {"kind":"group_exclude","name":"联系人","evidence_id":"查询所得","value":true}。核对预览中的来源群和短摘，用户确认后再用 apply_workspace 提交相同项目和本次预览凭据。不得用图片中的字替换发言。该操作保留原始截图和记录，在工作台、检索和待办中过滤对应来源。
+- 恢复用 history 找回 group_exclude 批次，按 undo 流程预览、确认和撤销。不得借此排除私聊或隐藏整个联系人。

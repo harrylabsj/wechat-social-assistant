@@ -5,6 +5,8 @@ from collections import Counter
 from datetime import datetime
 import re
 
+TIME_ALGORITHM = "3.3.1"
+
 
 def precision(raw):
     if not raw:
@@ -194,14 +196,7 @@ def correct(db, data):
             if event["date_source"]!="confirmed":
                 raise ValueError("该消息没有可撤销的时间补录。")
         else:
-            raw=data["message_at"]
-            if not isinstance(raw,str) or not re.fullmatch(r"\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)?)?",raw):
-                raise ValueError("请提供 YYYY-MM-DD 或 ISO 日期时间。")
-            dt=datetime.fromisoformat(raw).astimezone()
-            captured=datetime.fromisoformat(event["captured_at"]).astimezone()
-            if dt>captured or dt>datetime.now().astimezone():
-                raise ValueError("发言时间不能晚于采集时间或当前时间。")
-            note["at"]=raw if len(raw)==10 else dt.isoformat(timespec=precision(raw)+"s")
+            note["at"] = reference_time(data["message_at"], event["captured_at"])
         cur=conn.execute("insert into contact_feedback(person_name,action,note,created_at) values(?,?,?,?)",
                          (card["name"],data["action"],json.dumps(note),now_iso()))
         return dict(id=cur.lastrowid,action=data["action"],evidence_id=event["evidence_id"],
@@ -274,7 +269,7 @@ def viewport(batch, emitted):
 def finalize(row):
     for key in ("_position", "_ink", "_arrival", "_clock_tail"):
         row.pop(key, None)
-    row["time_algorithm"] = "3.3.0"
+    row["time_algorithm"] = TIME_ALGORITHM
     row["date_confidence"] = ("confirmed" if row.get("message_date") else
         "low" if row.get("date_source") in ("screenshot", "segment_clock") else
         "estimated" if row.get("estimated_date") else "unknown")
@@ -518,3 +513,102 @@ def audit_sample(cards, args):
     ordered = [sorted(buckets[key], key=lambda r:sha256(r["evidence_id"].encode()).digest())
                for key in sorted(buckets)]
     return [row for group in zip_longest(*ordered) for row in group if row]
+
+
+def reference_time(raw, captured_at):
+    """Interpret an unzoned reference on the source's calendar, not the host's."""
+    if not isinstance(raw, str) or not re.fullmatch(
+            r"\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)?)?", raw):
+        raise ValueError("请提供 YYYY-MM-DD 或 ISO 日期时间。")
+    captured = datetime.fromisoformat(captured_at)
+    if captured.tzinfo is None:
+        captured = captured.astimezone()
+    dt = datetime.fromisoformat(raw)
+    local = dt.astimezone(captured.tzinfo) if dt.tzinfo else dt.replace(tzinfo=captured.tzinfo)
+    if local > captured or local > datetime.now(captured.tzinfo):
+        raise ValueError("发言时间不能晚于采集时间或当前时间。")
+    return raw if len(raw) == 10 else local.isoformat(timespec=precision(raw)+"s")
+
+
+def check_value(event, raw):
+    """Freeze the old estimate with a human-supplied reference. Never edit the message."""
+    if (event["direction"] != "incoming" or event.get("group_name") or event["kind"] != "text"
+            or event.get("message_date") or not event.get("estimated_date")):
+        raise ValueError("仅可核验尚未确认且有日期估算的私聊来信。")
+    return dict(reference=reference_time(raw, event["captured_at"]),
+                day=event["estimated_date"], hour=event.get("estimated_hour"),
+                source=event["date_source"], algorithm=event["time_algorithm"])
+
+
+def check_report(cards, history, args):
+    """Count active checks on visible events once. Never pool model versions."""
+    from collections import defaultdict
+    from hashlib import sha256
+    from itertools import zip_longest
+    from .privacy import redact_text
+    state = args.get("state", "summary")
+    if state not in ("summary", "blind", "disagreements"):
+        raise ValueError("核验仅支持 summary、blind 或 disagreements。")
+    if state == "blind" and args.get("source"):
+        raise ValueError("盲核不提供推算来源筛选。")
+    from datetime import date
+    since, until = args.get("since","0001-01-01"), args.get("until","9999-12-31")
+    if (date.fromisoformat(since).isoformat() != since or date.fromisoformat(until).isoformat() != until
+            or since > until):
+        raise ValueError("请按 YYYY-MM-DD 提供正确的采集日期区间。")
+    buckets = defaultdict(list)
+    by_version = defaultdict(lambda: defaultdict(Counter))
+    pending = 0
+    for card in cards:
+        if args.get("name") and args["name"] != card["name"]:
+            continue
+        if card.get("identity_warning"):
+            continue
+        for event in card["timeline"]:
+            if event.get("group_name") or event["direction"] != "incoming" or event["kind"] != "text":
+                continue
+            if not since <= event["capture_date"] <= until:
+                continue
+            eid = event["evidence_id"]
+            saved = history.get((event["capture_id"], eid, "time_check"), {}).get("value")
+            source = saved["source"] if saved else event["date_source"]
+            if args.get("source") and source != args["source"]:
+                continue
+            if not saved:
+                if not event.get("estimated_date") or event.get("message_date"):
+                    continue
+                pending += 1
+                if state == "blind":
+                    buckets[source].append(dict(evidence_id=eid, name=card["name"],
+                                                excerpt=redact_text(event["summary"])[:60]))
+                continue
+            ref = saved["reference"]
+            matched = saved["day"] == ref[:10]
+            stats = by_version[saved["algorithm"]][source]
+            stats["checked"] += 1
+            stats["matched"] += int(matched)
+            within = None
+            if saved["hour"] is not None and len(ref) > 10:
+                actual = datetime.fromisoformat(ref).replace(tzinfo=None)
+                predicted = datetime.fromisoformat(saved["day"]).replace(hour=saved["hour"])
+                within = abs((actual-predicted).total_seconds()) <= 3600
+                stats["hour_checked"] += 1
+                stats["hour_matched"] += int(within)
+            if state == "disagreements" and (not matched or within is False):
+                buckets[source].append(dict(name=card["name"], evidence_id=eid, **saved))
+    def metrics(counts):
+        def percent(n, d):
+            return round(100*counts[n]/counts[d], 1) if counts[d] else None
+        return dict(checked=counts["checked"], matched=counts["matched"],
+                    agreement_percent=percent("matched","checked"),
+                    hour_checked=counts["hour_checked"], hour_matched=counts["hour_matched"],
+                    within_hour_percent=percent("hour_matched","hour_checked"))
+    results = {}
+    for version in sorted(set(by_version) | {TIME_ALGORITHM}):
+        groups = by_version[version]
+        results[version] = dict(**metrics(sum(groups.values(), Counter())),
+                                sources={k:metrics(v) for k,v in groups.items()})
+    ordered = [sorted(buckets[k], key=lambda row:sha256(row["evidence_id"].encode()).digest())
+               for k in sorted(buckets)]
+    rows = [r for group in zip_longest(*ordered) for r in group if r]
+    return rows, dict(algorithm=TIME_ALGORITHM, pending=pending, versions=results)

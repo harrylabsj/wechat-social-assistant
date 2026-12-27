@@ -87,9 +87,22 @@ def _snapshot(db,conn,items):
                 raise ValueError("没有可撤销的记录。")
             visible={r[0] for r in conn.execute("select cid from allowed")}
             for i,ref,cid,key in rows:
-                if cid not in visible or history[cid,ref,key]["id"]!=i:
+                if history[cid,ref,key]["id"]!=i:
                     raise ValueError("记录已变化，不能覆盖后续修改。")
-                owner=conn.execute("select title from allowed where cid=?",(cid,)).fetchone()[0]
+                if key == "group_exclude" and history[cid,ref,key]["value"] is True:
+                    # The excluded capture is absent from allowed. Resolve its
+                    # owner only for this exact, still-current undo receipt.
+                    record=conn.execute("""select p.name from main.captures c
+                            join main.people p on p.id=c.person_id
+                            join main.capture_group_sources g on g.capture_id=c.id
+                            where c.id=? and c.source='manual'""",(cid,)).fetchone()
+                    if not record or not direct.acceptable(record[0]):
+                        raise ValueError("原群聊记录不可用。")
+                    owner=record[0]
+                else:
+                    if cid not in visible:
+                        raise ValueError("记录不可见。")
+                    owner=conn.execute("select title from allowed where cid=?",(cid,)).fetchone()[0]
                 if owner in hidden:
                     raise ValueError("联系人不可见。")
                 prev=conn.execute("select value_json from workspace_events where capture_id=? and target=? and kind=? and id<? order by id desc limit 1",(cid,ref,key,i)).fetchone()
@@ -146,14 +159,22 @@ def _snapshot(db,conn,items):
                       else "简洁" if len(text)<=16 else "自然")
                 kind="style"
                 item=dict(kind=kind,name=name,evidence_id=item["evidence_id"],value=tone)
-            if set(item)!={"kind","name","evidence_id","value"} or kind not in ("text","time","exclude","style"):
+            if set(item)!={"kind","name","evidence_id","value"} or kind not in ("text","time","time_check","exclude","style","group_exclude"):
                 raise ValueError("请核对操作和字段。")
             ref=item["evidence_id"]
             if not isinstance(ref,str):
                 raise ValueError("证据引用无效。")
             e=events.get((name,ref))
-            if not e or e.get("group_name") or e["kind"]!="text":
-                raise ValueError("证据不可见或不属于该私聊。")
+            if not e or e["kind"]!="text" or bool(e.get("group_name")) != (kind=="group_exclude"):
+                raise ValueError("消息不可见或与操作类型不匹配。")
+            if kind == "group_exclude":
+                matches = [m for m in by_name[name]["timeline"] if m["capture_id"] == e["capture_id"]]
+                if (item["value"] is not True or len(matches)!=1 or e["direction"]!="incoming"
+                        or not conn.execute("""select 1 from captures c join capture_group_sources g
+                            on c.id=g.capture_id where c.id=? and g.group_name=? and c.source='manual'""",
+                            (e["capture_id"],e["group_name"])).fetchone()):
+                    raise ValueError("仅支持排除单条、来源明确的群聊文字。")
+                basis=digest([e["summary"],e["group_name"],e["captured_at"],name])
             if kind=="style" and e["direction"]!="incoming":
                 raise ValueError("偏好需关联该联系人收到的私聊依据。")
             value=item["value"]
@@ -164,9 +185,11 @@ def _snapshot(db,conn,items):
                 if redact_text(value)!=value:
                     raise ValueError("更正时请省略敏感标识。")
             if kind=="time":
-                value=_stamp(value)
-                if datetime.fromisoformat(value).astimezone()>datetime.fromisoformat(e["captured_at"]).astimezone():
-                    raise ValueError("发言时间不能晚于采集。")
+                value=speech_time.reference_time(value,e["captured_at"])
+            if kind=="time_check":
+                if history.get((e["capture_id"],ref,kind),{}).get("value"):
+                    raise ValueError("该消息已有核验记录，请先核对或撤销原批次。")
+                value=speech_time.check_value(e,value)
             if kind=="style" and value not in ("简洁","温和","正式","自然"):
                 raise ValueError("未知语气。")
         key=(e["capture_id"],ref,kind)
@@ -176,7 +199,7 @@ def _snapshot(db,conn,items):
             raise ValueError("同一字段不能重复修改。")
         seen.add(key)
         prior=history.get(key,{})
-        before={"text":e["summary"],"time":e["message_at"] or e["message_date"]}.get(kind,prior.get("value"))
+        before={"text":e["summary"],"group_exclude":dict(group=e.get("group_name"),excerpt=redact_text(e["summary"])[:90]),"time":e["message_at"] or e["message_date"]}.get(kind,prior.get("value"))
         out.append(dict(name=name,kind=kind,capture_id=e["capture_id"],target=ref,value=value,
                         before=before,revision=prior.get("id",0),basis=basis or digest([e["summary"],e["direction"],e["message_at"],e["message_date"]])))
     return out
@@ -189,12 +212,20 @@ def review(db,data,*,apply=False):
     if set(data)!=({"items","preview_ref"} if apply else {"items"}) or not isinstance(items,list) or not 1<=len(items)<=30:
         raise ValueError("请提供 1 至 30 项变更。")
     kinds={item.get("kind") for item in items if isinstance(item,dict) and isinstance(item.get("kind"),str)}
+    if "group_exclude" in kinds and len(kinds)>1:
+        raise ValueError("群聊排除必须单独预览。")
+    if "time_check" in kinds and len(kinds)>1:
+        raise ValueError("独立日期核验不能和其他修改一起提交。")
     if "import" in kinds and len(kinds)>1:
         raise ValueError("聊天记录导入需单独预览确认。")
     if not apply:
         with closing(crm_review._ro_conn(db)) as conn:
             plan=_snapshot(db,conn,items)
         token,expires=crm_review._encode(db,scope,{"items":[digest(plan),digest(items),digest(str(db))]})
+        # The token binds the full estimate, but previews must not reveal the prediction.
+        if "time_check" in kinds:
+            plan = [dict(kind="time_check",name=r["name"],target=r["target"],
+                         value=r["value"]["reference"]) for r in plan]
         return dict(preview_ref=token,expires_at=expires,items=plan,written=0)
     signed=crm_review._decode_token(db,scope,data["preview_ref"])
     with store.connect(db) as writer:

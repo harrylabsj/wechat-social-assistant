@@ -26,7 +26,7 @@ def snapshot(db,now=None):
 def query(db,args,*,now=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id"},"resources":{"query"},
+    allowed={"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id"},"resources":{"query"},
              "matches":set(),"network":{"start","end"},"report":{"period","day"},"draft":{"name","scene","topic"},
              "brief":set(),"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
@@ -48,14 +48,29 @@ def query(db,args,*,now=None):
                     open_tasks=sum(t["status"]=="open" and not t.get("group_name") for c in cards for t in c["tasks"]))
     def output(rows,**more):
         return dict(view=view,page=page,total=len(rows),items=rows[(page-1)*20:page*20],more=len(rows)>page*20,**more)
+    if view=="group_review":
+        from .privacy import redact_text
+        rows = [dict(name=c["name"], group_name=e["group_name"], evidence_id=e["evidence_id"],
+                     excerpt=redact_text(e["summary"])[:90], captured_at=e["captured_at"])
+                for c in cards if not c.get("identity_warning") and c["name"] == args.get("name")
+                for e in c["timeline"] if e.get("group_name") and e["kind"]=="text" and e["direction"]=="incoming"]
+        if not args.get("name"):
+            return dict(view=view, total=sum(bool(e.get("group_name")) for c in cards for e in c["timeline"]))
+        return output(rows)
+    if view=="time_check":
+        from .speech_time import check_report
+        rows, stats = check_report(cards, history, args)
+        if args.get("state") == "blind":
+            return output(rows)
+        return output(rows, **stats)
     if view=="time_audit":
-        from .speech_time import audit_sample
+        from .speech_time import audit_sample, TIME_ALGORITHM
         coverage=insights.quality(cards,clock.date())["coverage"]
         if args.get("state","summary")=="summary":
             if set(args)-{"view","state","page"}:
                 raise ValueError("汇总不支持联系人或来源过滤，请使用抽样。")
-            return dict(view=view,coverage=coverage,algorithm="3.3.0")
-        return output(audit_sample(cards,args),coverage=coverage,algorithm="3.3.0")
+            return dict(view=view,coverage=coverage,algorithm=TIME_ALGORITHM)
+        return output(audit_sample(cards,args),coverage=coverage,algorithm=TIME_ALGORITHM)
     if view=="quality":
         result=insights.quality(cards,clock.date())
         rows=result.pop("items")
@@ -68,6 +83,12 @@ def query(db,args,*,now=None):
         with closing(sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True)) as conn:
             conn.execute("pragma query_only=on")
             owners={cid:titles[title] for cid,_,title in direct.visible(conn) if title in titles}
+            # Keep the undo receipt visible without returning excluded text.
+            if any(kind == "group_exclude" for _,_,kind in history):
+                for cid, title in conn.execute("""select c.id,p.name from captures c
+                        join people p on p.id=c.person_id join capture_group_sources g on g.capture_id=c.id"""):
+                    if title in titles:
+                        owners[cid] = titles[title]
         return output(sorted([dict(batch=v["batch"],name=owners[cid],kind=kind,at=v["at"],target=ref)
                               for (cid,ref,kind),v in history.items() if cid in owners],key=lambda r:r["at"],reverse=True))
     if view=="draft":

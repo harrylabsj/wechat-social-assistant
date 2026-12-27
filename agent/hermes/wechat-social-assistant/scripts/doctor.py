@@ -12,7 +12,7 @@ from pathlib import Path
 
 
 AGENT_ID = "wechat-social-assistant"
-VERSION = "3.3.0"
+VERSION = "3.3.2"
 
 
 @dataclass(frozen=True)

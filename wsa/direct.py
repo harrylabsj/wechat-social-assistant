@@ -238,6 +238,16 @@ def header(rows):
 
 def visible(conn):
     """Read only names and top-bar observations to classify legacy rows."""
+    excluded = set()
+    if conn.execute("select count(*) from main.sqlite_master where type='table' and name in "
+                    "('workspace_events','capture_group_sources')").fetchone()[0] == 2:
+        excluded = {r[0] for r in conn.execute("""
+            select w.capture_id from main.workspace_events w
+            join main.capture_group_sources g on g.capture_id=w.capture_id
+            where w.kind='group_exclude' and w.value_json='true'
+              and w.id=(select max(id) from main.workspace_events
+                        where kind='group_exclude' and capture_id=w.capture_id)
+        """)}
     titles = {}
     for cid, text, conf, x, y, w, h, origin in conn.execute("""
             select capture_id,text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,source
@@ -245,7 +255,7 @@ def visible(conn):
         titles.setdefault(cid, []).append(OCRObservation(text,conf,x,y,w,h,origin))
     for cid, owner, name, source in conn.execute("""
             select c.id,p.id,p.name,c.source from main.captures c join main.people p on p.id=c.person_id"""):
-        if source.startswith("pending:"):
+        if cid in excluded or source.startswith("pending:"):
             continue
         if group_header([r for r in titles.get(cid, []) if r.source != "vision-right-body"]) or (name not in UNASSIGNED and not acceptable(name)):
             continue
