@@ -490,7 +490,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 px_out.append(Bubble(cleaned, bb["side"], "", mk, slots, mraw, "text", bb.get("ink")))
             if px_out:
                 px_out.sort(key=lambda b: -max(layout.body[s].bbox_y for s in b.slots if s < len(layout.body)))
-                return px_out
+                return _shop_cards(px_out)
         # Pixel boxes failed alignment check -> fall through to text geometry.
 
     # Pane geometry: use window-level calibration when supplied, otherwise estimate
@@ -625,7 +625,67 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 elif .92 <= mr <= .965 and not (.18 <= mx <= .41):
                     b.direction = "outgoing"
     out.sort(key=lambda b: -max(layout.body[s].bbox_y for s in b.slots if s < len(layout.body)))
-    return out
+    return _shop_cards(out)
+
+
+_DIANPING_HEADER = re.compile(r"^[^一-鿿]{0,3}[丫Y]?大众点评(?:美食电影运动旅游门票)?$")
+_MINI_FOOTER = re.compile(r"^[^一-鿿]{0,3}小程序$")
+
+
+def _shop_cards(batch):
+    """Collapse a bounded Dianping mini-program share, preserving the title's evidence."""
+    result = []
+    end = -1
+    for i, head in enumerate(batch):
+        if i <= end:
+            continue
+        lines = head.body.splitlines()
+        if head.kind != "text" or not lines or not _DIANPING_HEADER.fullmatch("".join(lines[0].split())):
+            result.append(head)
+            continue
+        card = []
+        sides = set()
+        for j in range(i, min(i+12, len(batch))):
+            part = batch[j]
+            if part.kind != "text" or part.anchor != head.anchor or part.anchor_raw != head.anchor_raw:
+                break
+            if part.direction != "unknown":
+                sides.add(part.direction)
+            if len(sides) > 1:
+                break
+            rows = [line.strip() for line in part.body.splitlines() if line.strip()]
+            if j > i and rows and _DIANPING_HEADER.fullmatch("".join(rows[0].split())):
+                break
+            card.extend((line, part) for line in rows)
+            if not rows or not _MINI_FOOTER.fullmatch(rows[-1]):
+                continue
+            # Require a category line and a matching shop title, never a bare mention.
+            if len(card) < 4:
+                break
+            brand = re.fullmatch(r"([^|｜]{1,40})[|｜].{1,24}", card[1][0])
+            if not brand:
+                break
+            name = brand[1].strip()
+            title = ""
+            for last, (line, _) in enumerate(card[2:6], 2):
+                title += line
+                if re.fullmatch(re.escape(name) + r"[（(][^()（）]{1,48}[）)]", title):
+                    break
+            else:
+                if card[2][0] != name:
+                    break
+                title, last = name, 2
+            # A missing footer must not consume a later conversation or another share.
+            if any(not re.search(r"礼赠|收录\s*\d+年|大众点评|热门榜|销量榜|榜第\d+名|人均[¥￥]|条评价", line)
+                   for line, _ in card[last+1:-1]):
+                break
+            original = card[2][1]
+            result.append(replace(original, body=title, direction=next(iter(sides), "unknown")))
+            end = j
+            break
+        if end < i:
+            result.append(head)
+    return result
 
 
 def _calib_pair_from_cand(cand, C):

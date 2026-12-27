@@ -70,6 +70,8 @@ class WorkbenchTests(unittest.TestCase):
         _,page=self.request("/contacts")
         self.assertIn("建档待核对",page)
         self.assertIn("动态人脉画像",page)
+        self.assertIn('if(incoming)heading.append(el("small","其中私聊来信 "+incoming+" 条"))',page)
+        self.assertNotIn("查看时间依据",page)
         headers={"X-WSA-Desk":re.search('<script nonce="([^"]+)">',page)[1]}
         _,body=self.request("/directory",**headers)
         card=json.loads(body)["crm"]["contacts"][0]
@@ -80,6 +82,24 @@ class WorkbenchTests(unittest.TestCase):
         c=json.loads(detail)["contact"]
         self.assertEqual(c["profile_candidates"][0]["value"],"上海")
         self.assertIn(c["portrait"]["need"]["evidence_id"],{e["evidence_id"] for e in c["timeline"]})
+
+    def test_insight_follows_new_messages_and_stays_on_detail(self):
+        self.setUpServer()
+        _, page = self.request("/contacts")
+        headers = {"X-WSA-Desk": re.search('<script nonce="([^"]+)">',page)[1]}
+        _, body = self.request("/directory", **headers)
+        card, = json.loads(body)["crm"]["contacts"]
+        self.assertNotIn("insight", card)
+        path = "/person/" + card["ref"]
+        _, before = self.request(path, **headers)
+        self.assertFalse(json.loads(before)["contact"]["insight"].get("suggestion"))
+        ingest_capture(self.db,contact_hint="张三",raw_text="张三：零售报表系统怎么收费？",source="manual")
+        _, after = self.request(path, **headers)
+        contact = json.loads(after)["contact"]
+        insight = contact["insight"]
+        self.assertIn("价格", insight["portrait"])
+        self.assertTrue(insight["suggestion"])
+        self.assertIn(insight["evidence_id"], {m["evidence_id"] for m in contact["timeline"]})
 
     def test_read_only_directory_and_detail(self):
         self.setUpServer()

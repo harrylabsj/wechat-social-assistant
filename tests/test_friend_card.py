@@ -342,12 +342,17 @@ class DeskFriendCardHttpTests(unittest.TestCase):
         self.assertIn('["contacts","联系人",directoryRows.length', page)
         self.assertIn('for(const friend of directoryRows)', page)
         self.assertIn("friendCardTopSection", page)
-        self.assertIn("展开全部 ▾", page)
-        self.assertIn("收起全部 ▴", page)
-        self.assertIn("fcMainRows", page)
-        top_idx = page.index("if(c.friend_card){const fc=")
-        profile_idx = page.index('const profile=section("联系人档案")')
-        self.assertLess(top_idx, profile_idx, "friend card must render above contact profile section")
+        self.assertIn('friendCardTopSection({},c,personHeader())',page)
+        self.assertIn('const card=friendCardTopSection(c,fc,head)',page)
+        self.assertIn('sec.append(head,el("h3","朋友资料卡"))',page)
+        self.assertIn('add(main,"名字",display)',page)
+        self.assertIn('add(main,"添加时间",fc.added_date)',page)
+        self.assertIn('展开全部 ▾',page)
+        self.assertIn('收起全部 ▴',page)
+        self.assertNotIn('section("联系人档案")',page)
+        detail=page.split("async function detail(name,opt)",1)[1].split("function renderMetrics",1)[0]
+        positions=[detail.index(k) for k in ("root.replaceChildren(card)", "root.append(insight)", "root.append(tasks)", "root.append(conv)")]
+        self.assertEqual(positions, sorted(positions))
         self.assertIn('if(initialHash==="#friend_cards")', page)
 
     def test_desk_preferred_port_and_conflict_fallback(self):

@@ -168,6 +168,14 @@ class Handler(BaseHTTPRequestHandler):
                     result = read_directory(srv.db, name=person_name, portrait_provider="rules", maintenance_at=clock)
                     if not result.get("contact"):
                         return self.send(404, {"code": "no_match", "error": "该联系人当前不可访问。"})
+                    # Match the insight tab without sending the directory to a model.
+                    from wsa import governance, opportunities, profile_signals
+                    card = result["contact"]
+                    with closing(sqlite3.connect(db_path.as_uri()+"?mode=ro", uri=True)) as conn:
+                        conn.row_factory = sqlite3.Row
+                        history = governance.ledger(conn)
+                    card["insight"] = profile_signals.insight(
+                        card, card["portrait"]["signals"], opportunities.discover([card], history))
                     with srv.lock:
                         if len(srv.person_cache) >= 64:
                             srv.person_cache.clear()

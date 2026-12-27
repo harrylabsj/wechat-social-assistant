@@ -30,6 +30,29 @@ class DirectTests(unittest.TestCase):
         return ingest_capture(self.db, raw_text="\n".join(r.text for r in rows),
                               observations=rows, source="workbuddy-watch", distinct=True, **kw)
 
+    def test_dianping_share_keeps_only_the_shop_and_surrounding_chat(self):
+        def bubble(text, slot, side="outgoing"):
+            return timeline.Bubble(text,side,"",("2026-12-27","dated"),(slot,))
+        before=bubble("好，那就下周二上午10点，老地方星巴克。",0)
+        after=bubble("好的",7,"incoming")
+        card=[bubble("丫 大众点评美食电影运动旅游门票\n星巴克｜咖啡",1),
+              bubble("星巴克（北京主\n语国际中心店）",2),bubble("廊节日礼赠",3,"unknown"),
+              bubble("收录12年",4,"unknown"),bubble("&大众点评・热门榜\n紫竹桥咖啡销量榜第3名",5),
+              bubble("♪小程序",6,"unknown")]
+        result=timeline._shop_cards([before,*card,after])
+        self.assertEqual(result,[before,bubble("星巴克（北京主语国际中心店）",2),after])
+        for rows in (card[:-1], [before,bubble("我在大众点评看到了",1),after],
+                     [*card[:-1],bubble("我明天把合同给你",9),card[-1]],
+                     [card[0],after,*card[1:]]):
+            self.assertEqual(timeline._shop_cards(rows),rows)
+
+    def test_dianping_single_bubble_and_split_branch(self):
+        def incoming(text):
+            return timeline.Bubble(text,"incoming","",None,(1,))
+        card=["大众点评","示例茶馆 | 茶馆","示例茶馆（南","门店）","小程序"]
+        for rows in ([incoming(s) for s in card],[incoming("\n".join(card))]):
+            self.assertEqual(timeline._shop_cards(rows),[incoming("示例茶馆（南门店）")])
+
     def test_clock_replies_stay_in_bubbles_and_do_not_change_anchor(self):
         from wsa.contact_directory import _message_text
         from types import SimpleNamespace
