@@ -457,7 +457,7 @@ def backup_database(
             tables = {r[0] for r in target_conn.execute("select name from sqlite_master where type='table'")}
             if any(r[1] == "image_managed" for r in target_conn.execute("pragma table_info(captures)")):
                 target_conn.execute("update captures set image_managed=0 where image_managed!=0")
-            for table in ("screenshot_receipts", "screenshot_sweep"):
+            for table in ("screenshot_identities", "screenshot_receipts", "screenshot_sweep"):
                 if table in tables:
                     target_conn.execute(f"delete from {table}")
     return secure_file(target)
@@ -1694,6 +1694,8 @@ def upgrade_copy(source: Path, directory: Path) -> Path:
             old.backup(new)
             with new:
                 new.execute("update captures set image_managed=0 where image_managed!=0")
+                if "screenshot_identities" in tables:
+                    new.execute("delete from screenshot_identities")
                 if "screenshot_receipts" in tables:
                     new.execute("delete from screenshot_receipts")
                     new.execute("delete from screenshot_sweep")

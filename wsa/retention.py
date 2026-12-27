@@ -9,6 +9,9 @@ import re
 import sqlite3
 import stat
 import time
+import sys
+
+from . import file_identity
 
 from .settings import capture_storage_roots
 
@@ -42,17 +45,65 @@ def _identity(path):
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size
 
 
+def _keys_table(conn):
+    conn.execute("""create table if not exists screenshot_identities(
+        capture_id integer primary key references screenshot_receipts(capture_id) on delete cascade,
+        db_key text not null, image_key text not null)""")
+
+
+def _keys(conn, capture_id, database, image):
+    db_key = file_identity.stable_id(database)
+    image_key = file_identity.stable_id(image)
+    if db_key and image_key:
+        _keys_table(conn)
+        conn.execute("insert or replace into screenshot_identities values(?,?,?)",
+                     (capture_id,db_key,image_key))
+
+
+def enroll_existing(db):
+    """Backfill verified legacy receipts before the next change of mount ID."""
+    from . import frame_archive
+    db = Path(db).resolve()
+    count = frame_archive.enroll_existing(db)
+    if not db.is_file():
+        return count
+    with closing(sqlite3.connect(db.as_uri()+"?mode=rw",uri=True,timeout=3)) as c, c:
+        c.execute("pragma trusted_schema=off")
+        c.execute("pragma foreign_keys=on")
+        c.execute("begin immediate")
+        if not c.execute("select 1 from sqlite_master where name='screenshot_receipts'").fetchone():
+            return count
+        if not c.execute("select 1 from screenshot_receipts limit 1").fetchone():
+            return count
+        _keys_table(c)
+        meta = db.stat()
+        rows = c.execute("""select r.capture_id,r.path,r.device,r.inode,r.modified_ns,r.bytes
+            from screenshot_receipts r join captures x on x.id=r.capture_id and x.image_path=r.path
+            where x.image_managed=1 and r.db_device=? and r.db_inode=?
+            and not exists (select 1 from screenshot_identities i where i.capture_id=r.capture_id)""",
+            (meta.st_dev,meta.st_ino))
+        for cid, filename, *expected in rows:
+            try:
+                if _identity(Path(filename)) == tuple(expected):
+                    _keys(c,cid,db,Path(filename))
+            except (OSError, RuntimeError):
+                continue
+        return count+c.total_changes
+
+
 def register(conn, capture_id, image, managed):
     if not image or not managed:
         return
     try:
         info = _identity(Path(image))
-        database = Path(conn.execute("pragma database_list").fetchone()[2]).stat()
+        db_path = Path(conn.execute("pragma database_list").fetchone()[2])
+        database = db_path.stat()
     except (OSError, RuntimeError):
         return
     if info:
         conn.execute("insert or replace into screenshot_receipts values(?,?,?,?,?,?,?,?)",
                      (capture_id, database.st_dev, database.st_ino, str(image), *info))
+        _keys(conn,capture_id,db_path,Path(image))
 
 
 def sweep(db, days=DEFAULT_DAYS, *, apply=False, scheduled=False, now=None, captures_dir=None):
@@ -87,16 +138,22 @@ def sweep(db, days=DEFAULT_DAYS, *, apply=False, scheduled=False, now=None, capt
                 return result
         cutoff = (current - timedelta(days=days)).isoformat()
         database = db.stat()
-        rows = conn.execute("""select c.id, c.image_path, r.device, r.inode, r.modified_ns, r.bytes
+        has_keys = conn.execute("select 1 from sqlite_master where type='table' and name='screenshot_identities'").fetchone()
+        keys = "i.db_key,i.image_key" if has_keys else "null,null"
+        join = "left join screenshot_identities i on i.capture_id=r.capture_id" if has_keys else ""
+        rows = conn.execute(f"""select c.id, c.image_path, r.device, r.inode, r.modified_ns, r.bytes,
+                    r.db_device,r.db_inode,{keys}
             from captures c left join screenshot_receipts r on c.id=r.capture_id and c.image_path=r.path
-            and r.db_device=? and r.db_inode=?
+            {join}
             where c.image_managed=1 and c.image_path is not null
-              and julianday(c.captured_at)<julianday(?)""", (database.st_dev, database.st_ino, cutoff)).fetchall()
+              and julianday(c.captured_at)<julianday(?)""", (cutoff,)).fetchall()
         groups = {}
         for row in rows:
             path = Path(row[1])
             try:
-                valid = row[2] is not None and _identity(path) == tuple(row[2:])
+                valid = (row[2] is not None and
+                         file_identity.matches(db, (database.st_dev,database.st_ino), tuple(row[6:8]), row[8]) and
+                         file_identity.matches(path, _identity(path), tuple(row[2:6]), row[9]))
             except (OSError, RuntimeError):
                 valid = False
             if valid:
@@ -114,7 +171,9 @@ def sweep(db, days=DEFAULT_DAYS, *, apply=False, scheduled=False, now=None, capt
             if not writable:
                 continue
             try:
-                if _identity(path) != tuple(refs[0][2:]):
+                current_db = db.stat()
+                if (not file_identity.matches(db,(current_db.st_dev,current_db.st_ino),tuple(refs[0][6:8]),refs[0][8])
+                        or not file_identity.matches(path,_identity(path),tuple(refs[0][2:6]),refs[0][9])):
                     result["skipped"] += len(refs)
                     continue
                 path.unlink()
@@ -138,6 +197,7 @@ class DailyCleanup:
         self.log = log
         self.captures_dir = captures_dir
         self.next_check = 0
+        self.enrolled = False
 
     def tick(self):
         if time.monotonic() < self.next_check:
@@ -149,6 +209,9 @@ class DailyCleanup:
                 days = _policy(self.db)["retention_days"]
                 if not days:
                     return
+                if sys.platform == "darwin" and not self.enrolled:
+                    enroll_existing(self.db)
+                    self.enrolled = True
                 result = sweep(self.db, days, scheduled=True, apply=True, captures_dir=self.captures_dir)
             if result["removed"] or result["failed"]:
                 self.log("retention", f"removed={result['removed']} failed={result['failed']}")

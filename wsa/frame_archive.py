@@ -11,6 +11,7 @@ import stat
 import tempfile
 
 from .settings import secure_directory
+from . import file_identity
 
 NAME = re.compile(r"frame-\d{8}-\d{6}-\d{6}-[a-f0-9]{8}\.png")
 
@@ -40,11 +41,40 @@ def _open(db, write):
     conn = sqlite3.connect(ledger.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=2)
     conn.execute("pragma trusted_schema=off")
     if write:
+        conn.execute("pragma foreign_keys=on")
         conn.execute("""create table if not exists frames(
             name text primary key, saved real not null, device integer, inode integer,
             modified integer, bytes integer)""")
         conn.execute("create index if not exists expiry on frames(saved)")
+        conn.execute("""create table if not exists frame_identities(
+            name text primary key references frames(name) on delete cascade,
+            stable_id text not null)""")
     return conn
+
+
+def enroll_existing(db):
+    """Pin legacy receipts on the original device, without reading image contents."""
+    if not receipts(db).is_file():
+        return 0
+    folder = db.parent / "captures"
+    if folder.is_symlink():
+        return 0
+    with closing(_open(db, True)) as c, c:
+        c.execute("begin immediate")
+        rows = c.execute("""select name,device,inode,modified,bytes from frames
+            where not exists(select 1 from frame_identities i where i.name=frames.name)""")
+        for name, *expected in rows:
+            if not NAME.fullmatch(name):
+                continue
+            path = folder / name
+            try:
+                if identity(path) == tuple(expected):
+                    key = file_identity.stable_id(path)
+                    if key and identity(path) == tuple(expected):
+                        c.execute("insert into frame_identities values(?,?)", (name,key))
+            except (OSError, RuntimeError):
+                continue
+        return c.total_changes
 
 
 def save(db, source, at):
@@ -65,6 +95,9 @@ def save(db, source, at):
             with closing(_open(db, True)) as c, c:
                 c.execute("insert into frames values(?,?,?,?,?,?)",
                           (name, at.timestamp(), meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_size))
+                key = file_identity.stable_id(pending)
+                if key:
+                    c.execute("insert into frame_identities values(?,?)", (name,key))
             os.link(pending, target)
         finally:
             pending.unlink(missing_ok=True)
@@ -80,19 +113,24 @@ def sweep(db, days, now, apply, result):
     cutoff = now.timestamp() - timedelta(days=days).total_seconds()
     with closing(_open(db, apply)) as c, c:
         c.execute("begin immediate" if apply else "begin")
-        rows = c.execute("select name,device,inode,modified,bytes from frames where saved < ?", (cutoff,))
-        for name, *receipt in rows.fetchall():
+        has_keys = c.execute("select 1 from sqlite_master where type='table' and name='frame_identities'").fetchone()
+        key = "(select stable_id from frame_identities i where i.name=frames.name)" if has_keys else "null"
+        rows = c.execute(f"select name,device,inode,modified,bytes,{key} from frames where saved < ?", (cutoff,))
+        for name, *receipt, stable in rows.fetchall():
             if not NAME.fullmatch(name):
                 result["skipped"] += 1
                 continue
             path = folder / name
             try:
-                if identity(path) != tuple(receipt):
+                if not file_identity.matches(path, identity(path), tuple(receipt), stable):
                     result["skipped"] += 1
                     continue
                 result["eligible"] += 1
                 result["bytes"] += receipt[-1]
                 if not apply:
+                    continue
+                if not file_identity.matches(path, identity(path), tuple(receipt), stable):
+                    result["skipped"] += 1
                     continue
                 path.unlink()
                 result["removed"] += 1
