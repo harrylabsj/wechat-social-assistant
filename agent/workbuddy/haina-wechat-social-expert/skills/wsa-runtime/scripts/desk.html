@@ -226,7 +226,7 @@ function renderNav(){
  const tabs=$("tabs"),f=$("filters"),bk=$("buckets");tabs.replaceChildren();f.replaceChildren();bk.replaceChildren();
  for(const [k,v] of Object.entries(views)){
   if((k==="categories"&&!crm.categories.some(x=>x.value))||(k==="tags"&&!tagGroups.some(x=>x.value))||(k==="tasks"&&!crm.tasks.length))continue;
-  const label=v;tabs.append(button(label,()=>{view=k;bucket=null;taskBucket=null;missing=false;review=false;actor=statusKey="all";$("search").value="";closeDetail(false);renderNav();renderList()},view===k))}
+  const label=v;tabs.append(button(label,()=>{view=k;bucket=null;taskBucket=null;missing=false;review=false;actor=statusKey="all";$("search").value="";closeDetail(false);renderNav();renderList();if(k==="care"&&crm.compact)loadCare(crm)},view===k))}
  $("search").placeholder=view==="tags"&&!bucket?"搜索标签…":view==="contacts"?"搜索姓名、微信号、地区、标签或资料卡摘要":"搜索姓名、公司、已确认标签或摘要";
  if(view==="contacts"){
   const n=available.review??crm.contacts.filter(r=>r.review_count&&!r.identity_warning).length;
@@ -249,6 +249,23 @@ function renderNav(){
   f.append(button("全部",()=>{bucket=null;renderNav();renderList()},bucket===null));
   for(const group of crm[view])f.append(button(group.label+" · "+group.count+" 人",()=>{bucket=group;renderNav();renderList()},bucket===group))
  }
+}
+async function loadCare(snapshot){
+ if(snapshot.loadingCare)return;
+ snapshot.loadingCare=true;
+ try{
+  const pending=snapshot.contacts.filter(c=>!c.maintenance);
+  for(let i=0;i<pending.length;i+=50){
+   if(snapshot!==crm||view!=="care"||mode!=="directory")break;
+   $("count").textContent="正在核对维护记录 · "+(snapshot.contacts.length-pending.length+i)+" / "+snapshot.contacts.length;
+   const batch=pending.slice(i,i+50);
+   const data=await load("/care-page",{refs:batch.map(c=>c.ref)});
+   for(const person of batch)person.maintenance=data[person.name];
+   if(snapshot===crm&&view==="care"&&i%250===0){renderNav();renderList()}
+  }
+  if(snapshot===crm&&view==="care"){renderNav();renderList()}
+ }catch(e){$("error").textContent=e.message}
+ finally{snapshot.loadingCare=false}
 }
 function effActor(t){return t.actor&&t.actor!=="unknown"?t.actor:(t.followup_actor||t.suggested_actor||"unknown")}
 function taskInfo(t,onLocate){
@@ -295,7 +312,27 @@ function matchTask(t,q){
  return [t.name,t.title].join(" ").toLowerCase().includes(q)
 }
 function friendCards(){return (crm&&Array.isArray(crm.friend_cards))?crm.friend_cards:[]}
+const photos=new Map();
+const visiblePhotos=new IntersectionObserver(entries=>{
+ for(const {target, isIntersecting} of entries){
+  if(!isIntersecting)continue;
+  visiblePhotos.unobserve(target);
+  const id=target.dataset.photo;
+  if(!photos.has(id))photos.set(id,load("/avatar/"+id).catch(()=>null));
+  photos.get(id).then(data=>{
+   if(!target.isConnected||!data?.photo_data_url)return;
+   const im=fcPhoto({photo_data_url:data.photo_data_url,name:target.title},Number(target.dataset.size));
+   if(im)target.replaceWith(im)
+  })
+ }
+});
 function fcPhoto(c,size){
+ if(c?.has_photo&&c.card_id&&!c.photo_data_url){
+  const placeholder=el("span",Array.from(c.name||c.nickname||"?")[0],size>36?"fc-hero-empty":"avatar");
+  placeholder.title=c.name||c.nickname||"朋友";
+  placeholder.dataset.photo=c.card_id;placeholder.dataset.size=size;
+  visiblePhotos.observe(placeholder);return placeholder
+ }
  if(!c||typeof c.photo_data_url!=="string")return null;
  if(!c.photo_data_url.startsWith("data:image/jpeg;base64,")&&!c.photo_data_url.startsWith("data:image/png;base64,"))return null;
  const im=el("img");im.src=c.photo_data_url;im.alt=(c.name||c.nickname||"朋友")+" 照片";im.className="avatar-photo";
@@ -406,8 +443,10 @@ function showCardOnlyDetail(c,key){
  if(c.ai_summary)root.append(personInsight(c,false));
  root.scrollTop=0;if(innerWidth<=760)window.scrollTo(0,0);
 }
+let pageStart=0,pageKey="";
 function renderList(){
  if(!crm)return;
+ visiblePhotos.disconnect();
  const root=$("results"),q=$("search").value.trim().toLowerCase(),tasks=view==="tasks";root.replaceChildren();entryButtons.clear();
  if(view==="tags"&&!bucket){
   const groups=tagGroups.filter(g=>g.label.toLowerCase().includes(q));
@@ -426,12 +465,24 @@ function renderList(){
   if(tasks)return matchTask(r,q);
   if(view==="care"&&!careMatch(r,statusKey))return false;
   const tagsText=(r.tag_list||[]).join(" "),fcText=r.friend_card?cardText(r.friend_card):"";
-  return (!review||r.review_count||r.identity_warning)&&(!bucket||(view==="tags"?bucket.members.has(r):bucket.members.includes(r.name)))&&(!missing||r.missing_fields.length)&&[r.name,r.wechat_id||"",r.company,r.role,r.industry,r.region,tagsText,r.summary||"",fcText].join(" ").toLowerCase().includes(q)
+  return (!review||r.review_count||r.identity_warning)&&(!bucket||(view==="tags"?bucket.members.has(r):bucket.members.includes(r.name)))&&(!missing||r.missing_fields?.length)&&[r.name,r.wechat_id||"",r.company,r.role,r.industry,r.region,tagsText,r.summary||"",fcText].join(" ").toLowerCase().includes(q)
  });
  if(view==="care")matches.sort((a,b)=>careOrder(a)-careOrder(b)||b.maintenance.score-a.maintenance.score);
- $("count").textContent="共 "+matches.length+(tasks?" 项":" 位");
+ $("count").textContent="共 "+(crm.first&&!q?crm.total:matches.length)+(tasks?" 项":" 位");
  if(!matches.length)root.append(empty(q?"无匹配：换个关键词试试":"尚无数据：当前条件下暂无记录"));
- for(const row of matches){
+ const listKey=JSON.stringify([view,bucket?.value,q,taskBucket,statusKey,actor,missing,review]);
+ if(pageKey!==listKey||pageStart>=matches.length)pageStart=0;
+ pageKey=listKey;
+ const pageSize=50;
+ if(matches.length>pageSize){
+  const pager=el("div",null,"tools");
+  const move=delta=>{pageStart+=delta;renderList();$("browse").scrollIntoView({block:"start"})};
+  const prev=button("上一页",()=>move(-pageSize)),next=button("下一页",()=>move(pageSize));
+  prev.disabled=pageStart===0;next.disabled=pageStart+pageSize>=matches.length;
+  pager.append(prev,el("small",(pageStart+1)+"–"+Math.min(pageStart+pageSize,matches.length)),next);
+  root.append(pager)
+ }
+ for(const row of matches.slice(pageStart,pageStart+pageSize)){
   const key=row.cardKey||row.name;
   const b=button("",()=>{
    savedTriggerName=key;savedScroll=window.scrollY;
@@ -487,20 +538,26 @@ async function detail(name,opt){
  root.replaceChildren(head,empty("正在读取档案…"));root.scrollTop=0;
  if(innerWidth<=760)window.scrollTo(0,0);
  try{
-  const {contact:c}=await load("/person/"+person.ref);
+  const endpoint="/person/"+person.ref;
+  const {contact:c}=await load(endpoint,{});
   if(job!==serial)return;
   if(!c||c.name!==name||c.is_valid_contact!==true)throw Error("no_match");
-  const fc=c.friend_card?(friendCards().find(x=>x.card_id===c.friend_card.card_id)||c.friend_card):{};
+  const fc=c.friend_card||{};
   const card=friendCardTopSection(c,fc,head);
   root.replaceChildren(card);
   if(!c.identity_warning&&!c.alias_candidates?.length&&c.timeline.some(x=>x.direction==="incoming"&&!x.group_name&&x.kind==="text"))head.lastChild.append(button("写草稿",()=>openMode("draft",{name:c.name,scene:"回复"})));
-  const incoming=c.timeline.filter(m=>m.direction==="incoming"&&!m.group_name).length;
+  const incoming=c.window?.incoming??c.timeline.filter(m=>m.direction==="incoming"&&!m.group_name).length;
   const conv=el("details",null,"conversation");
-  const heading=el("summary","谈话时间线 · "+c.timeline.length+" 条");
+  const heading=el("summary","谈话时间线 · "+(c.window?.total??c.timeline.length)+" 条");
   if(incoming)heading.append(el("small","其中私聊来信 "+incoming+" 条"));
   conv.append(heading);
   const stream=el("ol"),timelineNodes=[];
-  for(const m of c.timeline){
+  const older=button("查看更早的消息",()=>page({before:c.timeline[0].evidence_id}));
+  const newer=button("查看更新的消息",()=>page({after:c.timeline.at(-1).evidence_id}));
+  const showPage=()=>{
+   older.hidden=!c.window?.earlier;newer.hidden=!c.window?.later;
+   stream.replaceChildren();timelineNodes.length=0;
+   for(const m of c.timeline){
    const side=["outgoing","incoming"].includes(m.direction)?m.direction:"unknown";
    const media=m.kind&&m.kind!=="text"&&m.kind!=="quote";
    const li=el("li",null,"msg "+side+(media?" media":""));
@@ -523,13 +580,32 @@ async function detail(name,opt){
    li.append(spHead,el("p",m.summary));
    stream.append(li);timelineNodes.push(li)
   }
-  conv.append(stream);
+  };
+  showPage();conv.append(older,stream,newer);
+  let pageSeq=0;
+  async function page(params){
+   const ticket=++pageSeq;
+   try{
+    const {contact}=await load(endpoint,params);
+    if(job!==serial||ticket!==pageSeq||contact.name!==name)return false;
+    c.timeline=contact.timeline;c.window=contact.window;showPage();
+    if(!params.around)conv.scrollIntoView({block:"start"});
+    return true
+   }catch{
+    if(job===serial){locateHint.textContent="消息位置已变化，请刷新联系人。";locateHint.hidden=false}
+    return false
+   }
+  }
   const pending=c.tasks.filter(t=>!["done","ignored"].includes(t.status));
   const past=c.tasks.filter(t=>["done","ignored"].includes(t.status));
   const tasks=section("待办"+(pending.length?" · "+pending.length+" 项":""));
   const locateHint=el("small","","muted");locateHint.hidden=true;card.append(locateHint);
-  const locate=t=>{
-   const node=findEvidenceNode(timelineNodes,t);
+  const locate=async t=>{
+   let node=findEvidenceNode(timelineNodes,t);
+   if(t.primary_message&&!timelineNodes.some(n=>n.dataset.eid===t.primary_message)&&(c.window?.earlier||c.window?.later)){
+    if(!await page({around:t.primary_message}))return;
+    node=findEvidenceNode(timelineNodes,t)
+   }
    if(!node){locateHint.textContent="未在当前时间线定位到对应原话气泡。";locateHint.hidden=false;setTimeout(()=>{locateHint.hidden=true},3000);return}
    locateHint.hidden=true;
    conv.open=true;node.scrollIntoView({block:"center",behavior:"smooth"});node.classList.add("highlight");setTimeout(()=>node.classList.remove("highlight"),2600)
@@ -537,7 +613,7 @@ async function detail(name,opt){
   const sourceLink=(block,item)=>{
    if(!item.evidence_id)return;
    if(item.source?.includes("资料卡")){block.append(el("small","来自上方资料卡"));return}
-   if(timelineNodes.some(n=>n.dataset.eid===item.evidence_id)){
+   if(c.window?.earlier||c.window?.later||timelineNodes.some(n=>n.dataset.eid===item.evidence_id)){
     block.append(button("定位原话",()=>locate({primary_message:item.evidence_id})))
    }
   };
@@ -574,6 +650,7 @@ async function detail(name,opt){
   const x=c.insight||{},live=!!(x.portrait&&x.kind!=="已确认档案");
   const insight=personInsight(fc,live),saved=live?insight.querySelector("details"):null;
   if(live){
+   if(x.source==="workbuddy_ai")insight.querySelector("small").textContent="WorkBuddy · "+time(x.saved_at);
    insight.append(el("p",x.portrait));
    if(x.suggestion)insight.append(el("p",x.advice_kind+" · "+x.suggestion,"advice"));
    sourceLink(insight,x);
@@ -778,8 +855,8 @@ function renderReport(root,d,args){
 const insightViews=["profiles","opportunities","resources","matches","network","distribution"];
 function navModes(){
  const active=insightViews.includes(mode)?"profiles":["archive","identity"].includes(mode)?"directory":mode;
- const firstInsight=insightViews.find(k=>available[k]);
- const enabled={directory:true,brief:available.actions,profiles:firstInsight,report:crm?.contacts?.length};
+ const firstInsight=available.deferred?"profiles":insightViews.find(k=>available[k]);
+ const enabled={directory:true,brief:available.actions||available.deferred,profiles:firstInsight,report:crm?.contacts?.length};
  const keys=Object.keys(enabled).filter(k=>enabled[k]||active===k);
  $("modes").replaceChildren(...keys.map(k=>button(sections[k],()=>{
   lastMode="";openMode(k==="profiles"?(firstInsight||mode):k)
@@ -961,6 +1038,12 @@ async function openMode(key,args={}){
  if(key==="draft"&&!args.name){root.append(empty("选择联系人与场景，草稿仅供本人审阅。"));return}
  const waiting=empty("正在读取本机资料…");root.append(waiting);
  try{
+  if(available.deferred&&insightViews.includes(key)){
+   const known=await load("/insights",{view:"availability"});
+   if(ticket!==seq)return;
+   available=known;
+   return openMode(available[key]?key:(insightViews.find(k=>available[k])||"resources"),args)
+  }
   const request={view:key,...args};
   if(key==="resources"&&args.intent&&args.intent!=="search"){request.view="matches";request.mode=args.intent}
   delete request.intent;
@@ -1088,7 +1171,7 @@ async function openMode(key,args={}){
    if(key==="profiles"){
     const x=r.insight;
     if(!x?.portrait)continue;
-    const bar=lineItem(root,r.name,x.kind,x.portrait,x.identity);
+    const bar=lineItem(root,r.name,x.kind,x.portrait,[x.identity,x.source==="workbuddy_ai"?"WorkBuddy · "+time(x.saved_at):""].filter(Boolean).join(" · "));
     if(x.suggestion){
      const next=el("p",null,"advice");
      next.append(el("strong",x.advice_kind+"　"),document.createTextNode(x.suggestion));
@@ -1133,11 +1216,21 @@ $("back-mode").onclick=()=>openMode(lastMode,lastArgs);
 async function refresh(){
  const prevView=view,prevBucket=bucket?bucket.value:null,prevTaskBucket=taskBucket;serial++;$("refresh").disabled=true;
  try{
-  const data=await load("/directory");crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
+  let data=await load("/directory",!crm?{first:true}:null);
+  if(data.crm.first){
+   crm=data.crm;available={deferred:true};directoryRows=contactRows(crm.contacts,friendCards());
+   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
+   $("stamp").textContent="V3.13.0 · "+time(data.generated_at)+" 更新";
+   navModes();renderNav();renderList();
+   data=await load("/directory")
+  }
+  photos.clear();crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="V3.10.0 · "+time(data.generated_at)+" 更新";
+  $("error").textContent="";$("stamp").textContent="V3.13.0 · "+time(data.generated_at)+" 更新";
   const snapshot=crm;
-  load("/insights",{view:"availability"}).then(v=>{
+  if(crm.compact){
+   available={deferred:true};
+  }else load("/insights",{view:"availability"}).then(v=>{
    if(snapshot!==crm)return;
    available=v;navModes();
    if(mode==="directory"&&view==="contacts")renderNav();
@@ -1152,6 +1245,7 @@ async function refresh(){
   bucket=prevBucket!==null&&(view==="tags"||view==="categories")?(view==="tags"?tagGroups:crm[view]).find(r=>r.value===prevBucket)||null:null;
   navModes();if(mode!=="directory"){await openMode(mode,params);return}
   renderMetrics(data);renderNav();renderList();
+  if(view==="care"&&crm.compact)loadCare(crm);
   if(current&&people.has(current))await detail(current);
   else if(current&&current.indexOf("card:")===0){const row=directoryRows.find(x=>x.cardKey===current||"card:"+x.friend_card?.card_id===current);
    if(row?.cardKey)showCardOnlyDetail(row.friend_card,current);else if(row)await detail(row.name);else closeDetail(false)}

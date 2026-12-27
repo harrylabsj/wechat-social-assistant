@@ -1,5 +1,5 @@
 """WSA's read-only, evidence-qualified contact directory for consumer applications."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -30,11 +30,11 @@ def _summary(body, title):
     return "；".join(redact_text(line) for line in lines[-2:])[:160] or "暂无可展示的私聊摘要"
 
 
-def _eligible(conn, path):
+def _eligible(conn, path, *, slim=False):
     """One row per eligible capture. Never infer eligibility from a people row alone."""
     noise = load_local_noise_terms(path)
-    rows = conn.execute("""
-        select a.cid,a.title,c.captured_at,c.source,d.body,p.name as owner,c.person_id as person_id,
+    sql = """
+        select a.cid,a.title,c.captured_at,c.source,{body} as body,p.name as owner,c.person_id as person_id,
                coalesce(t.name,a.title) as display_name, coalesce(l.primary_id,c.person_id) as resolved_person_id,
                l.member_id as link_member_id, l.primary_id as link_primary_id, i.interaction_at, mt.message_at as exact_message_at
           from allowed a join captures c on c.id=a.cid
@@ -49,10 +49,22 @@ def _eligible(conn, path):
            and not exists(select 1 from library_documents x where x.capture_id=c.id and x.zone='待确认')
            and (c.source in ('manual','dashboard-text') or exists(
                  select 1 from ocr_observations o where o.capture_id=c.id and (o.bbox_y>=.94 or o.source='vision-right-validated')))
-         order by julianday(c.captured_at) desc,c.id desc""")
-    for row in rows:
-        if all(direct.acceptable(n) and not _crm_noise_name(n, extra=noise)
-               for n in (row["title"], row["display_name"])):
+         order by julianday(c.captured_at) desc,c.id desc"""
+    if slim:
+        sql=sql.replace("join library_documents d on d.capture_id=c.id and d.zone='正文'", "")
+        sql=sql.replace("trim(d.body)!=''", "exists(select 1 from main.library_documents d where d.capture_id=a.cid and d.zone='正文' and trim(d.body)!='')")
+    from . import directory_index
+    if slim and directory_index.valid(conn):
+        sql = """select r.*, null as body from directory_roster r join allowed a on a.cid=r.cid
+                 order by julianday(r.captured_at) desc,r.cid desc"""
+    checked={}
+    for row in conn.execute(sql.format(body="null" if slim else "d.body")):
+        title,display=row["title"],row["display_name"]
+        if title not in checked:
+            checked[title]=not _crm_noise_name(title,extra=noise) and direct.acceptable(title)
+        if display not in checked:
+            checked[display]=not _crm_noise_name(display,extra=noise) and direct.acceptable(display)
+        if checked[title] and checked[display]:
             yield row
 
 
@@ -92,11 +104,12 @@ def _conversation(conn, groups):
     group_by_cid = group_friends.group_source_map(conn)
     overrides = speech_time.corrections(conn)
     history = defaultdict(list)
-    for cid,body,speaker,instant,stamp in conn.execute("""
+    scope = ",".join(str(int(i)) for i in by_id) or "-1"
+    for cid,body,speaker,instant,stamp in conn.execute(f"""
             select capture_id,body,speaker,message_at,stamp from library_documents
-            where zone='消息' and stamp!='' and message_at is not null order by capture_id,slot"""):
-        if cid in by_id:
-            history[cid].append((body,speaker,instant,stamp))
+            where capture_id in ({scope}) and +zone='消息' and stamp!=''
+            and message_at is not null order by capture_id,slot"""):
+        history[cid].append((body,speaker,instant,stamp))
     group_marks = {}
     if group_by_cid:
         for cid,raw,at in conn.execute("""select c.id,c.raw_text,c.captured_at from captures c
@@ -155,7 +168,10 @@ def _conversation(conn, groups):
 
     history_frames = set()
     overlap_frames=[]
-    for cid, owner, _, at, batch in frames(conn):
+    # Manual/history-only selections never require an OCR viewport or global calibration.
+    needs_frames = any(r["source"] in ("watch","workbuddy-watch","ocr","reprocess")
+                       for r in by_id.values())
+    for cid, owner, _, at, batch in (frames(conn,include_ids=by_id) if needs_frames else ()):
         if cid not in by_id or not batch:
             continue
         seen_frames.add(cid)
@@ -231,14 +247,12 @@ def _conversation(conn, groups):
     return messages
 
 
-def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
-    from . import care, identity_review
-    if maintenance_at is not None:
-        preferences = care.preferences(conn, maintenance_at)
+def _prepare(conn,path,*,slim=False):
+    from . import identity_review
     metadata = _crm_enrichment_map(conn)
     groups_all = defaultdict(list)
     hidden = crm.hidden_names(conn)
-    for row in _eligible(conn, path):
+    for row in _eligible(conn, path, slim=slim):
         if row["title"] in hidden or row["owner"] in hidden or row["display_name"] in hidden:
             continue
         groups_all[row["display_name"]].append(row)
@@ -282,7 +296,23 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
         if cid in card_pub_by_id:
             contact_card_map[cname] = card_pub_by_id[cid]
 
+    return (groups_all,metadata,confirmed_links,people_wechat_ids,group_by_cid,friend_cards_all,
+            aliases,warnings,contact_card_map)
+
+
+def _directory(conn, path, now, requested, *, maintenance_at=None, full=False, prepared=None, names=None):
+    from . import care, portrait, profile_advisor
+    if maintenance_at is not None:
+        preferences = care.preferences(conn, maintenance_at)
+    (groups_all,metadata,confirmed_links,people_wechat_ids,group_by_cid,friend_cards_all,
+     aliases,warnings,contact_card_map) = prepared or _prepare(conn,path)
     groups = groups_all if requested is None else ({requested: groups_all[requested]} if requested in groups_all else {})
+    if names is not None:
+        groups={n:groups_all[n] for n in names if n in groups_all}
+    if prepared is not None:
+        scope=",".join(str(int(r["cid"])) for rows in groups.values() for r in rows) or "-1"
+        bodies=dict(conn.execute(f"select capture_id,body from library_documents where capture_id in ({scope}) and zone='正文'"))
+        groups={n:[dict(r,body=bodies[r["cid"]]) for r in rows] for n,rows in groups.items()}
     messages = _conversation(conn, groups) if groups else {}
     tasks = crm.task_view(conn, groups, messages, now.date().isoformat())
     by_name = defaultdict(list)
@@ -290,7 +320,7 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False):
         by_name[task["name"]].append(task)
     # Only WSA's private evidence may influence recommendations. Do not use
     # scores or summaries computed over the mixed legacy people directory.
-    actions = {r["name"]: r for r in proactive._brief(conn, now)["items"]}
+    actions = {} if prepared is not None else {r["name"]: r for r in proactive._brief(conn, now)["items"]}
     cards = []
     active = followups = count = 0
     for name, rows in groups.items():
@@ -399,3 +429,92 @@ def read_directory(db, *, name=None, portrait_provider=None, maintenance_at=None
         card["outreach_paused"] = name in _blocked_names(path, datetime.now().astimezone())
         card["portrait"] = portrait.build(card, portrait_provider)
     return {"policy": POLICY, "contact": card}
+
+
+class Catalog:
+    """A generation-scoped contact roster. Keep qualified identities, not a million events."""
+    def __init__(self, db, clock):
+        self.path = Path(db).resolve()
+        self.clock = clock
+        with self._reader() as conn:
+            self.prepared = _prepare(conn,self.path,slim=True)
+            self.capabilities = crm22.capabilities(conn)
+            self.listing = self._list(conn)
+
+    def _reader(self):
+        token = direct.ACTIVE.set(True)
+        try:
+            c = direct.connect(self.path.as_uri()+"?mode=ro",uri=True,timeout=3)
+            c.row_factory = sqlite3.Row
+            c.execute("pragma query_only=on")
+            c.execute("begin")
+            return closing(c)
+        finally:
+            direct.ACTIVE.reset(token)
+
+    def _read(self, conn, *, name=None, names=None):
+        token = direct.ACTIVE.set(True)
+        try:
+            return _directory(conn,self.path,self.clock,name,maintenance_at=self.clock,
+                              prepared=self.prepared,names=names,full=True)["crm"]
+        finally:
+            direct.ACTIVE.reset(token)
+
+    def detail(self,name):
+        if name not in self.prepared[0]:
+            return None
+        with self._reader() as conn:
+            return self._read(conn,name=name)["contacts"][0]
+
+    def _list(self,conn):
+        groups,metadata,confirmed,accounts,_,friends,aliases,warnings,linked=self.prepared
+        task_ids={r[0] for r in conn.execute("select distinct capture_id from commitment_sources")}
+        task_names=[n for n,rows in groups.items() if any(r["cid"] in task_ids for r in rows)] if task_ids else []
+        tasks=[]
+        counts=defaultdict(Counter)
+        for i in range(0,len(task_names),64):
+            for task in self._read(conn,names=task_names[i:i+64])["tasks"]:
+                counts[task["name"]][task["status"]]+=1
+                tasks.append(task)
+        cards=[]
+        for name,rows in groups.items():
+            first=rows[0]
+            fields=metadata.get(name,{})
+            item=dict(name=name,last_seen_at=first["captured_at"],tag_list=[],
+                      category="",open_count=0,candidate_count=0)
+            if fields:
+                for field in ("company","role","industry","region","category","priority","wechat_id"):
+                    if fields.get(field):
+                        item[field]=redact_text(fields[field])
+                item["tag_list"]=[redact_text(t) for t in crm.tags(fields.get("tags",""))]
+            if name in counts:
+                item.update(open_count=counts[name]["open"],candidate_count=counts[name]["candidate"])
+            if "preview" in first.keys() and first["preview"]:
+                item["summary"]=first["preview"]
+            if first["interaction_at"]:
+                item["last_interaction_at"]=first["interaction_at"]
+            warning=warnings.get(name)
+            ids={r["resolved_person_id"] for r in rows}
+            if len(ids)>1 or any(r["link_member_id"] is not None and
+                    (r["link_member_id"],r["link_primary_id"]) not in confirmed for r in rows):
+                warning="原有关联需核对"
+            fc=linked.get(name)
+            wx={accounts[r["person_id"]] for r in rows if r["person_id"] in accounts}
+            wx.update(x for x in (fields.get("wechat_id"),(fc or {}).get("wechat_id")) if x)
+            if len({x.strip().casefold() for x in wx})>1:
+                warning="同一档案有多个微信号，请核对"
+            if warning:
+                item["identity_warning"]=warning
+            elif fc:
+                item["friend_card"]={"card_id":fc["card_id"]}
+            if wx and not warning:
+                item["wechat_id"]=next(iter(wx))
+            if name in aliases:
+                item["review_count"]=len(aliases[name])
+            if first["title"]!=name or len(rows)>1:
+                item["source_chats"]=list(dict.fromkeys(r["title"] for r in rows))
+            cards.append(item)
+        caps=self.capabilities
+        return dict(crm=dict(contacts=cards,friend_cards=[dict(f) for f in friends],tasks=tasks,
+                             capabilities=caps,compact=True,**crm.dimensions(cards)),
+                    generated_at=self.clock.isoformat(timespec="seconds"),capabilities=caps)

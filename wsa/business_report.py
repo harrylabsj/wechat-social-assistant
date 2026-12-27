@@ -259,6 +259,8 @@ def save(db, data):
             period TEXT NOT NULL, day TEXT NOT NULL, basis TEXT NOT NULL, snapshot TEXT NOT NULL,
             summary TEXT NOT NULL, actions TEXT NOT NULL, saved_at TEXT NOT NULL,
             PRIMARY KEY(period, day, basis))""")
+        from .ai_review import record, report_input
+        record(conn,"report_"+report["period"],report_input(report),[summary,actions])
         stamp = store.now_iso()
         conn.execute("""INSERT INTO business_reports(period,day,basis,snapshot,summary,actions,saved_at)
             VALUES(?,?,?,?,?,?,?) ON CONFLICT(period,day,basis) DO UPDATE SET

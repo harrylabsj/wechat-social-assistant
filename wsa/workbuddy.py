@@ -13,7 +13,7 @@ from .library import Library
 from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
-OPERATIONS = (*SHARED, "secretary", "save_business_report", "preview_workspace", "apply_workspace", "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
+OPERATIONS = (*SHARED, "secretary", "refresh_index", "save_ai_insight", "save_business_report", "preview_workspace", "apply_workspace", "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
              "set_contact_visibility", "list_hidden_contacts", "preview_contact_link", "link_contacts", "list_contact_links",
              "daily_followup_digest", "maintenance_due",
              "list_crm_suggestions", "preview_crm_changes", "apply_crm_changes", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
@@ -62,6 +62,7 @@ def _search(db, operation, payload):
     key = timeline.normalized(query)
     start = (page-1)*5
     hits = []
+    unreturned = 0
     with closing(direct.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
         from . import crm, group_friends
         conn.execute("pragma query_only=on")
@@ -105,19 +106,41 @@ def _search(db, operation, payload):
                 hits.append(hit)
 
             zone = "消息" if operation=="search_messages" else "正文"
+            from . import directory_index
+            has_frames = zone=="消息" and conn.execute(
+                "select 1 from main.captures c join allowed a on c.id=a.cid "
+                "where c.source in ('watch','workbuddy-watch','ocr','reprocess') limit 1").fetchone()
+            # A mixed stream must merge inferred and archived matches before slicing.
+            # Fully indexed histories can seek directly to any result page.
+            seek = start if not has_frames and not group_map else 0
+            indexed = directory_index.find(conn,key,start+5-seek,seek) if zone=="消息" and not bounds else None
+            if indexed is not None:
+                docids,count = indexed
+                unreturned = count-len(docids)
+                start -= seek
+                window += " and d.id in ("+",".join(str(int(i)) for i in docids or [-1])+")"
             seen_group_cids = set()
             for cid,stamp,name,body,speaker,when,original in conn.execute("""
                     select c.id,c.captured_at,a.title,d.body,d.speaker,d.message_at,d.stamp
                     from library_documents d join captures c on c.id=d.capture_id
-                    join allowed a on a.cid=c.id where d.zone=?
+                    join allowed a on a.cid=c.id where """+("+" if indexed is not None else "")+"""d.zone=?
                     and not exists(select 1 from library_dirty where capture_id=c.id)"""+window, (zone,*stamps)):
                 seen_group_cids.add(cid)
                 add(dict(capture_id=cid,captured_at=stamp,name=name,body=body,
                          speaker=speaker,message_at=when,original_stamp=original,inferred=False))
             if zone == "消息":
-                for item in timeline.reconstruct(conn,**bounds):
-                    add(item)
+                from . import frame_index
+                if has_frames:
+                    prepared = None if bounds else frame_index.candidates(conn,key,group_map)
+                    for item in timeline.reconstruct(conn,prepared=prepared,**bounds):
+                        add(item)
                 if group_map:
+                    if indexed is not None:
+                        window = ""
+                        seen_group_cids.update(r[0] for r in conn.execute("""select g.capture_id
+                            from capture_group_sources g join allowed a on a.cid=g.capture_id
+                            where exists(select 1 from library_documents m
+                            where m.capture_id=g.capture_id and m.zone='消息')"""))
                     for cid,stamp,name,body,speaker,when in conn.execute("""
                             select c.id,c.captured_at,a.title,d.body,d.speaker,d.message_at
                             from library_documents d join captures c on c.id=d.capture_id
@@ -130,7 +153,7 @@ def _search(db, operation, payload):
                                      speaker=speaker or name,message_at=when,inferred=False))
             hits.sort(key=lambda x:(x["message_at"] or x.get("time_anchor") or x["captured_at"],
                                     x["capture_id"]),reverse=True)
-    return dict(items=hits[start:start+5], total=len(hits), page=page, more=start+5<len(hits))
+    return dict(items=hits[start:start+5], total=len(hits)+unreturned, page=page, more=page*5<len(hits)+unreturned)
 
 
 def _recent_captures(db, payload):
@@ -241,6 +264,16 @@ def _dispatch(db, operation, args):
     if {"db_path","db","agent","agent_id","requester","url","command","path","session_scope"}.intersection(data):
         raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
     direct.guard(db, operation, data)
+    if operation == "save_ai_insight":
+        from . import ai_review
+        _confirm(data,"save workbuddy insight")
+        return ai_review.save(db,data)
+    if operation == "refresh_index":
+        from . import frame_index
+        _confirm(data,"refresh local index")
+        if data:
+            raise ValueError("更新索引不接受额外参数。")
+        return frame_index.refresh(db)
     if operation == "save_business_report":
         from . import business_report
         _confirm(data,"save business report")

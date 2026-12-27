@@ -120,6 +120,12 @@ if args.count == 3 && args[2] == "header" {
     let inputTop = CGFloat(chatInputTop(cgImage, left: Int(panel.minX), header: Int(panel.height)))
     area = CGRect(x: left, y: panel.height, width: width-left,
                   height: max(1, inputTop - panel.height))
+    // Incremental requests can only shrink the independently validated chat pane.
+    if args[4].hasPrefix("tail:") {
+        guard let top = Int(args[4].dropFirst(5)), CGFloat(top) >= area.minY,
+              CGFloat(top) < area.maxY - 32 else { exit(64) }
+        area = CGRect(x: area.minX, y: CGFloat(top), width: area.width, height: area.maxY - CGFloat(top))
+    }
 } else if args.count != 2 {
     exit(64)
 }

@@ -278,9 +278,14 @@ def connect(*args, **kwargs):
     try:
         conn.execute("pragma trusted_schema=off")
         conn.execute("pragma temp_store=memory")
+        conn.execute("pragma mmap_size=268435456")
         conn.execute("begin")
         conn.execute("create temp table allowed(cid integer primary key,owner integer,title text)")
-        conn.executemany("insert into allowed values(?,?,?)", visible(conn))
+        from . import directory_index
+        if directory_index.valid(conn):
+            conn.execute("insert into allowed select cid,owner,title from main.directory_scope")
+        else:
+            conn.executemany("insert into allowed values(?,?,?)", visible(conn))
         # Freeze a positive list. Do not let older sidebar labels, corrected private
         # screen previews, or group-derived tasks leak through a secondary query.
         tables = {r[0] for r in conn.execute("select name from main.sqlite_master where type='table'")}

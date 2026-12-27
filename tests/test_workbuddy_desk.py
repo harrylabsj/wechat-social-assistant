@@ -101,6 +101,77 @@ class WorkbenchTests(unittest.TestCase):
         self.assertTrue(insight["suggestion"])
         self.assertIn(insight["evidence_id"], {m["evidence_id"] for m in contact["timeline"]})
 
+    def test_snapshot_shared_and_hidden_contact_invalidates_detail(self):
+        from unittest.mock import patch
+        from wsa import contact_directory, crm
+        self.setUpServer()
+        token = self.server.key
+        headers = {"X-WSA-Desk":token}
+        with patch.object(contact_directory,"read_directory",wraps=contact_directory.read_directory) as read:
+            _, listing = self.request("/directory",**headers)
+            ref = json.loads(listing)["crm"]["contacts"][0]["ref"]
+            for view in ("summary","availability","quality","quality"):
+                self.assertEqual(self.request("/insights",**headers,**{"X-WSA-Query":json.dumps({"view":view})})[0],200)
+            self.assertEqual(self.request("/person/"+ref,**headers)[0],200)
+            self.assertEqual(read.call_count,1)
+        workbuddy.call(self.db,"set_contact_visibility",dict(name="张三",visible=False,
+                       confirmed=True,confirmation_text=crm.VISIBILITY_CONFIRM))
+        self.assertEqual(self.request("/person/"+ref,**headers)[0],404)
+        self.assertNotIn("张三",self.request("/directory",**headers)[1])
+        self.assertEqual(self.request("/avatar/1")[0],403)
+
+    def test_timeline_paging_and_anchor(self):
+        from urllib.parse import quote
+        rows=[dict(evidence_id=str(i),direction="incoming",group_name=None) for i in range(75)]
+        result=dict(contact=dict(timeline=rows))
+        def page(**args):
+            return desk.timeline_page(result,quote(json.dumps(args)))["contact"]
+        self.assertEqual(page()["timeline"],rows[-30:])
+        self.assertEqual(page(before="45")["timeline"],rows[15:45])
+        self.assertEqual(page(after="59")["timeline"],rows[60:])
+        self.assertIn(rows[3],page(around="3")["timeline"])
+        self.assertEqual(page()["window"]["incoming"],75)
+        with self.assertRaises(ValueError):
+            page(around="missing")
+
+    def test_same_desk_content_and_database_share_service(self):
+        from unittest.mock import patch
+        import shutil
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            for name in ("desk.py","desk.html","bridge.py"):
+                shutil.copy2(BASE/name,root/name)
+            db=root/"social.db"
+            old=desk.state_path(db)
+            with patch.object(desk,"HERE",root):
+                self.assertEqual(old,desk.state_path(db))
+                self.assertNotEqual(old,desk.state_path(root/"second.db"))
+                (root/"desk.html").write_text("changed")
+                self.assertNotEqual(old,desk.state_path(db))
+
+    def test_compact_directory_keeps_detail_private_and_refreshes(self):
+        from unittest.mock import patch
+        from urllib.parse import quote
+        from wsa import directory_index
+        self.setUpServer()
+        headers={"X-WSA-Desk":self.server.key}
+        with patch.object(directory_index,"large",return_value=True):
+            directory_index.rebuild(self.db)
+            code,data=self.request("/directory",**headers,**{"X-WSA-Query":quote('{"first":true}')})
+            self.assertEqual(code,200)
+            self.assertNotIn("详情专属备注",data)
+            listing=json.loads(data)["crm"]
+            self.assertEqual(listing["total"],1)
+            ref=listing["contacts"][0]["ref"]
+            self.assertNotIn("timeline",listing["contacts"][0])
+            code,data=self.request("/person/"+ref,**headers)
+            self.assertEqual(code,200)
+            self.assertEqual(json.loads(data)["contact"]["notes"],"详情专属备注")
+            ingest_capture(self.db,contact_hint="李四",raw_text="李四：新对话",source="manual")
+            code,data=self.request("/directory",**headers)
+            self.assertEqual(code,200)
+            self.assertEqual(len(json.loads(data)["crm"]["contacts"]),2)
+
     def test_read_only_directory_and_detail(self):
         self.setUpServer()
         status,page=self.request("/contacts")

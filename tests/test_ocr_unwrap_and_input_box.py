@@ -7,6 +7,34 @@ from wsa.observations import OCRObservation
 
 
 class OcrUnwrapAndInputBoxTests(unittest.TestCase):
+    def test_tail_pass_rechecks_overlap_and_falls_back_on_scroll(self):
+        from wsa.ocr import _changed_tail
+        state={}
+        def row(text,y):
+            return OCRObservation(text,.99,.30,y,.15,.03)
+        rows=(row("早上好",.8),row("上次报价",.5))
+        all_rows=rows+(row("新需求",.18),)
+        calls=[]
+        pixels=bytearray(1000*4*10)
+        def scan(mode):
+            calls.append(mode)
+            if len(calls)==1:
+                return rows
+            return all_rows if mode=="discard" else all_rows[1:]
+        def run(key="private"):
+            return _changed_tail(state,key,pixels,10,1000,2,scan)
+        self.assertEqual(run(),rows)
+        self.assertEqual(run(),rows)
+        self.assertEqual(len(calls),1)
+        pixels[790*40+20]=1
+        self.assertEqual(run(),all_rows)
+        self.assertTrue(calls[-1].startswith("tail:"))
+        pixels[100*40+20]=1
+        self.assertEqual(run(),all_rows)
+        self.assertEqual(calls[-1],"discard")
+        self.assertEqual(run("different"),all_rows)
+        self.assertEqual(len(calls),4)
+
     def test_join_bubble_rows_unwraps_soft_wrap_and_preserves_real_breaks(self):
         # Soft-wrapped Chinese paragraph inside a wide bubble should join without newline.
         soft_rows = [

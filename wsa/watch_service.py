@@ -643,7 +643,7 @@ def _save_window(db, session, policy):
         return path, frame_archive.identity(path), at.isoformat(timespec="seconds"), header
 
 
-def _recognize_saved(db, session, policy, saved):
+def _recognize_saved(db, session, policy, saved, memo=None):
     """Process only a verified private conversation from an immutable copy."""
     path, receipt, stamp, header = saved
     if not receipt or not _allowed(db, session, policy):
@@ -664,9 +664,20 @@ def _recognize_saved(db, session, policy, saved):
                 shutil.copyfileobj(src, dest)
         if frame_archive.identity(path) != receipt:
             return "cancelled"
+        # The single OCR worker owns this state. Never skip archiving or a failed read.
+        if memo is not None:
+            with frame.open("rb") as handle:
+                key = (session, repr(header), hashlib.file_digest(handle,"sha256").digest())
+            if memo.get("key")==key and time.monotonic()-memo["checked"] < 60:
+                return "unchanged"
+            previous = memo.pop("pane",None)
+            memo.clear()
         reasons = []
+        delta = {}
+        if memo is not None and not header and sys.platform=="darwin":
+            delta["incremental"] = {"pane":previous}
         text = (recognize_crop(frame, header) if header else
-                ocr_image(frame, retain=False, on_skip=reasons.append))
+                ocr_image(frame, retain=False, on_skip=reasons.append, **delta))
         if text is None or not str(text).strip():
             reason = reasons[0] if reasons else "empty_body"
             if not header and reason in _FRIEND_CARD_FALLBACK_REASONS:
@@ -682,6 +693,8 @@ def _recognize_saved(db, session, policy, saved):
             return "cancelled"
         from .timeline import repeated_capture
         if repeated_capture(db, text, stamp):
+            if memo is not None:
+                memo.update(key=key,checked=time.monotonic(),**delta.get("incremental",{}))
             return "duplicates"
         try:
             connector = "windows-window-capture" if sys.platform == "win32" else "macos-window-capture"
@@ -690,6 +703,8 @@ def _recognize_saved(db, session, policy, saved):
                                     perception_connector=connector, capture_backend="auto")
         except EmptyCaptureError:
             return "filtered:empty_body"
+        if memo is not None:
+            memo.update(key=key,checked=time.monotonic(),**delta.get("incremental",{}))
         return "inserted" if result.inserted else "duplicates"
 
 
@@ -764,6 +779,18 @@ def run(db, log):
     _write(db, "service", info)
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wsa-ocr")
     jobs = deque()
+    memo = {}
+    index_dirty = False
+    if db.is_file():
+        try:
+            from . import directory_index
+            with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
+                index_dirty = directory_index.large(reader) and not directory_index.valid(reader)
+        except sqlite3.Error as exc:
+            log("index_probe",type(exc).__name__)
+    next_index = 0.0
+    index_job = None
+    index_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wsa-local-index")
     try:
         log("start", "managed foreground WeChat watch")
         while True:
@@ -781,10 +808,26 @@ def run(db, log):
                 info["ocr_pending"] = len(jobs)
                 try:
                     outcome = job.result()
+                    if outcome == "inserted":
+                        index_dirty = True
                     _report(db, info, log, outcome)
                 except Exception as exc:
                     _record_error(db, info, log, exc, stage="ocr", log_action="ocr_error")
             try:
+                if index_job and index_job.done():
+                    try:
+                        stats = index_job.result()
+                        index_dirty |= bool(stats.get("retry"))
+                        info["indexed_frames"] = stats.get("indexed",0)
+                    except Exception as exc:
+                        log("index_retry",type(exc).__name__)
+                        index_dirty = True
+                    index_job = None
+                if index_dirty and not jobs and index_job is None and time.monotonic()>=next_index:
+                    from .frame_index import refresh
+                    index_job = index_pool.submit(refresh,db)
+                    next_index = time.monotonic()+30
+                    index_dirty = False
                 cleanup.tick()
                 if reminder is not None:
                     reminder.tick(menu, current["brief_at"], paused=phase == "paused")
@@ -796,6 +839,7 @@ def run(db, log):
             menu.update("error" if failure and phase == "running" else phase)
             now = time.monotonic()
             if _capture_changed(current, policy) or phase != "running":
+                memo = {}
                 previous = None
                 last_check = last_frame = float("-inf")
                 backoff_until = 0.0
@@ -810,6 +854,7 @@ def run(db, log):
                 try:
                     app_name = frontmost_app_status().name
                     if app_name not in WECHAT_APPS:
+                        memo = {}
                         previous = None
                         reason = "screen_locked" if app_name in {"loginwindow", "ScreenSaverEngine", "screensaver"} else "background_app"
                         if now - last_skip_report >= max(3, policy["interval_seconds"]):
@@ -827,7 +872,7 @@ def run(db, log):
                                 info["saved_frames"] += 1
                                 info["last_saved_at"] = saved[2]
                                 if len(jobs) < 8:
-                                    jobs.append(pool.submit(_recognize_saved, db, info["session"], policy, saved))
+                                    jobs.append(pool.submit(_recognize_saved, db, info["session"], policy, saved, memo))
                                 else:
                                     info["ocr_skipped"] = info.get("ocr_skipped", 0) + 1
                                     info["last_gap_at"] = saved[2]
@@ -837,6 +882,8 @@ def run(db, log):
                                 log("snapshot", "saved")
                         else:
                             result, previous = _frame(db, info["session"], policy, previous)
+                            if result == "inserted":
+                                index_dirty = True
                             _report(db, info, log, result)
                 except (CaptureError, EmptyCaptureError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                     previous = None
@@ -849,6 +896,7 @@ def run(db, log):
             time.sleep(min(.5, delay) if delay > 0 else .5)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
+        index_pool.shutdown(wait=True, cancel_futures=True)
         if reminder is not None:
             reminder.close()
         menu.close()

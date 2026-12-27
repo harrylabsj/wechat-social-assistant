@@ -97,13 +97,13 @@ def stats(events):
                         sorted(themes.items(),key=lambda pair:-len(pair[1]))[:5]])
 
 
-def archive(db,args):
+def archive(db,args,*,directory=None):
     from .contact_directory import read_directory
     from . import profile_advisor
     from contextlib import closing
     import sqlite3
     from pathlib import Path
-    data=read_directory(db,full=True)["crm"]
+    data=(directory or read_directory(db,full=True))["crm"]
     # Only pass private, attributed messages to the existing suggestion engine.
     proposals=defaultdict(list)
     with closing(sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True)) as conn:

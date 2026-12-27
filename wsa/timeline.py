@@ -995,7 +995,15 @@ class Stream:
         return matches
 
 
-def frames(conn, since=None, until=None, watch_only=False):
+def frames(conn, since=None, until=None, watch_only=False, *, build=None, include_ids=None):
+    from . import frame_index
+    if build is None and not (since or until or watch_only):
+        indexed = frame_index.cached(conn)
+        if indexed is not None:
+            for frame in indexed:
+                if include_ids is None or frame[0] in include_ids:
+                    yield frame
+            return
     where, args = [], []
     if since:
         where.append("julianday(c.captured_at)>=julianday(?)")
@@ -1031,11 +1039,7 @@ def frames(conn, since=None, until=None, watch_only=False):
     saved = {}
     if _bp.has_layouts(conn):
         saved = {r[0]: r[1] for r in conn.execute("select capture_id,boxes from capture_bubble_layouts")}
-    image_paths = {}
-    try:
-        image_paths = {r[0]: r[1] for r in conn.execute("select id, image_path from captures").fetchall()}
-    except Exception:
-        image_paths = {}
+
     # Only explicit, still-active user links share a viewport. A display
     # name or an unconfirmed legacy link is not sufficient evidence.
     aliases = {}
@@ -1086,11 +1090,30 @@ def frames(conn, since=None, until=None, watch_only=False):
             calib[tx] = (pair[0], pair[1], C)
 
     for cid, owner, name, at, layout, tx, _, _, stamp_iso in prepared:
+        if include_ids is not None and cid not in include_ids:
+            continue
         geom = calib.get(tx)
+        key = aliases.get(owner, (owner, layout.title))
+        if build is not None and cid in saved:
+            old,fresh = build
+            sig = frame_index._digest([frame_index.VERSION,key,name,stamp_iso,geom,saved[cid],
+                                       [vars(o) for o in layout.body]])
+            if cid in old and old[cid][0]==sig:
+                try:
+                    frame = frame_index._unpack(cid,old[cid][1])
+                except (KeyError,TypeError,ValueError):
+                    pass
+                else:
+                    fresh[cid] = old[cid]
+                    yield frame
+                    continue
         if cid in saved:
             bboxes = json.loads(saved[cid])
         else:
-            img_p = image_paths.get(cid)
+            try:
+                img_p = conn.execute("select image_path from captures where id=?", (cid,)).fetchone()[0]
+            except sqlite3.OperationalError:
+                img_p = None
             img_path = Path(img_p) if img_p and Path(img_p).is_file() else _bp.find_image_for_timestamp(db_path, stamp_iso)
             bboxes = _bp.detect_bubble_boxes(img_path) if img_path is not None else None
         batch = bubbles(layout, at, geom=geom, bboxes=bboxes)
@@ -1098,17 +1121,19 @@ def frames(conn, since=None, until=None, watch_only=False):
             if bubble.slots:
                 top = max((layout.body[i] for i in bubble.slots), key=lambda r: r.bbox_y)
                 bubble.position = (top.bbox_x, top.bbox_y)
-        key = aliases.get(owner, (owner, layout.title))
-        yield cid, key, layout.title if name in UNASSIGNED else name, at, batch
+        frame = (cid, key, layout.title if name in UNASSIGNED else name, at, batch)
+        if build is not None and cid in saved:
+            fresh[cid] = (sig,frame_index._pack(frame))
+        yield frame
 
 
-def reconstruct(conn, since=None, until=None, watch_only=False):
+def reconstruct(conn, since=None, until=None, watch_only=False, *, prepared=None):
     from . import speech_time
     from .privacy import redact_text
     live = {r[0] for r in conn.execute("select id from captures where source in ('watch','workbuddy-watch')")}
     stream = Stream()
     screens, batches = [], {}
-    for cid, owner, name, at, batch in frames(conn, since, until, watch_only):
+    for cid, owner, name, at, batch in (prepared if prepared is not None else frames(conn, since, until, watch_only)):
         emitted = {}
         for msg in stream.delta(owner, at, batch):
             if is_file_bubble_body(msg.body, getattr(msg, "kind", "text")):

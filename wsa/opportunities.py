@@ -90,6 +90,35 @@ def explicit_signal(kind,text):
     return any(signal_strength(kind,text,m) for m in re.finditer(pattern,text))
 
 
+class DiscoveryCache:
+    """Desk-local only. Validate all inputs, then reuse unchanged commercial threads."""
+    def __init__(self):
+        self.entries = {}
+
+    def discover(self,cards,history,*,all_signals=False):
+        from copy import deepcopy
+        decisions = {}
+        for key, value in history.items():
+            if key[2]=="opportunity":
+                decisions.setdefault(key[0],[]).append((key,value))
+        result=[]
+        for card in cards:
+            if not eligible(card):
+                continue
+            events=incoming(card)
+            if not events:
+                continue
+            fingerprint=digest([card["name"],card.get("company"),events,all_signals,
+                                any(t.get("lifecycle_hint") for t in card.get("tasks",())),
+                                [decisions.get(e["capture_id"]) for e in events]])
+            if fingerprint not in self.entries:
+                if len(self.entries)>=512:
+                    self.entries.pop(next(iter(self.entries)))
+                self.entries[fingerprint]=discover([card],history,all_signals=all_signals)
+            result.extend(deepcopy(self.entries[fingerprint]))
+        return sorted(result,key=lambda r:(not r["active"],r["due"] or "9999",-r["score"],r["name"]))
+
+
 def discover(cards,history, *, all_signals=False):
     found=[]
     for c in cards:

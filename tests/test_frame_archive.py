@@ -85,6 +85,19 @@ class ScheduledFrameTests(unittest.TestCase):
     def read(self,saved):
         return self.service._recognize_saved(self.db,'mock',self.policy,saved)
 
+    def test_skip_identical_archived_ocr_but_periodically_recheck(self):
+        state={}
+        self.ocr.return_value="张三\n明天见面"
+        def check():
+            return self.service._recognize_saved(self.db,"mock",self.policy,self.grab(),state)
+        self.assertEqual(check(),"inserted")
+        self.assertEqual(check(),"unchanged")
+        self.ocr.assert_called_once()
+        state["checked"]-=61
+        self.assertEqual(check(),"duplicates")
+        self.assertEqual(self.ocr.call_count,2)
+        self.assertEqual(len(list((self.db.parent/"captures").glob("*.png"))),3)
+
     def test_repeated_frame_stored_before_ocr(self):
         first=self.grab()
         second=self.grab()

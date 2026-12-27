@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 
-VERSION = "3.10.0"
+VERSION = "3.13.0"
 READ = {
     "secretary", "preview_workspace", "preview_contact_link",
     "open_workbench",
@@ -20,7 +20,7 @@ READ = {
     "recent_messages", "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
-    "save_business_report",
+    "save_business_report", "refresh_index", "save_ai_insight",
     "apply_workspace",
     "update_contact_profiles", "set_contact_visibility", "link_contacts", "scan_crm_tasks", "apply_crm_changes", "import_friend_card", "update_friend_card",
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",

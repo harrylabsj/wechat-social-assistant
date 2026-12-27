@@ -134,6 +134,37 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(len(stream.add("A", self.now + timedelta(days=1), msgs[1:])), 5)
         self.assertFalse(stream.add("A", self.now + timedelta(days=4), msgs[1:]))
 
+    def test_search_index_reuses_unchanged_frames_and_invalidates_ocr(self):
+        from wsa import store, frame_index
+        def add(name):
+            self.add(screen(name))
+            with store.connect(self.db) as c:
+                c.execute("insert into capture_bubble_layouts(capture_id,boxes) values((select max(id) from captures),'[]')")
+        def search():
+            return workbuddy.call(self.db,"search_messages",{"query":"第一行"})
+        add("张三")
+        before=search()
+        self.assertTrue(before["items"])
+        self.assertEqual(frame_index.refresh(self.db)["changed"],1)
+        with patch.object(timeline,"bubbles",side_effect=AssertionError):
+            self.assertEqual(search(),before)
+            self.assertEqual(frame_index.refresh(self.db)["changed"],0)
+        add("李四")
+        self.assertEqual(frame_index.refresh(self.db)["changed"],1)
+        self.assertEqual(search()["total"],2)
+        with store.connect(self.db) as c:
+            c.execute("update ocr_observations set text='新内容' where text='第一行'")
+        self.assertEqual(search()["total"],0)
+        from wsa import messages
+        with store.connect(self.db) as c:
+            for (cid,) in c.execute("select capture_id from library_dirty").fetchall():
+                messages.refresh(c,cid)
+        self.assertEqual(frame_index.refresh(self.db)["changed"],2)
+        self.assertEqual(search()["total"],0)
+        with store.connect(self.db) as c:
+            c.execute("delete from captures")
+            self.assertEqual(c.execute("select count(*) from frame_terms").fetchone()[0],0)
+
     def test_workbuddy_read_only_isolation(self):
         import sqlite3
         from contextlib import closing

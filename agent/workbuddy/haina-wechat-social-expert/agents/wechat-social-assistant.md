@@ -174,13 +174,21 @@ capture_friend_cards 开启时（默认开启），自动识别右侧资料区�
 
 - 用户询问人脉洞察、人物画像或合作推进时，使用 secretary 的 profiles 视图。每人先给一句 insight.portrait，再按需给 insight.suggestion。区分合作推进和交流切入，活动邀请、文章与话题不能证明职业或购买意向。使用 insight.evidence_id 核对依据，未提供建议时不要额外推销或发送消息。匿名汇总用 profile_summary 的 portraits、cooperation，后者为建议人数，不代表活跃商机数。
 
+## V3.13.0 增量分析与按需更新
+
+- 只查看时查已有资料，不创建报告、画像或计划。用户要求生成并保存 AI 画像或合作建议时，先执行 secretary {"view":"ai_plan","name":"目标联系人"}。批量分析省略 name。reusable 为可复用数，不重复生成。只为 items 内的待更新项使用 WorkBuddy 默认模型。每次最多五人，保存后重新读第一页。没有证据就跳过。
+- 只据 facts 的分类与领域写一句中文画像和一项具体建议，不写姓名、价格、原话、联系方式，不把话题当成职业或明确需求。advice 为空时建议必须为空字符串。调用 save_ai_insight，传 {"ref":"原样复制","snapshot":"原样复制","portrait":"画像","suggestion":"建议","confirmed":true,"confirmation_text":"save workbuddy insight"}。按人分别校验，每段 3 至 220 字。回读 ai_plan 核对 reusable。证据变更或超过 30 天时才重新生成。没有用户写入授权不得保存。
+- 已获授权的每日自动报告任务调用 secretary {"view":"report_queue"}。只处理授权周期内的 items，每天检查昨日，周一同时检查上周，月初同时检查上月。skipped 里的周期不要再次生成，失败时可在当天重试。
+- 生成经营日报、周报或月报（包括已获授权的 WorkBuddy 定时任务）先查 secretary {"view":"ai_plan","period":"week","basis":"inclusive"}，可传 day。status=reuse 直接使用 saved_report；empty 跳过；generate 用 facts 生成并按下方流程保存、回读。定时任务由 WorkBuddy 执行上述检查和生成，无需打开网页，不自动联系任何人。未指定时间或授权时不自行新建定时任务。
+- secretary {"view":"ai_usage"} 返回已保存结果数及业务输入输出字符量，无法代表实际令牌和计费。采集写入后后台增量维护本机索引。用户明确要求重建时可用 refresh_index {"confirmed":true,"confirmation_text":"refresh local index"}。工作台只读，数据未变化时复用结果。
+
 ## V3.10.0 通讯录详情
 
 - 查看联系人时，按朋友资料卡、人脉洞察、待办、谈话时间线的顺序展示已有信息。私聊来信是时间线的一部分，不重复计数。能识别的大众点评店铺分享只展示店名与分店名，不把卡片上的促销或榜单当作发言。
 
 ## V3.9.0 经营分析与 AI 经营报告
 
-- 用户问经营情况、日报、周报、月报或要求 AI 经营报告时，先调用本专家内置的 secretary，参数示例 {"view":"report","period":"week","basis":"inclusive"}。period 可选 day、week、month，day 为截至日 YYYY-MM-DD。basis 默认 inclusive 含估算，也可 confirmed 仅已确认日期。数据只读，不收集原文或姓名用于生成汇总。
+- 用户只读查询经营情况或已保存的日报、周报、月报时，先调用本专家内置的 secretary，参数示例 {"view":"report","period":"week","basis":"inclusive"}。period 可选 day、week、month，day 为截至日 YYYY-MM-DD。basis 默认 inclusive 含估算，也可 confirmed 仅已确认日期。数据只读，不收集原文或姓名用于生成汇总。
 - 用户要求 AI 经营报告时，作为 WorkBuddy 助手直接根据此次返回的汇总，用中文写一段短报告。先说最值得关注的变化与数字，再给最多两条针对本期的建议。不要复读所有数字，不报告没有依据的原因、金额、预测和成交。报告中注明统计期与日期口径。引用 activity、comparison 和 trend，勿把兼容字段 current 中的严格口径与含估算数据相加。first_observed 是首次采集。只在有对比数据时陈述增减。
 - relationships 的 warming、cooling、returning 是互动频率线索，不代表感情或个人态度。outbound 或 inbound 表示本期至少 10 条且单侧达 80%，不按升温或降温解释。仅当需要具体联系人时查询 {"view":"relationship_changes","period":"week","basis":"inclusive","kind":"warming"}，kind 可省略，page 从 1 开始。接续同一周期和口径，列出互动天数、双向性与估算提示。不要把缺采说成疏远，不自动联系任何人。
 - conversion 为本期首次记录的商机按截至日阶段分类，weak 只作待核实线索，不能纳入 qualified 分母。win_percent 为空时不要输出百分比。prior_conversion 按相同截止日统计上期首次记录的商机，不能推断收入或本期新增成交笔数。

@@ -554,7 +554,50 @@ def _needs_build(source: Path, binary: Path) -> bool:
     return source_mtime > binary_mtime
 
 
-def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
+def _changed_tail(state, key, pixels, width, height, left, scan):
+    """Reuse a stationary prefix only with a matching OCR overlap and an unchanged header."""
+    import hashlib
+    stride = width*4
+    buf = memoryview(pixels)
+    bands = []
+    for y in range(0,height,32):
+        digest = hashlib.sha256()
+        for j in range(y,min(height,y+32)):
+            digest.update(buf[j*stride+left*4:(j+1)*stride])
+        bands.append(digest.digest())
+    now = time.monotonic()
+    previous = state.pop("pane",None)
+    if previous and previous[0]==key and now-previous[3]<60:
+        _, prior, rows, checked = previous
+        change = next((i*32 for i,(a,b) in enumerate(zip(prior,bands)) if a!=b),None)
+        if change is None:
+            state["pane"]=previous
+            return rows
+        # Leave an unchanged line inside the new pass. A scroll, a tall bubble
+        # across the cut or uncertain OCR falls back to a full reading.
+        boxes = [(round(height*(1-r.bbox_y-r.bbox_height)),round(height*(1-r.bbox_y)),r)
+                 for r in rows if r.bbox]
+        stable = [(a,b,r) for a,b,r in boxes if b < change-12]
+        if len(stable)>=2:
+            top = stable[-1][0]-20
+            if top>height*.28 and top<height*.78 and not any(a-6<=top<=b+6 for a,b,_ in boxes):
+                try:
+                    tail = scan("tail:"+str(top))
+                except CaptureError:
+                    tail = ()
+                if tail and tail[0].bbox and tail[0].text==stable[-1][2].text and abs(
+                        tail[0].bbox_y-stable[-1][2].bbox_y)<.005 and any(
+                        r.bbox and height*(1-r.bbox_y)>=change for r in tail):
+                    merged = tuple(r for a,b,r in boxes if b<top)+tuple(tail)
+                    state["pane"]=(key,bands,merged,checked)
+                    return merged
+    body = scan("discard")
+    if body:
+        state["pane"]=(key,bands,body,now)
+    return body
+
+
+def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False, incremental=None):
     """Inspect the same immutable snapshot twice. Only OCR the chat if the header passes."""
     if platform.system() == "Windows":
         from . import windows_capture
@@ -589,6 +632,7 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
         if abs(width-old_width*(1-x))>2 or not .35 <= height/old_height <= .87:
             raise CaptureError("私聊截图裁剪尺寸异常", stage="ocr", code="crop_mismatch")
         return title, search, x, height/old_height
+    pane = None
     body_path = Path(image_path)
     detected_emojis = []
     masked_tmp = None
@@ -617,6 +661,7 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
                     masked_tmp = Path(tmp_name)
                     masked_tmp.write_bytes(windows_capture.encode_png_rgba(img_w, img_h, full_masked))
     except (OSError, ValueError):
+        pane = None
         detected_emojis = []
         masked_tmp = None
 
@@ -629,6 +674,10 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False):
             if retain:
                 # Retain the cropped private body image (with emoji mask applied) on disk.
                 scan("body", str(x), "crop")
+        elif incremental is not None and not retain and pane and panel:
+            scope = (title.text,x,img_w,img_h,pane,b_bottom)
+            body = _changed_tail(incremental,scope,img_rgba,img_w,img_h,int(img_w*x),
+                                 lambda mode:scan("body",str(x),mode))
         else:
             body = scan("body", str(x), "retain" if retain else "discard")
     finally:
@@ -735,6 +784,7 @@ def ocr_group_window(image_path: Path | str) -> tuple[str, float, tuple[OCRObser
     if not right_rows:
         return None
     pane_left = float(right_rows[0].source.partition("@")[2])
+    pane = None
     body_path = Path(image_path)
     detected_emojis = []
     masked_tmp = None

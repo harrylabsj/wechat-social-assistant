@@ -9,11 +9,11 @@ from collections import Counter
 from .contact_directory import read_directory
 
 
-def snapshot(db,now=None,*,through=None):
+def snapshot(db,now=None,*,through=None,directory=None):
     clock=now or datetime.now().astimezone()
     path=Path(db).resolve()
-    directory=read_directory(path,maintenance_at=clock,full=True)
-    cards=directory["crm"]["contacts"]
+    directory=directory or read_directory(path,maintenance_at=clock,full=True)
+    cards=[dict(c) for c in directory["crm"]["contacts"]]
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as conn:
         conn.execute("pragma query_only=on")
         conn.execute("begin")
@@ -28,10 +28,10 @@ def snapshot(db,now=None,*,through=None):
     return cards,history,events
 
 
-def query(db,args,*,now=None):
+def query(db,args,*,now=None,directory=None,opportunity_cache=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by","bucket"},"resources":{"query"},
+    allowed={"report_queue":{"basis"},"ai_plan":{"name","period","day","basis"},"ai_usage":set(),"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by","bucket"},"resources":{"query"},
              "matches":{"mode","query"},"introduction":{"need","provider"},"action_draft":{"name","anchor"},"opportunity_draft":{"name","id","anchor"},"distribution":set(),"network":{"start","end"},"report":{"period","day","basis"},"relationship_changes":{"period","day","basis","kind"},"draft":{"name","scene","topic"},
              "brief":{"section"},"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
@@ -40,14 +40,44 @@ def query(db,args,*,now=None):
     if type(page) is not int or not 1<=page<=100000 or any(
             not isinstance(v,str) or not v.strip() or len(v)>120 for k,v in args.items() if k!="page"):
         raise ValueError("请核对页码和查询条件。")
+    if view=="report_queue":
+        # WorkBuddy owns the schedule. Only prepare completed periods; no local timer.
+        from datetime import timedelta
+        basis=args.get("basis","inclusive")
+        end=(clock.date()-timedelta(days=1)).isoformat()
+        periods=["day"]
+        if clock.weekday()==0:
+            periods.append("week")
+        if clock.day==1:
+            periods.append("month")
+        directory=directory or read_directory(db,maintenance_at=clock,full=True)
+        jobs=[query(db,dict(view="ai_plan",period=p,day=end,basis=basis),now=clock,
+                    directory=directory,opportunity_cache=opportunity_cache) for p in periods]
+        return dict(view=view,day=end,items=[job for job in jobs if job["status"]=="generate"],
+                    skipped={job["period"]:job["status"] for job in jobs if job["status"]!="generate"})
+    if view=="ai_usage":
+        from .ai_review import usage
+        return usage(db)
+    if view=="ai_plan" and "period" in args:
+        from .ai_review import report_plan
+        if "name" in args:
+            raise ValueError("报告仅支持匿名统计。")
+        return report_plan(query(db,dict(args,view="report"),now=clock,directory=directory,
+                                 opportunity_cache=opportunity_cache))
+    if view=="ai_plan" and ("basis" in args or "day" in args):
+        raise ValueError("生成报告请提供周期。")
     if view=="identity":
         from .identity_review import audit
         return audit(db,args)
     if view in ("archive","archive_summary"):
         from .backfill import archive
-        return archive(db,args)
+        return archive(db,args,directory=directory)
     def output(rows,**more):
         return dict(view=view,page=page,total=len(rows),items=rows[(page-1)*20:page*20],more=len(rows)>page*20,**more)
+    def discover(cards,history,*,all_signals=False):
+        if opportunity_cache is None:
+            return opportunities.discover(cards,history,all_signals=all_signals)
+        return opportunity_cache.discover(cards,history,all_signals=all_signals)
     if view in ("report","relationship_changes"):
         from . import business_report
         day = date.fromisoformat(args["day"]) if args.get("day") else clock.date()
@@ -55,7 +85,7 @@ def query(db,args,*,now=None):
             raise ValueError("日期超出可查询范围。")
         period = args.get("period","week")
         basis = args.get("basis","inclusive")
-        cards,history,events = snapshot(db,clock,through=day)
+        cards,history,events = snapshot(db,clock,through=day,directory=directory)
         cards=list(insights.analysis_cards(cards))
         if view=="relationship_changes":
             kind=args.get("kind")
@@ -67,11 +97,16 @@ def query(db,args,*,now=None):
         # retroactively change a historical business cohort.
         visible = [dict(c,timeline=[e for e in c["timeline"] if e["capture_date"]<=day.isoformat()])
                    for c in cards if business_report._eligible(c)]
-        opps=opportunities.discover(visible,history)
+        opps=discover(visible,history)
         result=business_report.build([c for c in cards if business_report._eligible(c)],opps,events,
                                      period,day,basis)
         return business_report.attach(db,result)
-    cards,history,events=snapshot(db,clock)
+    if directory is None and view in ("availability","summary"):
+        directory=read_directory(db,maintenance_at=clock,full=True)
+    cards,history,events=snapshot(db,clock,directory=directory)
+    if view=="ai_plan":
+        from .ai_review import plan
+        return plan(db,cards,discover(cards,history),clock,args)
     if view=="distribution":
         fields={}
         for key in ("industry","region","company","category"):
@@ -84,7 +119,7 @@ def query(db,args,*,now=None):
         items = profile_signals.inventory(cards)
         people = {c["name"]:c for c in cards}
         by_person = {}
-        opps = opportunities.discover(cards,history)
+        opps = discover(cards,history)
         for o in opps:
             by_person.setdefault(o["name"],[]).append(o)
         known = {row["name"] for row in items}
@@ -102,7 +137,7 @@ def query(db,args,*,now=None):
         if view == "availability":
             pool = opportunities.resources(cards)
             from .backfill import archive
-            archive_counts = archive(db,dict(view="archive_summary"))
+            archive_counts = archive(db,dict(view="archive_summary"),directory=directory)
             actions=action_plan.build(db,cards,opps,clock)
             return dict(view=view,profiles=len(items),resources=len(pool),opportunities=len(opps),
                         actions=len(actions),distribution=any(any(c.get(k) for k in ("company","industry","region","category"))
@@ -117,12 +152,15 @@ def query(db,args,*,now=None):
         if section:
             items = [dict(name=r["name"],signals={section:r["signals"][section]},insight=profile_signals.insight(people[r["name"]],{section:r["signals"][section]})) for r in items
                      if r["signals"].get(section)]
+        if not section:
+            from .ai_review import attach
+            attach(db,cards,opps,clock,{item["name"]:item["insight"] for item in items})
         items.sort(key=lambda r:(r["insight"].get("advice_kind")!="合作推进",not bool(r["signals"].get("changes")),not bool(r["signals"].get("needs")),
                                  not bool(r["signals"].get("offers")),r["name"]))
         return output(items,counts=counts)
     if view=="summary":
         q=insights.quality(cards,clock.date())["coverage"]
-        brief=query(db,{"view":"brief"},now=clock)
+        brief=query(db,{"view":"brief"},now=clock,directory=directory,opportunity_cache=opportunity_cache)
         return dict(view=view,coverage=q,priorities=len(brief["actions"]),
                     active_opportunities=brief["opportunities"],matches=brief["matches"],
                     pending_review=brief["pending_review"],
@@ -186,7 +224,7 @@ def query(db,args,*,now=None):
     grouped = args.get("group_by") == "contact"
     if "group_by" in args and not grouped:
         raise ValueError("仅支持按联系人分组。")
-    opps=opportunities.pipeline(opportunities.discover(cards,history,all_signals=grouped),clock.date())
+    opps=opportunities.pipeline(discover(cards,history,all_signals=grouped),clock.date())
     if view=="opportunity_draft":
         row=next((o for o in opps if o["name"]==args.get("name") and o["id"]==args.get("id")
                   and o["active"] and not o.get("requires_review")
