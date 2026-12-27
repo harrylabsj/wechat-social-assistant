@@ -127,6 +127,7 @@ class FulfillmentTests(unittest.TestCase):
         self.add("张三：好旳")
         before=self.db.read_bytes()
         item=self.one(status="scheduled")
+        self.assertEqual(item["status_label"],"已约定")
         self.assertEqual(item["stored_status"],"candidate")
         self.assertNotEqual(item["agreement"]["reply"],item["primary_message"])
         self.assertFalse(self.tasks(status="candidate"))

@@ -468,6 +468,11 @@ def query(db,data):
                and data.get("kind","all") in ("all",t["commitment_kind"])
                and (data.get("signal","all")=="all" or
                     (t["lifecycle_hint"] and data["signal"] in ("any",t["lifecycle_hint"]["action"])))]
+        # WorkBuddy lacks the dashboard's localized stage map. Keep this
+        # display label out of the evidence used for profile checkpoints.
+        for task in items:
+            if task["status"] == "scheduled":
+                task.setdefault("status_label", "已约定")
         if "task_id" in data and items:
             with closing(direct.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
                 events = reader.execute("""select action,revision,actor,due,title,created_at
