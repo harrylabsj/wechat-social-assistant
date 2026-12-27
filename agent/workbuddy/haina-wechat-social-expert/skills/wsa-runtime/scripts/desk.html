@@ -1135,7 +1135,7 @@ async function refresh(){
  try{
   const data=await load("/directory");crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="V3.9.0 · "+time(data.generated_at)+" 更新";
+  $("error").textContent="";$("stamp").textContent="V3.10.0 · "+time(data.generated_at)+" 更新";
   const snapshot=crm;
   load("/insights",{view:"availability"}).then(v=>{
    if(snapshot!==crm)return;

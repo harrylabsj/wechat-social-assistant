@@ -115,6 +115,10 @@ UNKNOWN_OPERATION 或 INVALID_ARGUMENT 先查命令与参数，只读查询可�
 
 - 用户询问人脉洞察、人物画像或合作推进时，使用 secretary 的 profiles 视图。每人先给一句 insight.portrait，再按需给 insight.suggestion。区分合作推进和交流切入，活动邀请、文章与话题不能证明职业或购买意向。使用 insight.evidence_id 核对依据，未提供建议时不要额外推销或发送消息。匿名汇总用 profile_summary 的 portraits、cooperation，后者为建议人数，不代表活跃商机数。
 
+## V3.10.0 通讯录详情
+
+- 查看联系人时，按朋友资料卡、人脉洞察、待办、谈话时间线的顺序展示已有信息。私聊来信是时间线的一部分，不重复计数。能识别的大众点评店铺分享只展示店名与分店名，不把卡片上的促销或榜单当作发言。
+
 ## V3.9.0 经营分析与 AI 经营报告
 
 - 用户问经营情况、日报、周报、月报或要求 AI 经营报告时，先调用本专家内置的 secretary，参数示例 {"view":"report","period":"week","basis":"inclusive"}。period 可选 day、week、month，day 为截至日 YYYY-MM-DD。basis 默认 inclusive 含估算，也可 confirmed 仅已确认日期。数据只读，不收集原文或姓名用于生成汇总。
