@@ -230,6 +230,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         data = deepcopy(srv.directory(clock))
                     crm = data["crm"]
+                    from wsa import ai_review
+                    ai_review.attach_standalone(db_path,crm,clock)
                     for fc in crm["friend_cards"]:
                         fc.pop("photo_data_url", None)
                     # The landing page has no private transcript, note or evidence payload.

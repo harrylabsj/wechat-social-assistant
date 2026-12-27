@@ -51,6 +51,8 @@ nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
 #detail .person-insight{background:#f1f8f5;border:0;border-radius:12px;padding:14px 16px}
 .person-insight p{margin:6px 0;white-space:pre-wrap}
 .person-insight .advice{color:#155f50}
+.person-insight>strong{display:block;font-size:13px;margin-top:12px;color:#235c50}
+.person-insight>small{display:block;margin-top:4px}
 .person-insight .chips{margin:8px 0}
 #detail .conversation{margin-top:14px;border-top:1px solid var(--edge);padding-top:7px}
 #detail .conversation>summary{font-size:15px;font-weight:600}
@@ -439,11 +441,17 @@ function contactRows(contacts,cards){
  }
  return rows.sort((a,b)=>(Date.parse(b.last_seen_at)||0)-(Date.parse(a.last_seen_at)||0))
 }
+function savedInsight(x){
+ const box=section("人脉洞察");box.className="person-insight";
+ box.append(el("small","WorkBuddy · "+time(x.saved_at)+(x.pending_update?" · 待更新":"")),el("strong","人物画像"),el("p",x.portrait));
+ if(x.suggestion)box.append(el("strong","合作关系推进建议"),el("p",x.suggestion,"advice"));
+ return box
+}
 function showCardOnlyDetail(c,key){
  ++serial;current=key;savedTriggerName=key;
  const root=$("detail");$("app").classList.add("focus");renderList();
  root.replaceChildren(friendCardTopSection({},c,personHeader()));
- if(c.ai_summary)root.append(personInsight(c,false));
+ root.append(c.insight?savedInsight(c.insight):personInsight(c,false),section("代办与维护"),section("谈话时间线"));
  root.scrollTop=0;if(innerWidth<=760)window.scrollTo(0,0);
 }
 let pageStart=0,pageKey="";
@@ -601,7 +609,7 @@ async function detail(name,opt){
   }
   const pending=c.tasks.filter(t=>!["done","ignored"].includes(t.status));
   const past=c.tasks.filter(t=>["done","ignored"].includes(t.status));
-  const tasks=section("待办"+(pending.length?" · "+pending.length+" 项":""));
+  const tasks=section("代办与维护"+(pending.length?" · "+pending.length+" 项":""));
   const locateHint=el("small","","muted");locateHint.hidden=true;card.append(locateHint);
   const locate=async t=>{
    let node=findEvidenceNode(timelineNodes,t);
@@ -682,17 +690,22 @@ async function detail(name,opt){
     else insight.append(...Array.from(block.children).slice(1))
    }
   }
-  if(plan)insight.append(plan);
-  if(insight.childElementCount>1)root.append(insight);
+  if(x.source==="workbuddy_ai"){
+   const shown=savedInsight(x);
+   for(const block of insight.querySelectorAll("details"))shown.append(block);
+   root.append(shown)
+  }else root.append(insight);
   if(c.tasks.length){
    for(const t of pending)tasks.append(taskInfo(t,locate));
    if(past.length){
     const history=el("details");history.append(el("summary","已完成或忽略 · "+past.length+" 项"));
     for(const t of past)history.append(taskInfo(t,locate));tasks.append(history)
    }
-   root.append(tasks)
   }
-  if(c.timeline.length){conv.open=c.timeline.length<=4||root.children.length===1;root.append(conv)}
+  if(plan)tasks.append(plan);
+  root.append(tasks);
+  if(c.timeline.length){conv.open=c.timeline.length<=4;root.append(conv)}
+  else root.append(section("谈话时间线"));
   if(opt&&opt.locate)locate(opt.locate)
  }catch(e){if(job===serial)root.replaceChildren(head,empty(e.code==="no_match"?"无匹配：该联系人已不可见。":"读取失败：档案读取失败，请刷新重试。"))}
 }
@@ -1224,13 +1237,13 @@ async function refresh(){
   if(data.crm.first){
    crm=data.crm;available={deferred:true};directoryRows=contactRows(crm.contacts,friendCards());
    people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-   $("stamp").textContent="V3.13.0 · "+time(data.generated_at)+" 更新";
+   $("stamp").textContent="V3.14.0 · "+time(data.generated_at)+" 更新";
    navModes();renderNav();renderList();
    data=await load("/directory")
   }
   photos.clear();crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="V3.13.0 · "+time(data.generated_at)+" 更新";
+  $("error").textContent="";$("stamp").textContent="V3.14.0 · "+time(data.generated_at)+" 更新";
   const snapshot=crm;
   if(crm.compact){
    available={deferred:true};

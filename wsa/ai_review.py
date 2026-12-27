@@ -1,16 +1,15 @@
 """Content-bound WorkBuddy analyses. No model, credentials, or remote calls here."""
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 from pathlib import Path
 import sqlite3
 
-from . import governance, opportunities, profile_signals, store
+from . import governance, opportunities, store, profile_delta as delta
 from .local_model import check_text
 from .profile_advisor import person_ref
 
-MAX_AGE = timedelta(days=30)
 
 
 def reader(db):
@@ -52,120 +51,195 @@ def report_plan(result):
                 facts=report_input(result) if status=="generate" else None)
 
 
-def context(card, rows):
-    if not opportunities.eligible(card):
-        return None
-    signals = profile_signals.derive(card)
-    insight = profile_signals.insight(card,signals,rows)
-    ref = insight.get("evidence_id")
-    event = next((e for e in card["timeline"] if ref and e["evidence_id"]==ref and profile_signals._safe(e)),None)
-    if not event:
-        return None
-    # The host receives only fixed vocabulary and counts. Local evidence stays local.
-    topics = {k:sorted({x["label"] for x in v if x.get("label") in opportunities.DOMAINS})
-              for k,v in signals.items() if k in ("topics","offers","needs","interests")}
-    topics = {k:v for k,v in topics.items() if v}
-    active = [r for r in rows if r["active"] and not r.get("requires_review")]
-    facts = dict(kind=insight["kind"],topics=topics,
-                 opportunities=[dict(kind=r["kind"],stage=r["stage"]) for r in active[:4]],
-                 advice=insight.get("advice_kind"))
-    if not topics and not active:
-        return None
-    # Exclude unrelated small talk but invalidate on role changes, stops, reviewed
-    # stages, tasks, evidence edits and contact reassignment.
-    evidence = [(e["capture_id"],e["evidence_id"],e["summary"],e["message_date"],e["estimated_date"])
-                for e in card["timeline"] if profile_signals._safe(e) and
-                (e["evidence_id"]==ref or opportunities.topics(e["summary"]) or opportunities.STOP.search(e["summary"]))]
-    identity = [card.get(k) for k in ("name","company","role","industry","region","wechat_id","source_chats")]
-    stages = [(r["id"],r["stage"],r["suspended"],r.get("reviewed_at"),r.get("due")) for r in rows]
-    snapshot=governance.digest(["ai313",identity,evidence,stages,facts,insight])
-    return dict(ref=person_ref(card["name"]), snapshot=snapshot, facts=facts,
-                capture_id=event["capture_id"],evidence_id=ref)
-
-
 def _stored(conn):
-    if not conn.execute("select 1 from sqlite_master where name='ai_insights'").fetchone():
-        return {}
-    return {r[0]:r[1:] for r in conn.execute("select ref,snapshot,portrait,suggestion,saved_at from ai_insights")}
+    result = {}
+    for table in ("ai_insights","ai_card_insights"):
+        if conn.execute("select 1 from sqlite_master where name=?",(table,)).fetchone():
+            result.update({r[0]:r[1:] for r in conn.execute(
+                f"select ref,snapshot,portrait,suggestion,saved_at from {table}")})
+    return result
 
 
-def match(item, stored, clock):
-    row = stored.get(item["ref"]) if item else None
-    if not row or row[0]!=item["snapshot"]:
+def display(item,stored,versions,card,fc,stages):
+    row = stored.get(item["ref"])
+    if not row or card.get("identity_warning") or card.get("alias_candidates"):
         return None
-    age = clock.astimezone()-datetime.fromisoformat(row[3]).astimezone()
-    if not timedelta(0)<=age<MAX_AGE:
+    version = versions.get(item["ref"])
+    pending = row[0]!=item["snapshot"]
+    if version:
+        state = delta.checkpoint(card,fc,delta.safe_events(card),stages)
+        if version["snapshot"]!=row[0] or not delta.compatible({"state":state},version):
+            return None
+        pending = version["state"]!=state
+    elif pending:
         return None
-    return dict(portrait=row[1],suggestion=row[2],saved_at=row[3],source="workbuddy_ai")
+    blocked = "仅内部整理" in item["facts"]
+    return dict(portrait=row[1],suggestion="" if blocked and pending else row[2],
+                saved_at=row[3],source="workbuddy_ai",pending_update=pending,
+                kind="人物画像",advice_kind="合作关系推进建议",evidence_id=None)
 
 
-def attach(db, cards, opps, clock, insights):
+def attach(db,cards,opps,clock,insights):
     with reader(db) as conn:
         stored = _stored(conn)
+        versions = delta.versions(conn)
     if not stored:
         return
-    by_name = defaultdict(list)
-    for row in opps:
-        by_name[row["name"]].append(row)
+    progress = defaultdict(list)
+    for o in opps:
+        if not o.get("requires_review"):
+            progress[o["name"]].append((o["kind"],o["stage"],o["suspended"]))
     for card in cards:
         name = card["name"]
-        if name not in insights or person_ref(name) not in stored:
-            continue
-        item = context(card,by_name[name])
-        saved = match(item,stored,clock)
-        if saved:
-            insights[name].update(saved,evidence_id=item["evidence_id"])
+        if name in insights and person_ref(name) in stored:
+            saved = display(full_context(card),stored,versions,card,card.get("friend_card") or {},
+                            sorted(progress[name]))
+            if saved:
+                insights[name].update(saved)
 
 
-def plan(db,cards,opps,clock,args):
-    with reader(db) as conn:
-        stored=_stored(conn)
-    by_name=defaultdict(list)
-    for row in opps:
-        by_name[row["name"]].append(row)
-    pending=[]
-    reused=0
-    for card in cards:
-        if args.get("name") and card["name"]!=args["name"]:
-            continue
-        item=context(card,by_name[card["name"]])
-        if not item:
-            continue
-        if match(item,stored,clock):
-            reused+=1
-        else:
-            pending.append({k:item[k] for k in ("ref","snapshot","facts")})
-    start=(args.get("page",1)-1)*5
-    return dict(view="ai_plan",pending=len(pending),reusable=reused,items=pending[start:start+5],
-                more=start+5<len(pending),expires_days=MAX_AGE.days)
+def initialize(db):
+    """Adopt matching V3.13 full profiles without marking later evidence as seen."""
+    with store.connect(db) as writer:
+        writer.execute("begin immediate")
+        delta.install(writer)
+        stored = _stored(writer)
+        versions = delta.versions(writer)
+        adopted = 0
+        for item in delta.collect(db,datetime.now().astimezone()):
+            ref=item["ref"]
+            row=stored.get(ref)
+            if row and ref not in versions and row[0]==item["snapshot"]:
+                delta.remember(writer,item,"baseline-"+row[0],*row[1:])
+                adopted+=1
+    return dict(initialized=adopted)
 
 
 def save(db,data):
-    from . import secretary
-    if set(data)!={"ref","snapshot","portrait","suggestion"}:
-        raise ValueError("请提供画像引用、快照、画像和建议。")
-    portrait=check_text(data["portrait"])
-    suggestion=check_text(data["suggestion"]) if data["suggestion"]!="" else ""
+    if data=={"initialize":True}:
+        return initialize(db)
+    if set(data)=={"items"}:
+        return save_batch(db,data["items"])
+    return save_batch(db,[data])
+
+
+# A full refresh also covers short exchanges and standalone friend cards.
+# Never expose names, free text, contact identifiers or group content to the model.
+def full_context(card=None, fc=None):
+    import re
+    from . import task_extract
+    fc = (card.get("friend_card") or {}) if card else fc
+    events = card["timeline"] if card else []
+    direct = [e for e in events if not e.get("group_name") and e["kind"]=="text"
+              and e.get("extractable", True) and not task_extract.INJECTION.search(e["summary"])]
+    incoming = [e for e in direct if e["direction"]=="incoming"]
+    facts = {"来信":len(incoming), "我发":sum(e["direction"]=="outgoing" for e in direct)}
+    if any(e.get("group_name") for e in events):
+        facts["有群聊记录"] = True
+    if fc:
+        facts["资料卡"] = "已关联" if card else "仅资料卡"
+        if fc.get("common_groups_count"):
+            facts["共同群数"] = int(fc["common_groups_count"])
+        year = (fc.get("added_date") or "")[:4]
+        if year.isdigit():
+            facts["添加年"] = int(year)
+    labels = dict(opportunities.DOMAINS)
+    labels.update({"活动邀请":"邀请|沙龙|晚宴|诚邀", "交流会面":"见面|喝咖啡|见一面|聚聚|碰面|约个时间",
+        "入群报名":"报名|拉群|进群|建群", "节日问候":"节快乐|新春|新年|祝福|中秋|国庆|元旦",
+        "产品体验":"体验|试用|演示|产品介绍", "转介绍":"介绍给|转给|转过去|引荐|同事看看",
+        "保险服务":"续保|保险|车险", "报价":"报价|价格|多少钱|收费", "日程":"开会|会议|上班|档期",
+        "内容创作":"公众号|写作|文章|排版", "工具使用":"工作流|skill|workbuddy|插件|编程",
+        "资源对接":"对接|联系方式|联系上", "学习交流":"学习|考试|上课|讲座|教学",
+        "业务讨论":"合作|方案|项目|进展|业务", "问候":"你好|您好|幸会|早安|晚安|一路平安",
+        "好友验证":"通过了你的朋友验证|现在我们可以开始聊天"})
+    for side,key in (("incoming","来信提及"),("outgoing","我方提及")):
+        text = "\n".join(e["summary"] for e in direct if e["direction"]==side)
+        topics = [label for label,pattern in labels.items() if re.search(pattern,text,re.I)]
+        if topics:
+            facts[key] = topics
+    if card:
+        tasks = [t for t in card["tasks"] if not t.get("group_name")]
+        if any(t["status"]=="scheduled" for t in tasks):
+            facts["约定"] = "时间地点已确认，勿重复确认"
+        elif any(t["status"]=="open" for t in tasks):
+            facts["有未结待办"] = True
+        if not opportunities.eligible(card) or any(opportunities.STOP.search(e["summary"]) for e in incoming):
+            facts["仅内部整理"] = True
+        if card.get("identity_warning") or card.get("alias_candidates"):
+            facts = {"身份不明":True,"仅内部整理":True}
+    ref = person_ref(card["name"]) if card else "fc_"+governance.digest(fc["card_id"])[:24]
+    evidence = [(e["capture_id"],e["evidence_id"],e["summary"],e["direction"]) for e in direct]
+    identity = [card.get(k) for k in ("company","industry","role","category","wechat_id","region","tag_list")] if card else []
+    snapshot = governance.digest(["full-profile-v1",ref,identity,fc.get("card_id"),facts,evidence])
+    anchor = (incoming or direct or events)[-1] if events else None
+    return dict(ref=ref,snapshot=snapshot,facts=facts,capture_id=anchor["capture_id"] if anchor else None,
+                card_id=fc.get("card_id"),evidence_id=anchor["evidence_id"] if incoming else None)
+
+
+def attach_standalone(db,crm,clock):
+    with reader(db) as conn:
+        stored = _stored(conn)
+        versions = delta.versions(conn)
+    linked = {c["friend_card"]["card_id"] for c in crm["contacts"] if c.get("friend_card")}
+    for fc in crm["friend_cards"]:
+        if fc["card_id"] not in linked:
+            saved = display(full_context(fc=fc),stored,versions,{},fc,[])
+            if saved:
+                fc["insight"] = saved
+
+
+def save_batch(db,items):
+    if not isinstance(items,list) or not 1 <= len(items) <= 100:
+        raise ValueError("一次请提供 1 至 100 条画像。")
     with store.connect(db) as writer:
         writer.execute("begin immediate")
-        clock=datetime.now().astimezone()
-        cards,history,_=secretary.snapshot(db,clock)
-        hits=[c for c in cards if person_ref(c["name"])==data["ref"]]
-        if len(hits)!=1:
-            raise ValueError("联系人已变化，请重新读取。")
-        item=context(hits[0],opportunities.discover(hits,history))
-        if not item or item["snapshot"]!=data["snapshot"]:
-            raise ValueError("证据已变化，请重新分析。")
-        if not item["facts"]["advice"] and suggestion:
-            raise ValueError("当前没有可建议的联系动作。")
-        previous=match(item,_stored(writer),clock)
-        if previous:
-            return dict(previous,reused=True)
-        writer.execute("""create table if not exists ai_insights(
-            ref text primary key, snapshot text not null, capture_id integer not null references captures(id)
-            on delete cascade, portrait text not null, suggestion text not null, saved_at text not null)""")
-        stamp=store.now_iso()
-        writer.execute("""insert or replace into ai_insights(ref,snapshot,capture_id,portrait,suggestion,saved_at)
-                        values(?,?,?,?,?,?)""",(item["ref"],item["snapshot"],item["capture_id"],portrait,suggestion,stamp))
-        record(writer,"profile",item["facts"],[portrait,suggestion])
-    return dict(source="workbuddy_ai",portrait=portrait,suggestion=suggestion,saved_at=stamp,reused=False)
+        delta.install(writer)
+        current = delta.collect(db,datetime.now().astimezone())
+        versions = delta.versions(writer)
+        stored = _stored(writer)
+        reused = 0
+        index = {r["ref"]:r for r in current}
+        if len(index)!=len(current):
+            raise ValueError("联系人引用存在歧义。")
+        seen = set()
+        stamp = store.now_iso()
+        for row in items:
+            if not isinstance(row,dict) or set(row)!={"ref","snapshot","portrait","suggestion"} or not all(
+                    isinstance(v,str) for v in row.values()):
+                raise ValueError("画像格式错误。")
+            ref = row["ref"]
+            item = index.get(ref)
+            if ref in seen or not item:
+                raise ValueError("联系人重复或证据已变化，请重新读取。")
+            seen.add(ref)
+            portrait,suggestion = check_text(row["portrait"]),check_text(row["suggestion"])
+            version=versions.get(ref) if ref in stored else None
+            request=row["snapshot"]
+            if version and request==version["request"] and version["state"]==item["state"] and stored[ref][1:3]==(portrait,suggestion):
+                reused+=1
+                continue
+            if request!=delta.token(item,version):
+                raise ValueError("证据或画像版本已变化，请重新分析。")
+            if "仅内部整理" in item["facts"]:
+                import re
+                if re.search(r"(?<!不)主动联系|主动询问|给对方发|邀约对方|发消息给|约对方", suggestion):
+                    raise ValueError("当前仅允许内部整理，不应建议主动联络。")
+            if item["capture_id"] is not None:
+                writer.execute("""create table if not exists ai_insights(
+                    ref text primary key, snapshot text not null, capture_id integer not null references captures(id)
+                    on delete cascade, portrait text not null, suggestion text not null, saved_at text not null)""")
+                writer.execute("""insert or replace into ai_insights(ref,snapshot,capture_id,portrait,suggestion,saved_at)
+                    values(?,?,?,?,?,?)""",(ref,item["snapshot"],item["capture_id"],portrait,suggestion,stamp))
+            elif item["card_id"]:
+                writer.execute("""create table if not exists ai_card_insights(
+                    ref text primary key, snapshot text not null, card_id text not null references contact_friend_cards(card_id)
+                    on delete cascade, portrait text not null, suggestion text not null, saved_at text not null)""")
+                writer.execute("insert or replace into ai_card_insights values(?,?,?,?,?,?)",
+                               (ref,item["snapshot"],item["card_id"],portrait,suggestion,stamp))
+            else:
+                raise ValueError("没有可关联的证据。")
+            delta.remember(writer,item,request,portrait,suggestion,stamp)
+            record(writer,"profile",item["facts"],[portrait,suggestion])
+    if reused==len(seen):
+        stamp=max(stored[ref][3] for ref in seen)
+    return dict(source="workbuddy_ai",saved=len(seen)-reused,reused=bool(reused),saved_at=stamp)

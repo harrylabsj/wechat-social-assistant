@@ -31,7 +31,7 @@ def snapshot(db,now=None,*,through=None,directory=None):
 def query(db,args,*,now=None,directory=None,opportunity_cache=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"report_queue":{"basis"},"ai_plan":{"name","period","day","basis"},"ai_usage":set(),"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by","bucket"},"resources":{"query"},
+    allowed={"ai_history":{"name"},"report_queue":{"basis"},"ai_plan":{"name","period","day","basis","scope"},"ai_usage":set(),"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by","bucket"},"resources":{"query"},
              "matches":{"mode","query"},"introduction":{"need","provider"},"action_draft":{"name","anchor"},"opportunity_draft":{"name","id","anchor"},"distribution":set(),"network":{"start","end"},"report":{"period","day","basis"},"relationship_changes":{"period","day","basis","kind"},"draft":{"name","scene","topic"},
              "brief":{"section"},"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
@@ -58,6 +58,11 @@ def query(db,args,*,now=None,directory=None,opportunity_cache=None):
     if view=="ai_usage":
         from .ai_review import usage
         return usage(db)
+    if view=="ai_history":
+        from . import profile_delta
+        return profile_delta.history(db,args.get("name"))
+    if view=="ai_plan" and "scope" in args and set(args)&{"day","period","basis"}:
+        raise ValueError("画像与经营报告不能混用。")
     if view=="ai_plan" and "period" in args:
         from .ai_review import report_plan
         if "name" in args:
@@ -103,10 +108,10 @@ def query(db,args,*,now=None,directory=None,opportunity_cache=None):
         return business_report.attach(db,result)
     if directory is None and view in ("availability","summary"):
         directory=read_directory(db,maintenance_at=clock,full=True)
-    cards,history,events=snapshot(db,clock,directory=directory)
     if view=="ai_plan":
-        from .ai_review import plan
-        return plan(db,cards,discover(cards,history),clock,args)
+        from . import profile_delta
+        return profile_delta.plan(db,clock,args)
+    cards,history,events=snapshot(db,clock,directory=directory)
     if view=="distribution":
         fields={}
         for key in ("industry","region","company","category"):
@@ -126,6 +131,14 @@ def query(db,args,*,now=None,directory=None,opportunity_cache=None):
         items.extend(dict(name=name,signals={}) for name in by_person if name not in known)
         for row in items:
             row["insight"] = profile_signals.insight(people[row["name"]], row["signals"], by_person.get(row["name"],()))
+        if not args.get("section"):
+            from .ai_review import attach
+            by_name = {r["name"]:r["insight"] for r in items}
+            for name in people:
+                by_name.setdefault(name,{})
+            attach(db,cards,opps,clock,by_name)
+            existing = {r["name"] for r in items}
+            items.extend(dict(name=n,signals={},insight=x) for n,x in by_name.items() if x and n not in existing)
         items = [r for r in items if r["insight"]]
         kinds = ("offers","needs","interests","relationship","topics","changes")
         if args.get("name"):
@@ -152,9 +165,6 @@ def query(db,args,*,now=None,directory=None,opportunity_cache=None):
         if section:
             items = [dict(name=r["name"],signals={section:r["signals"][section]},insight=profile_signals.insight(people[r["name"]],{section:r["signals"][section]})) for r in items
                      if r["signals"].get(section)]
-        if not section:
-            from .ai_review import attach
-            attach(db,cards,opps,clock,{item["name"]:item["insight"] for item in items})
         items.sort(key=lambda r:(r["insight"].get("advice_kind")!="合作推进",not bool(r["signals"].get("changes")),not bool(r["signals"].get("needs")),
                                  not bool(r["signals"].get("offers")),r["name"]))
         return output(items,counts=counts)
