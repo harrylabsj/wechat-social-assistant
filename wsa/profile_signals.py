@@ -90,6 +90,122 @@ def derive(card):
             for k,v in groups.items() if v}
 
 
+_DIRECT_INTEREST = re.compile(r"我(?:最近|一直|也)?对([^，,。；;？?\n]{1,20})(?:很|特别|比较)?(?:感兴趣|有兴趣)")
+_INTRO = re.compile(r"(?:^|[，,。；;\n])(?:我(?:们)?(?:公司|团队)?(?:目前|现在)?(?:主做|主营|主要做)|主做)([^。；;！!？?\n]{2,48})")
+_INVITE = re.compile(r"邀请|报名|举办|出席|参会|参加.{0,10}(?:会|沙龙|活动)|想了解.{0,30}[?？].{0,6}\d+月\d+日",re.S)
+_ARTICLE = re.compile(r"公众号|阅读原文|笔记侠|点击查看|文章来源|点击蓝字|转自|全文阅读")
+_LIMITS = re.compile(r"别再|不要联系|不用联系|没兴趣|不感兴趣|先不聊|不方便|已离职|已转行")
+
+
+def _identity_facts(card):
+    # Values explicitly recorded in the profile outrank name-derived suggestions.
+    return [redact_text(card[k])[:36] for k in ("company","role","industry","region")
+            if card.get(k) and redact_text(card[k])==card[k] and not task_extract.INJECTION.search(card[k])]
+
+
+def _specific(text, labels):
+    if "人工智能" in labels and re.search(r"跨境|出海",text):
+        return "AI 在跨境业务中的应用"
+    if "人工智能" in labels and re.search(r"动漫|漫剧|短剧",text):
+        return "AI 与短剧制作"
+    if "人工智能" in labels and re.search(r"模型|Claude|GPT|DeepSeek",text,re.I):
+        return "AI 模型的实际使用"
+    if "电商" in labels and "办公" in text:
+        return "办公电商"
+    return "、".join(labels[:2])
+
+
+def insight(card, signals, opportunities=()):
+    """One evidence-linked observation and at most one next step per person."""
+    if not business.eligible(card):
+        return {}
+    private = sorted([e for e in card["timeline"] if _safe(e)],key=_order)
+    by_id = {e["evidence_id"]: e for e in private}
+    facts = _identity_facts(card)
+    latest = private[-1]["summary"] if private else ""
+    stopped = bool(business.STOP.search(latest) or _LIMITS.search(latest))
+    blocked = stopped or any(t.get("lifecycle_hint") or t.get("review_warning")
+                              for t in card.get("tasks",[]) if not t.get("group_name"))
+    active = next((o for o in opportunities if o["active"] and not o.get("requires_review")
+                   and o["primary_signal"]["evidence_id"] in by_id),None)
+
+    def result(kind, summary, ref=None, suggestion=None, cooperation=False):
+        info = dict(kind=kind, portrait=summary, evidence_id=ref if ref in by_id else None)
+        if facts:
+            info["identity"] = " · ".join(facts)
+        later = [e for e in private if ref in by_id and _order(e)>_order(by_id[ref])]
+        if suggestion and not blocked and not any(
+                business.STOP.search(e["summary"]) or _LIMITS.search(e["summary"]) or
+                _WITHDRAW.search(e["summary"]) for e in later):
+            info["suggestion"] = suggestion
+            info["advice_kind"] = "合作推进" if cooperation else "交流切入"
+        return info
+
+    if signals.get("changes"):
+        item=signals["changes"][0]
+        return result("资料待核对",f"{item['label']}有变化线索：{item['prior']} → {item['value']}。",item["evidence_id"],
+                      "先向本人核实这项变化，再讨论合作。")
+    if active and not stopped:
+        proof = active["primary_signal"]
+        text = by_id[proof["evidence_id"]]["summary"]
+        labels = business.topics(text)
+        if not _REPORTED.search(text) and not _ARTICLE.search(text) and not _INVITE.search(text):
+            subject = _specific(text,labels)
+            about = "围绕"+subject if subject else ""
+            phrase = {"询价":"询问了价格","采购需求":"表达了采购或选型需求","演示试用":"提出演示或试用意向",
+                      "合作":"提出合作意向","转介绍":"提到资源对接"}[active["kind"]]
+            next_step = active["next_step"]
+            if active["due"]:
+                next_step = "跟进日 "+active["due"]+" · "+next_step
+            return result("合作线索",f"对方{about}{phrase}。",proof["evidence_id"],next_step,True)
+
+    for key in ("needs","offers","interests","relationship","topics"):
+        rows=signals.get(key)
+        if not rows:
+            continue
+        ref=rows[0]["evidence_id"]
+        text=by_id.get(ref,{}).get("summary","")
+        labels=[r["label"] for r in rows if r["evidence_id"]==ref]
+        subject=_specific(text,labels)
+        if _INVITE.search(text):
+            return result("活动交流",f"对方分享过与{subject}有关的活动。",ref,
+                          "如果想参与，先核实活动是否还开放报名，再问能否获取议程或回顾。")
+        if _ARTICLE.search(text):
+            return result("内容分享",f"对方分享过关于{subject}的内容。",ref,
+                          "问问对方最认同文章中的哪一点，再了解有没有实际应用场景。")
+        if key=="needs":
+            return result("需求线索",f"对方曾主动了解{subject}。",ref,
+                          f"先问{subject}目前卡在哪一步，再决定是否安排一次演示。",True)
+        if key=="offers":
+            return result("本人自述",f"对方自述有{subject}方面的业务或经验。",ref,
+                          f"先问对方做过哪些{subject}项目，确认服务范围后再谈转介。",True)
+        interest = _DIRECT_INTEREST.search(text)
+        if key=="interests" or (interest and not re.search("[?？]",text)
+                                and set(business.topics(interest[1])).intersection(labels)):
+            if subject=="AI 模型的实际使用":
+                return result("本人关注","对方明确表示对 AI 感兴趣，提到了具体模型。",ref,
+                              "问问对方常用哪种模型、解决什么问题，再交换一个实际案例。")
+            return result("本人关注",f"对方曾主动关注{subject}。",ref,
+                          f"问问对方在{subject}方面做过哪些尝试，交换一个实用案例。")
+        if key=="relationship":
+            return result("关系自述",f"对方提到你们是{subject}。",ref,"从共同经历聊起，先了解对方最近在做什么。")
+        intro=_INTRO.search(text)
+        if intro and not re.search("[？?]",text) and business.topics(intro[1]):
+            line=re.split(r"[，,](?:请|欢迎|希望|有需要|谢谢)",intro[1])[0]
+            if redact_text(line)!=line or "[" in line or re.search(r"\d{6}",line):
+                line=subject
+            return result("业务自述",f"对方介绍的主营业务是{redact_text(line)}。",ref,
+                          f"先核实{subject}的服务对象和交付范围，再判断是否有互补客户。",True)
+        if subject=="AI 在跨境业务中的应用":
+            return result("交流背景","对方谈过 AI 对跨境业务的影响。",ref,
+                          "先问对方更关注选品、获客还是客服，再分享相应的 AI 案例。")
+        return result("交流背景",f"对方在私聊中提到过{subject}。",ref,
+                      f"从{subject}聊起，问对方是在了解行情，还是有具体项目。")
+    if facts:
+        return dict(kind="已确认档案", portrait=" · ".join(facts), evidence_id=None)
+    return {}
+
+
 def inventory(cards):
     results=[]
     for card in cards:
@@ -101,7 +217,7 @@ def inventory(cards):
                    for p in card.get("profile_candidates",()) if p.get("current") or p.get("history")]
         if changes:
             signals["changes"] = changes
-        if signals:
+        if signals or _identity_facts(card):
             results.append(dict(name=card["name"],signals=signals))
     return results
 

@@ -90,3 +90,44 @@ class DynamicProfileTests(TestCase):
         self.assertEqual(fields,dict(company="星海科技",role="技术总监"))
         profile=workbuddy.call(self.db,"get_contact_profile",{"name":"张三"})
         self.assertFalse(profile["fields"]["company"])
+
+    def test_portrait_and_context_link(self):
+        self.add("我对AI有兴趣，也会使用大模型")
+        item, = self.ask("profiles")["items"]
+        result = item["insight"]
+        self.assertEqual(result["kind"],"本人关注")
+        self.assertIn("AI",result["portrait"])
+        self.assertEqual(result["advice_kind"],"交流切入")
+        self.assertTrue(result["evidence_id"])
+        self.assertEqual(self.ask("profile_summary")["cooperation"],0)
+        self.assertNotIn("张三",str(self.ask("profile_summary")))
+
+    def test_business_intro_and_price_request(self):
+        self.add("很高兴认识你，主做办公设备，办公电商平台，请多关照")
+        self.add("门店报表怎么收费？","李四")
+        rows={r["name"]:r["insight"] for r in self.ask("profiles")["items"]}
+        self.assertIn("办公设备",rows["张三"]["portrait"])
+        self.assertIn("价格",rows["李四"]["portrait"])
+        self.assertIn("数量",rows["李四"]["suggestion"])
+        self.assertEqual(self.ask("profile_summary")["cooperation"],2)
+        self.assertEqual(self.ask("availability")["active"],1)
+
+    def test_sharing_is_not_intent_and_refusal_supersedes_advice(self):
+        self.add("邀请你参加人工智能沙龙")
+        self.add("公众号文章：AI在跨境业务的应用","李四")
+        items=self.ask("profiles")["items"]
+        self.assertEqual({r["insight"]["kind"] for r in items},{"活动交流","内容分享"})
+        self.assertTrue(all(r["insight"]["advice_kind"]=="交流切入" for r in items))
+        self.add("不需要了")
+        self.add("谢谢")
+        row,=self.ask("profiles",name="张三")["items"]
+        self.assertNotIn("suggestion",row["insight"])
+
+    def test_confirmed_only_profile_and_no_empty_profiles(self):
+        self.add("收到")
+        self.assertFalse(self.ask("profiles")["items"])
+        card=dict(name="张三",company="星河科技",role="工程师",timeline=[])
+        info=profile_signals.insight(card,{})
+        self.assertEqual(info["portrait"],"星河科技 · 工程师")
+        self.assertNotIn("suggestion",info)
+        self.assertFalse(profile_signals.insight(dict(card,alias_candidates=[{"name":"李四"}]),{}))

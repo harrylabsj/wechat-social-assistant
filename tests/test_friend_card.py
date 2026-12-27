@@ -338,6 +338,9 @@ class DeskFriendCardHttpTests(unittest.TestCase):
         # Merged contact + card layout contract
         self.assertNotIn('friend_cards:"资料卡"', page)
         self.assertIn('const views={contacts:"联系人",tags:"标签",categories:"分类",tasks:"待办",care:"维护"}', page)
+        self.assertNotIn("独立资料卡", page)
+        self.assertIn('["contacts","联系人",directoryRows.length', page)
+        self.assertIn('for(const friend of directoryRows)', page)
         self.assertIn("friendCardTopSection", page)
         self.assertIn("展开全部 ▾", page)
         self.assertIn("收起全部 ▴", page)

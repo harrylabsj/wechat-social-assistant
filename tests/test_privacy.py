@@ -56,7 +56,7 @@ class PrivacyTests(unittest.TestCase):
             dry = purge_expired_captures(db_path, retention_days=30, as_of="2025-02-15T00:00:00+08:00", dry_run=True)
             self.assertEqual(1, dry.matched_captures)
             self.assertTrue(image.exists())
-            result = purge_expired_captures(db_path, retention_days=30, as_of="2025-02-15T00:00:00+08:00", dry_run=False)
+            result = purge_expired_captures(db_path, retention_days=30, dry_run=False)
             with connect(db_path) as conn:
                 counts = [
                     conn.execute(f"select count(*) from {table}").fetchone()[0]

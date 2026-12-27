@@ -23,11 +23,16 @@ def digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 
-def ledger(conn):
+def ledger(conn, *, through=None):
     if not conn.execute("select 1 from sqlite_master where name='workspace_events'").fetchone():
         return {}
+    sql = "select * from workspace_events"
+    args = ()
+    if through is not None:
+        sql += " where substr(created_at,1,10)<=?"
+        args = (through.isoformat(),)
     return {(cid,ref,kind):dict(id=i,batch=batch,value=json.loads(value),at=stamp)
-            for i,batch,ref,cid,kind,value,stamp in conn.execute("select * from workspace_events order by id")}
+            for i,batch,ref,cid,kind,value,stamp in conn.execute(sql+" order by id",args)}
 
 
 def apply_overlays(conn, messages):
@@ -252,6 +257,7 @@ def review(db,data,*,apply=False):
                     raise ValueError("导入存在重复或身份冲突，本批未写入。")
             else:
                 writer.execute(DDL)
+                writer.execute("create index if not exists idx_workspace_kind_capture on workspace_events(kind,capture_id)")
                 writer.execute("insert into workspace_events(batch,target,capture_id,kind,value_json,created_at) values(?,?,?,?,?,?)",
                               (batch,row["target"],row["capture_id"],row["kind"],json.dumps(row["value"],ensure_ascii=False),store.now_iso()))
         result=dict(batch=batch,written=len(plan),undoable=all(r["kind"]!="import" for r in plan))

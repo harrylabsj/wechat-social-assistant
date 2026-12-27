@@ -4,11 +4,12 @@ from datetime import date, datetime
 from pathlib import Path
 import sqlite3
 
-from . import governance, insights, maintenance, opportunities
+from . import action_plan, governance, insights, maintenance, opportunities
+from collections import Counter
 from .contact_directory import read_directory
 
 
-def snapshot(db,now=None):
+def snapshot(db,now=None,*,through=None):
     clock=now or datetime.now().astimezone()
     path=Path(db).resolve()
     directory=read_directory(path,maintenance_at=clock,full=True)
@@ -16,19 +17,23 @@ def snapshot(db,now=None):
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as conn:
         conn.execute("pragma query_only=on")
         conn.execute("begin")
-        history=governance.ledger(conn)
+        history=governance.ledger(conn,through=through)
         visible={t["task_id"] for c in cards for t in c["tasks"] if not t.get("group_name")}
         events=[(tid,at) for tid,at in conn.execute("select task_id,created_at from commitment_events where action='complete'")
                 if tid in visible]
+    blocked = maintenance._blocked_names(path, clock)
+    for card in cards:
+        if card["name"] in blocked:
+            card["outreach_paused"] = True
     return cards,history,events
 
 
 def query(db,args,*,now=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by"},"resources":{"query"},
-             "matches":set(),"network":{"start","end"},"report":{"period","day"},"draft":{"name","scene","topic"},
-             "brief":set(),"history":set()}
+    allowed={"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by","bucket"},"resources":{"query"},
+             "matches":{"mode","query"},"introduction":{"need","provider"},"action_draft":{"name","anchor"},"opportunity_draft":{"name","id","anchor"},"distribution":set(),"network":{"start","end"},"report":{"period","day","basis"},"relationship_changes":{"period","day","basis","kind"},"draft":{"name","scene","topic"},
+             "brief":{"section"},"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
         raise ValueError("不支持的秘书视图或参数。")
     page=args.get("page",1)
@@ -43,22 +48,66 @@ def query(db,args,*,now=None):
         return archive(db,args)
     def output(rows,**more):
         return dict(view=view,page=page,total=len(rows),items=rows[(page-1)*20:page*20],more=len(rows)>page*20,**more)
+    if view in ("report","relationship_changes"):
+        from . import business_report
+        day = date.fromisoformat(args["day"]) if args.get("day") else clock.date()
+        if day > clock.date() or day.year < 1901:
+            raise ValueError("日期超出可查询范围。")
+        period = args.get("period","week")
+        basis = args.get("basis","inclusive")
+        cards,history,events = snapshot(db,clock,through=day)
+        cards=list(insights.analysis_cards(cards))
+        if view=="relationship_changes":
+            kind=args.get("kind")
+            if kind and kind not in business_report.KINDS:
+                raise ValueError("请选择升温、降温、恢复互动或单侧消息较多。")
+            _,rows=business_report.activity(cards,business_report.windows(day,period),basis)
+            return output([r for r in rows if not kind or r["kind"]==kind],basis=basis)
+        # A later stage edit, a newly observed lead or a cancellation must not
+        # retroactively change a historical business cohort.
+        visible = [dict(c,timeline=[e for e in c["timeline"] if e["capture_date"]<=day.isoformat()])
+                   for c in cards if business_report._eligible(c)]
+        opps=opportunities.discover(visible,history)
+        result=business_report.build([c for c in cards if business_report._eligible(c)],opps,events,
+                                     period,day,basis)
+        return business_report.attach(db,result)
     cards,history,events=snapshot(db,clock)
+    if view=="distribution":
+        fields={}
+        for key in ("industry","region","company","category"):
+            kind=Counter(c[key] for c in cards if opportunities.eligible(c) and c.get(key))
+            if kind:
+                fields[key]=[dict(label=k,count=n) for k,n in kind.most_common(12)]
+        return dict(view=view,fields=fields)
     if view in ("profiles","profile_summary","availability"):
         from . import profile_signals
         items = profile_signals.inventory(cards)
+        people = {c["name"]:c for c in cards}
+        by_person = {}
+        opps = opportunities.discover(cards,history)
+        for o in opps:
+            by_person.setdefault(o["name"],[]).append(o)
+        known = {row["name"] for row in items}
+        items.extend(dict(name=name,signals={}) for name in by_person if name not in known)
+        for row in items:
+            row["insight"] = profile_signals.insight(people[row["name"]], row["signals"], by_person.get(row["name"],()))
+        items = [r for r in items if r["insight"]]
         kinds = ("offers","needs","interests","relationship","topics","changes")
         if args.get("name"):
             items = [item for item in items if item["name"] == args["name"]]
         counts = {key:sum(bool(item["signals"].get(key)) for item in items) for key in kinds}
         if view == "profile_summary":
-            return dict(view=view,contacts=len(cards),with_signals=len(items),counts=counts)
+            return dict(view=view,contacts=len(cards),with_signals=len(items),counts=counts,
+                        portraits=len(items),cooperation=sum(r["insight"].get("advice_kind")=="合作推进" for r in items))
         if view == "availability":
-            opps = opportunities.discover(cards,history)
             pool = opportunities.resources(cards)
             from .backfill import archive
             archive_counts = archive(db,dict(view="archive_summary"))
+            actions=action_plan.build(db,cards,opps,clock)
             return dict(view=view,profiles=len(items),resources=len(pool),opportunities=len(opps),
+                        actions=len(actions),distribution=any(any(c.get(k) for k in ("company","industry","region","category"))
+                        for c in cards if opportunities.eligible(c)),
+                        stages=sorted({o["stage"] for o in opps}),
                         review=archive_counts["review"], conflicts=archive_counts["conflict"],
                         active=sum(o["active"] for o in opps),matches=len(opportunities.pairings(opps,pool)),
                         network=len(insights.graph(cards)["edges"]))
@@ -66,9 +115,9 @@ def query(db,args,*,now=None):
         if section and section not in kinds:
             raise ValueError("画像筛选条件无效。")
         if section:
-            items = [dict(name=r["name"],signals={section:r["signals"][section]}) for r in items
+            items = [dict(name=r["name"],signals={section:r["signals"][section]},insight=profile_signals.insight(people[r["name"]],{section:r["signals"][section]})) for r in items
                      if r["signals"].get(section)]
-        items.sort(key=lambda r:(not bool(r["signals"].get("changes")),not bool(r["signals"].get("needs")),
+        items.sort(key=lambda r:(r["insight"].get("advice_kind")!="合作推进",not bool(r["signals"].get("changes")),not bool(r["signals"].get("needs")),
                                  not bool(r["signals"].get("offers")),r["name"]))
         return output(items,counts=counts)
     if view=="summary":
@@ -107,8 +156,8 @@ def query(db,args,*,now=None):
         if "kind" in args:
             rows=[r for r in rows if r["kind"]==args["kind"]]
         else:
-            rows=[r for r in rows if r["kind"]!="time" or not r.get("estimate")]
-            rows.sort(key=lambda r:{"identity":0,"noise":1,"duplicate":2,"task":3}.get(r["kind"],4))
+            rows=[r for r in rows if r.get("decision")]
+            rows.sort(key=lambda r:r["kind"]!="identity")
         return output(rows,**result)
     if view=="history":
         from . import direct
@@ -137,14 +186,29 @@ def query(db,args,*,now=None):
     grouped = args.get("group_by") == "contact"
     if "group_by" in args and not grouped:
         raise ValueError("仅支持按联系人分组。")
-    opps=opportunities.discover(cards,history,all_signals=grouped)
+    opps=opportunities.pipeline(opportunities.discover(cards,history,all_signals=grouped),clock.date())
+    if view=="opportunity_draft":
+        row=next((o for o in opps if o["name"]==args.get("name") and o["id"]==args.get("id")
+                  and o["active"] and not o.get("requires_review")
+                  and o["primary_signal"]["evidence_id"]==args.get("anchor")),None)
+        if not row:
+            raise ValueError("商机已变化或需要先核实，请刷新。")
+        card=next(c for c in cards if c["name"]==row["name"])
+        signal=row["primary_signal"]
+        return action_plan.draft(dict(section="opportunity",draft_available=True,
+                                      excerpt=signal["excerpt"],evidence_id=signal["evidence_id"]),card)
     if view=="opportunities":
         if args.get("stage") and args["stage"] not in governance.STAGES:
             raise ValueError("阶段无效。")
         filtered=[o for o in opps if all(o[k]==v for k,v in args.items() if k in ("name","id","stage"))]
+        buckets = Counter(o["bucket"] for o in filtered)
+        if "bucket" in args:
+            if args["bucket"] not in {"active","due","weak","paused","closed"}:
+                raise ValueError("请选择有效的商机分组。")
+            filtered=[o for o in filtered if o["bucket"]==args["bucket"]]
         if grouped:
             people, summary = opportunities.by_contact(filtered)
-            return output(people, summary=summary)
+            return output(people, summary=summary, buckets=dict(buckets))
         return output(filtered)
     pool=opportunities.resources(cards)
     if view=="resources":
@@ -154,34 +218,24 @@ def query(db,args,*,now=None):
         matches = opportunities.match(pool,args["query"])
         known = {row["name"] for row in matches}
         return output(matches + [r for r in related(cards,args["query"]) if r["name"] not in known])
-    if view=="report":
-        day=date.fromisoformat(args["day"]) if args.get("day") else clock.date()
-        if day>clock.date() or day.year<1901:
-            raise ValueError("日期超出可查询范围。")
-        return insights.report(cards,opps,events,args.get("period","week"),day)
     matches=opportunities.pairings(opps,pool)
     if view=="matches":
-        return output(matches)
-    digest=maintenance.daily_followup_digest(db,now=clock)
-    picks=[]
-    used=set()
-    eligible={c["name"] for c in cards if opportunities.eligible(c)}
-    def pick(kind,name,text,**kw):
-        if name in eligible and name not in used and len(picks)<5:
-            used.add(name)
-            picks.append(dict(kind=kind,name=name,text=text,**kw))
-    for r in digest["fulfillment_reviews"]:
-        pick("核实履约",r["name"],r["hint"]["label"],task_id=r["task_id"])
-    for r in digest["top_actions"]:
-        pick("跟进",r["name"],r["why_now"],task_id=r.get("task_id"))
-    active=[o for o in opps if o["active"]]
-    for r in active:
-        if r["name"] not in used and (not r["due"] or r["due"]<=clock.date().isoformat()):
-            pick("核对机会",r["name"],r["next_step"],opportunity=r["id"])
-            break
-    for r in digest["maintenance_picks"]:
-        pick("维护",r["name"],r["reason"],draft=r["draft"])
-    return dict(view=view,generated_at=clock.isoformat(),actions=picks,opportunities=len(active),
-                matches=len(matches),pairing=matches[0] if matches else None,
-                pending_review=sum(t["status"]=="candidate" for c in cards for t in c["tasks"]),
+        mode=args.get("mode","pair")
+        if mode=="pair":
+            if "query" in args:
+                raise ValueError("请指定找资源 need 或找需求 offer。")
+            return output(matches,mode=mode)
+        return output(opportunities.personal(opps,pool,mode,args.get("query","")),mode=mode)
+    if view=="introduction":
+        return opportunities.introduction(matches,args.get("need"),args.get("provider"))
+    rows=action_plan.build(db,cards,opps,clock)
+    if view=="action_draft":
+        hit=next((r for r in rows if r["name"]==args.get("name")),None)
+        if not hit or not args.get("anchor") or args["anchor"]!=hit.get("anchor"):
+            raise ValueError("行动或依据已变化，请刷新后重新选择。")
+        return action_plan.draft(hit,next(c for c in cards if c["name"]==hit["name"]))
+    return dict(view=view,generated_at=clock.isoformat(),**action_plan.select(rows,args.get("section"),page),
+                opportunities=sum(o["active"] for o in opps),matches=len(matches),
+                pairing=matches[0] if matches else None,
+                pending_review=sum(t["status"]=="candidate" for c in cards for t in c["tasks"] if not t.get("group_name")),
                 sent=False)

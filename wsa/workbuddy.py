@@ -13,7 +13,7 @@ from .library import Library
 from .privacy import redact_payload
 from .service import RelationshipService, SHARED
 
-OPERATIONS = (*SHARED, "secretary", "preview_workspace", "apply_workspace", "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
+OPERATIONS = (*SHARED, "secretary", "save_business_report", "preview_workspace", "apply_workspace", "query_crm", "get_contact_profile", "update_contact_profiles", "scan_crm_tasks",
              "set_contact_visibility", "list_hidden_contacts", "preview_contact_link", "link_contacts", "list_contact_links",
              "daily_followup_digest", "maintenance_due",
              "list_crm_suggestions", "preview_crm_changes", "apply_crm_changes", "recent_messages", "recent_captures", "search_messages", "search_contacts", "search_transcripts",
@@ -37,9 +37,26 @@ def _search(db, operation, payload):
     from .privacy import redact_text
     query = payload.get("query")
     page = payload.get("page", 1)
-    if (set(payload) - {"query","page"} or not isinstance(query,str) or not query.strip()
+    allowed = {"query","page"}
+    if operation=="search_messages":
+        allowed.update(("since","until"))
+    if (set(payload) - allowed or not isinstance(query,str) or not query.strip()
             or len(query)>120 or type(page) is not int or not 1<=page<=100000):
         raise ValueError("请输入明确的查询词，页码从 1 开始。")
+    from .timefmt import parse_datetime
+    bounds = {}
+    conditions = []
+    for field, op in (("since",">="),("until","<=")):
+        if field in payload:
+            value = payload[field]
+            if not isinstance(value,str) or len(value)>40:
+                raise ValueError("请使用 ISO 格式的采集时间。")
+            bounds[field] = parse_datetime(value)
+            conditions.append(f" and julianday(c.captured_at){op}julianday(?)")
+    if len(bounds)==2 and bounds["since"]>bounds["until"]:
+        raise ValueError("起始时间不能晚于结束时间。")
+    window = "".join(conditions)
+    stamps = tuple(dt.isoformat() for dt in bounds.values())
     if not db.is_file():
         return dict(items=[], total=0, page=page, more=False)
     key = timeline.normalized(query)
@@ -93,12 +110,12 @@ def _search(db, operation, payload):
                     select c.id,c.captured_at,a.title,d.body,d.speaker,d.message_at,d.stamp
                     from library_documents d join captures c on c.id=d.capture_id
                     join allowed a on a.cid=c.id where d.zone=?
-                    and not exists(select 1 from library_dirty where capture_id=c.id)""", (zone,)):
+                    and not exists(select 1 from library_dirty where capture_id=c.id)"""+window, (zone,*stamps)):
                 seen_group_cids.add(cid)
                 add(dict(capture_id=cid,captured_at=stamp,name=name,body=body,
                          speaker=speaker,message_at=when,original_stamp=original,inferred=False))
             if zone == "消息":
-                for item in timeline.reconstruct(conn):
+                for item in timeline.reconstruct(conn,**bounds):
                     add(item)
                 if group_map:
                     for cid,stamp,name,body,speaker,when in conn.execute("""
@@ -107,7 +124,7 @@ def _search(db, operation, payload):
                             join allowed a on a.cid=c.id
                             join capture_group_sources g on g.capture_id=c.id
                             where d.zone='正文'
-                            and not exists(select 1 from library_dirty where capture_id=c.id)"""):
+                            and not exists(select 1 from library_dirty where capture_id=c.id)"""+window, stamps):
                         if cid not in seen_group_cids:
                             add(dict(capture_id=cid,captured_at=stamp,name=name,body=body,
                                      speaker=speaker or name,message_at=when,inferred=False))
@@ -224,6 +241,10 @@ def _dispatch(db, operation, args):
     if {"db_path","db","agent","agent_id","requester","url","command","path","session_scope"}.intersection(data):
         raise ValueError("资料库、执行程序和 Agent 身份由本机绑定。")
     direct.guard(db, operation, data)
+    if operation == "save_business_report":
+        from . import business_report
+        _confirm(data,"save business report")
+        return business_report.save(db,data)
     if operation == "secretary":
         from . import secretary
         return redact_payload(secretary.query(db,data))

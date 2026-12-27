@@ -28,7 +28,7 @@ SIGNALS = [
     ("采购需求", r"需要|想上|想找|计划上|正在找|在找|想采购|要采购|打算买|有需求|有没有.{0,15}(?:工具|系统|服务|方案)",55,"确认需求是否仍有效及预期时间"),
 ]
 SUPPLY = re.compile(r"(?:我|我们|本人|本公司|团队).{0,16}(?:擅长|专注|从事|负责|主营|提供|做了|做过|在做|是做|可以做|能做|有.{0,4}经验|经营(?!报表|分析|数据)|能帮|可以帮)")
-STOP = re.compile(r"不需要|不用了|不考虑|没有需求|没需求|不想|取消|放弃|别联系|暂缓|暂停|已解决|已经采购|已成交|已签约|不合作|暂时不|无需")
+STOP = re.compile(r"不再需要|不需要|不用了|暂时不用|先不用|不用联系|不要联系|不感兴趣|已找到|不采购|先不做|不考虑|没有需求|没需求|不想|取消|放弃|别联系|暂缓|暂停|已解决|已经采购|已成交|已签约|不合作|暂时不|无需")
 SKIP = re.compile(r"如果|假如|转发|群发|广告推广|扫码|加群|拉票|求助力|验证码|银行卡|住院|病情|诊断|手术|[“「]|他说|她说|听说|我不是|不做|不提供")
 def _moment(e):
     return date.fromisoformat(e.get("message_date") or e.get("estimated_date") or e["capture_date"])
@@ -39,7 +39,7 @@ def topics(text):
 
 
 def eligible(card):
-    return not (card.get("identity_warning") or card.get("alias_candidates")
+    return not (card.get("outreach_paused") or card.get("identity_warning") or card.get("alias_candidates")
                 or card.get("maintenance",{}).get("health_state")=="exempt")
 
 
@@ -66,6 +66,10 @@ def signal_strength(kind, text, trigger):
         return False
     if re.search(r"(?:无需|不再|没有|并非|不是|不用|不想|暂不).{0,6}(?:询价|报价|合作|试用|演示|采购)", clause):
         return False
+    if re.search(r"(?:朋友|同事|客户|他们|别人|对方)(?:说|问|在找|需要|想买|想采购|要买)|(?:这顿饭|打车|车票|午饭|晚饭|房租|红包|电影票|外卖).{0,12}(?:多少钱|费用|价格)",clause):
+        return False
+    if kind=="采购需求":
+        return bool(re.search(r"(?:我们?|本人|本公司|团队|这边).{0,10}(?:需要|想上|想找|在找|想采购|要采购|打算买|计划上|有需求)|(?:^|[，,])(?:需要|想找|想采购|求购|有没有|正在找)|请问.{0,12}有没有",clause))
     if kind=="询价":
         if re.search(r"(?:给[你您]|帮[你您]|我来|我可以|我可以给您).{0,8}报(?:个|一下)?价",clause):
             return False
@@ -127,6 +131,7 @@ def discover(cards,history, *, all_signals=False):
                 continue
             if kind=="询价" and re.search(r"(?:我|我们).{0,6}(?:给你|发你|提供|已发|做好).{0,6}报价",text):
                 continue
+            direct_topics = list(tags)
             tags=tags or context
             oid="opp_"+digest([c["name"],e["capture_id"],e["evidence_id"]])[:18]
             saved=history.get((e["capture_id"],oid,"opportunity"),{})
@@ -157,12 +162,20 @@ def discover(cards,history, *, all_signals=False):
                     reviewed_at=saved.get("at"),created_date=e["message_date"],first_observed=e["capture_date"])
                 found.append(groups[key])
             row=groups[key]
+            signal = dict(signal=kind, **proof(e,trigger))
+            if score>=row["score"]:
+                row["primary_signal"] = signal
+            if score>=50:
+                references = row.setdefault("demand_evidence", {})
+                for label in direct_topics:
+                    references[label] = signal
+                row["demand_topics"] = sorted(references)
             if score>=row["score"]:
                 row["kind"],row["score"]=kind,score
                 if not row["reviewed_at"]:
                     row["next_step"]=step
             row["topics"]=sorted(set(row["topics"])|set(tags))
-            row["signals"].append(dict(signal=kind,**proof(e,trigger)))
+            row["signals"].append(signal)
             row["last_date"]=e["message_date"]
             row["last_estimate"]=e["estimated_date"]
             row["last_observed"]=e["capture_date"]
@@ -171,6 +184,8 @@ def discover(cards,history, *, all_signals=False):
                 row["requires_review"]=True
     for row in found:
         row["signal_count"]=len(row["signals"])
+        row.setdefault("demand_topics", [])
+        row["last_evidence"] = row["signals"][-1]
         row["weak_signal"]=row["score"]<50 and row["stage"]=="待核实"
         row["active"]=not row["weak_signal"] and not row["suspended"] and row["stage"] not in ("已成交","已关闭")
         if not row["active"]:
@@ -241,21 +256,27 @@ def match(pool,query,exclude=None):
 def pairings(opps,pool):
     out=[]
     for o in opps:
-        if not o["active"] or not o["topics"] or o.get("requires_review"):
+        demand = o.get("demand_topics",o["topics"])
+        if not o["active"] or not demand or o.get("requires_review"):
             continue
         count=0
-        for r in match(pool," ".join(o["topics"]),o["name"]):
-            specific=set(o["topics"])-{"企业软件","人工智能"}
+        for r in match(pool," ".join(demand),o["name"]):
+            specific=set(demand)-{"企业软件","人工智能"}
             if specific and not specific.intersection(r["matched"]):
                 continue
-            if not r["evidence"] and not set(r["confirmed"]).intersection({"role","industry","tags"}):
+            supplied = {hit["label"] for hit in r["evidence"]}
+            supplied.update(topics(" ".join(v for k,v in r["confirmed"].items() if k in ("role","tags"))))
+            shared = _specific_overlap(demand,supplied)
+            if not shared:
                 continue
             if count>=3:
                 break
             count+=1
+            proof_by_topic = o.get("demand_evidence",{})
+            need_proof = proof_by_topic.get(shared[0]) or o.get("primary_signal") or o["signals"][-1]
             out.append(dict(need=o["name"],provider=r["name"],opportunity=o["id"],
-                            matched=r["matched"],reason=r["reason"],score=r["score"],
-                            need_evidence=o["signals"][-1],provider_evidence=r["evidence"],confirmed=r["confirmed"]))
+                            matched=shared,reason=r["reason"],score=r["score"],
+                            need_evidence=need_proof,provider_evidence=[e for e in r["evidence"] if e["label"] in shared],confirmed=r["confirmed"]))
     distinct={}
     for pair in sorted(out,key=lambda r:-r["score"]):
         key=(pair["need"],pair["provider"])
@@ -263,6 +284,68 @@ def pairings(opps,pool):
             other=distinct[key]
             other["matched"]=sorted(set(other["matched"])|set(pair["matched"]))
             other["opportunities"].append(pair["opportunity"])
+            other["links"].append(pair)
         else:
-            distinct[key]=dict(pair,opportunities=[pair["opportunity"]])
+            distinct[key]=dict(pair,opportunities=[pair["opportunity"]],links=[pair])
     return list(distinct.values())
+
+
+def pipeline(rows, today):
+    """One bucket per opportunity. Past and declined items keep their evidence."""
+    for row in rows:
+        row["bucket"] = (
+            "closed" if row["stage"] in ("已关闭","已成交") else
+            "paused" if row["suspended"] or row.get("requires_review") else
+            "weak" if row["weak_signal"] else
+            "due" if row["due"] and row["due"] <= today.isoformat() else "active"
+        )
+    order = {"due":0,"active":1,"paused":2,"closed":3,"weak":4}
+    return sorted(rows, key=lambda r:(order[r["bucket"]],r["due"] or "9999",-r["score"],r["name"]))
+
+
+def _specific_overlap(terms, supplied):
+    shared = set(terms) & set(supplied)
+    specific = set(terms) - {"人工智能","企业软件"}
+    return sorted(shared) if not specific or shared & specific else []
+
+
+def personal(rows, pool, mode, query):
+    """Queries describe the user's own need or offer for this request only."""
+    terms = topics(query)
+    if mode not in ("need","offer") or not terms or STOP.search(query) or task_extract.INJECTION.search(query):
+        raise ValueError("请说明要找或能提供的具体领域，例如零售报表、物流或企业软件。")
+    found = {}
+    if mode == "need":
+        for r in match(pool,query):
+            eligible_fields = {k:v for k,v in r["confirmed"].items() if k in ("role","tags")}
+            supplies = {e["label"] for e in r["evidence"]}
+            supplies.update(topics(" ".join(eligible_fields.values())))
+            shared = _specific_overlap(terms,supplies)
+            if shared:
+                found[r["name"]] = dict(name=r["name"],matched=shared,
+                    evidence=r["evidence"],confirmed=eligible_fields,level="offers" if r["evidence"] else "confirmed")
+    else:
+        for o in rows:
+            if not o["active"] or o.get("requires_review"):
+                continue
+            shared = _specific_overlap(terms,o["demand_topics"])
+            if shared:
+                item = found.setdefault(o["name"],dict(name=o["name"],matched=[],evidence=[],level="needs"))
+                item["matched"] = sorted(set(item["matched"]) | set(shared))
+                item["evidence"].append(o["demand_evidence"][shared[0]])
+    for item in found.values():
+        subject="、".join(item["matched"])
+        item["draft"] = (f"我在找{subject}方面的支持，方便聊聊你目前能提供的服务吗？"
+                         if mode=="need" else f"上次提到的{subject}需求现在还有吗？方便的话，想和你核对一下具体场景。")
+        item["sent"] = False
+    return list(found.values())
+
+
+def introduction(pairs, need, provider):
+    pair = next((p for p in pairs if p["need"]==need and p["provider"]==provider),None)
+    if pair is None:
+        raise ValueError("当前没有这组可核实的供需匹配，请刷新。")
+    theme = "、".join(pair["matched"])
+    return dict(view="introduction",sent=False,consent_required=True,
+                need_draft=f"之前聊到的{theme}，你还需要支持吗？如果愿意，我可以先帮你问问，再征求双方意见。",
+                provider_draft=f"有朋友在了解{theme}，你目前方便接洽吗？双方都同意后我再介绍。")

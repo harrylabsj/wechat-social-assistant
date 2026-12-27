@@ -125,6 +125,8 @@ def purge_expired_captures(
     participant mentions, and relation-event candidates with the capture.
     """
 
+    if not dry_run and as_of is not None:
+        raise ValueError("as_of is only allowed for a dry-run preview")
     try:
         days = int(retention_days)
     except (TypeError, ValueError) as exc:

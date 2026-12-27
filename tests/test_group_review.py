@@ -67,7 +67,14 @@ class GroupReviewTests(unittest.TestCase):
                 self.call('preview_workspace',items=[invalid])
         self.assertTrue(self.call('search_messages',query='报价单')['items'])
         self.assertTrue(self.call('query_crm',view='tasks')['items'])
+        self.assertFalse(self.call('search_messages',query='报价单',until='2000-01-01')['items'])
+        self.assertTrue(self.call('search_messages',query='报价单',since='2000-01-01')['items'])
+        with self.assertRaises(ValueError):
+            self.call('search_messages',query='报价单',since='2026-01-02',until='2026-01-01')
         receipt=self.submit(change)
+        with store.connect(self.db) as conn:
+            self.assertEqual([r[2] for r in conn.execute("pragma index_info(idx_workspace_kind_capture)")],
+                             ["kind","capture_id"])
         self.assertEqual(review(),[m for m in before if m!=item])
         self.assertNotIn('报价单',str(card()))
         self.assertFalse(self.call('search_messages',query='报价单')['items'])

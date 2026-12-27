@@ -244,9 +244,10 @@ def visible(conn):
         excluded = {r[0] for r in conn.execute("""
             select w.capture_id from main.workspace_events w
             join main.capture_group_sources g on g.capture_id=w.capture_id
-            where w.kind='group_exclude' and w.value_json='true'
-              and w.id=(select max(id) from main.workspace_events
-                        where kind='group_exclude' and capture_id=w.capture_id)
+            where w.value_json='true' and w.id in (
+                select max(id) from main.workspace_events
+                where kind='group_exclude' group by capture_id
+            )
         """)}
     titles = {}
     for cid, text, conf, x, y, w, h, origin in conn.execute("""

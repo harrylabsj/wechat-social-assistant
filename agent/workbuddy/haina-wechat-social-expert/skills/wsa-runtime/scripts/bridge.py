@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 
-VERSION = "3.5.0"
+VERSION = "3.9.0"
 READ = {
     "secretary", "preview_workspace", "preview_contact_link",
     "open_workbench",
@@ -20,6 +20,7 @@ READ = {
     "recent_messages", "recent_captures", "retention_preview", "search_messages", "search_contacts", "search_transcripts",
 }
 WRITE = {
+    "save_business_report",
     "apply_workspace",
     "update_contact_profiles", "set_contact_visibility", "link_contacts", "scan_crm_tasks", "apply_crm_changes", "import_friend_card", "update_friend_card",
     "watch_start", "watch_pause", "watch_resume", "watch_stop", "watch_config",
@@ -164,6 +165,8 @@ def handle(argv):
         raise ValueError("请通过标准输入提供参数。")
     if not isinstance(data,dict):
         raise ValueError("需要 JSON 对象。")
+    if name in {"prepare_followup", "review_draft", "get_contact_profile", "local_model_status"} and data.get("provider","rules")!="rules":
+        raise ValueError("请使用 WorkBuddy 默认模型，工具只提供规则和证据。")
     if name=="get_reminder":
         # This operation returns a fixed sentence and does not read any database.
         return workbuddy.call(Path.home(),name,data)
@@ -263,6 +266,7 @@ def respond(argv):
 if __name__ == "__main__":
     # The direct host-Python entry and the shell wrappers use the same protocol.
     os.environ["WSA_INTERACTION_MODE"] = "workbuddy"
+    os.environ["WSA_EXTRACT_PROVIDER"] = "rules"
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")

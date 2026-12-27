@@ -105,6 +105,58 @@ class ReviewRegressions(unittest.TestCase):
         self.assertFalse(cli._write_obsidian(note, "新内容"))
         self.assertEqual(note.read_text(), body + "补充")
 
+    def test_note_refresh_preserves_only_manually_edited_fields(self):
+        from wsa.obsidian_memory import import_obsidian_enrichments
+        vault = self.root / "notes"
+        folder = vault / "社交圈" / "人脉"
+        folder.mkdir(parents=True)
+        note = folder / "张三.md"
+        def sync(value):
+            note.write_text(f"# 张三\n## 手工补充\n- 分类：{value}\n- 标签：{value}\n- 备注：{value}")
+            import_obsidian_enrichments(self.db,vault=vault)
+            return enrichment.list_contact_enrichments(self.db)[0].fields
+        self.assertEqual(sync("朋友")["category"],"朋友")
+        self.assertEqual(sync("客户"),dict(category="客户",tags="客户",notes="客户"))
+        web.save_contact_meta(self.db,person_name="张三",updates=dict(tags="",notes="手改"))
+        self.assertEqual(sync("合作"),dict(category="合作",notes="手改"))
+        self.assertEqual(sync("伙伴"),dict(category="伙伴",notes="手改"))
+
+    def test_legacy_import_recovers_baseline_without_claiming_manual_edits(self):
+        with store.connect(self.db) as conn:
+            conn.execute("""insert into contact_enrichments
+                (person_name,fields_json,source,raw_text,imported_at,updated_at)
+                values(?,?,'obsidian',?,'2025-01-01','2025-01-02')""",
+                ("张三",json.dumps(dict(category="朋友",notes="手改")),"## 手工补充\n- 分类：朋友\n- 备注：旧值"))
+        def sync(**fields):
+            return enrichment.record_contact_enrichment(self.db,person_name="张三",fields=fields).fields
+        self.assertEqual(sync(category="客户",notes="手改"),dict(category="客户",notes="手改"))
+        sync(company="示例公司")
+        self.assertEqual(sync(category="合作",notes="新值"),dict(category="合作",notes="手改",company="示例公司"))
+
+    def test_purge_timestamp_is_preview_only(self):
+        from wsa.privacy import purge_expired_captures
+        store.ingest_capture(self.db,raw_text="张三：测试记录",contact_hint="张三")
+        future = "2099-12-31"
+        args = ["--db",str(self.db),"privacy","purge","--as-of",future]
+        self.assertEqual(cli.main(args+["--dry-run"]),0)
+        with self.assertRaisesRegex(SystemExit,"dry-run"):
+            cli.main(args+["--yes"])
+        for stamp in (future,"2020-01-01"):
+            with self.assertRaisesRegex(ValueError,"dry-run"):
+                purge_expired_captures(self.db,as_of=stamp,dry_run=False)
+        with store.connect(self.db) as conn:
+            self.assertEqual(conn.execute("select count(*) from captures").fetchone()[0],1)
+
+    def test_legacy_note_and_encoded_sender(self):
+        note = self.root / "legacy.md"
+        note.write_text("我的笔记")
+        with patch("sys.stdout",new_callable=StringIO) as output:
+            self.assertFalse(cli._write_obsidian(note,"新内容"))
+        self.assertIn("先备份",output.getvalue())
+        self.assertEqual(note.read_text(),"我的笔记")
+        msg = message_from_string("From: =?UTF-8?B?5byg5LiJ?= <a@example.com>\n\n")
+        self.assertEqual(sources._email_people(msg),["张三"])
+
     def test_bom_and_legacy_multipart_message(self):
         card = self.root / "demo.vcf"
         card.write_text("BEGIN:VCARD\nVERSION:3.0\nFN:张三\nEND:VCARD\n", encoding="utf-8-sig")

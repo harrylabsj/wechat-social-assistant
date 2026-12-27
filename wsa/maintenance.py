@@ -198,7 +198,8 @@ def _fmt_bubble(b: dict) -> str:
     return f"{prefix}{b['speaker']}：{b['text']}"
 
 
-def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: datetime | None = None) -> dict:
+def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: datetime | None = None,
+                          _cards=None, _ranked=False) -> dict:
     """Build an Alma-style rich follow-up digest over recent private conversations."""
     data = data or {}
     if set(data) - {"days", "limit"}:
@@ -230,8 +231,10 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "recent_active_threads": [],
         }
 
-    directory = read_directory(path, maintenance_at=clock)
-    crm_data = directory["crm"]
+    if _cards is None:
+        crm_data = read_directory(path, maintenance_at=clock)["crm"]
+    else:
+        crm_data = dict(contacts=_cards, tasks=[task for c in _cards for task in c["tasks"]])
     blocked = _blocked_names(path, clock)
     cutoff = clock - timedelta(days=days)
 
@@ -316,6 +319,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
                 "last_direction": last_bubble["direction"],
                 "signal": "本人发出的承诺，尚未看到完成证据",
                 "promise": recent_three[promise_idx]["text"],
+                "evidence_id": recent_three[promise_idx]["evidence_id"],
                 "excerpt": " / ".join(_fmt_bubble(b) for b in bubbles[-3:])[:260],
                 "category": entry["category"],
                 "priority": entry["priority"],
@@ -331,6 +335,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
                 "days_ago": delta_days,
                 "hours_ago": round(delta_hours, 1),
                 "signal": signal,
+                "evidence_id": last_bubble["evidence_id"],
                 "last_message": last_bubble["text"],
                 "context": " / ".join(_fmt_bubble(b) for b in bubbles[-3:])[:260],
                 "category": entry["category"],
@@ -382,7 +387,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
     threads = {item["name"]: item for item in active_threads}
     ranked = {}
 
-    def offer(name, kind, label, reason, quote, task=None):
+    def offer(name, kind, label, reason, quote, task=None, ref=None):
         card = contacts.get(name, {})
         cadence, _ = effective_cadence(card)
         if not cadence or name in blocked:
@@ -406,6 +411,8 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             return
         ranked[name] = (order, dict(
             name=name, action_kind=kind, urgency_label=label, why_now=reason,
+            evidence_id=ref or (task.get("primary_message") if task else
+                                recent[-1]["evidence_id"] if recent else None),
             task_id=task["task_id"] if task else None, due=due, score=score, score_breakdown=points,
             days_ago=th.get("days_ago"), hours_ago=th.get("hours_ago"),
             time_is_estimated=th.get("time_is_estimated", True), time_source=th.get("time_source"),
@@ -414,7 +421,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         ))
 
     for item in hot_unfulfilled:
-        offer(item["name"], "hot_unfulfilled", "本人承诺待核实", item["signal"], item["promise"])
+        offer(item["name"], "hot_unfulfilled", "本人承诺待核实", item["signal"], item["promise"], ref=item["evidence_id"])
     for item in unreplied_incoming:
         offer(item["name"], "unreplied_incoming", "对方咨询或邀请", item["signal"], item["last_message"])
     for item in stalled_outgoing:
@@ -426,7 +433,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             hint = task.get("lifecycle_hint")
             if hint:
                 offer(task["name"], "review_fulfillment", "核对履约线索", hint["label"] + "，先核实再跟进",
-                      hint["excerpt"], task)
+                      hint["excerpt"], task, ref=hint["evidence_ref"])
             else:
                 label = {"me":"我来办", "other":"等待对方"}.get(task.get("actor"),"核对责任人")
                 offer(task["name"], "open_commitment", label,
@@ -457,9 +464,10 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         "maintenance_picks": picks,
         "maintenance_checks": checks,
         "top_actions": top_actions,
+        **({"ranked_actions":[a for _,a in sorted(ranked.values())]} if _ranked else {}),
         "remaining_count": remaining_count,
-        "hot_unfulfilled": hot_unfulfilled[:limit],
-        "unreplied_incoming": unreplied_incoming[:limit],
+        "hot_unfulfilled": hot_unfulfilled if _ranked else hot_unfulfilled[:limit],
+        "unreplied_incoming": unreplied_incoming if _ranked else unreplied_incoming[:limit],
         "stalled_outgoing": stalled_outgoing[:limit],
         "open_commitments": open_commitments[:20],
         "candidate_commitments": candidates[:20],

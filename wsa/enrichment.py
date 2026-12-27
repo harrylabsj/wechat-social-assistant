@@ -18,6 +18,7 @@ ENRICHMENT_FIELDS: tuple[tuple[str, str], ...] = (
     ("next_followup", "下次跟进"),
     ("priority", "重要程度"),
 )
+SYNC_FIELDS = ("category", "tags", "notes")
 FIELD_BY_LABEL = {label: key for key, label in ENRICHMENT_FIELDS}
 LABEL_BY_FIELD = dict(ENRICHMENT_FIELDS)
 
@@ -57,16 +58,28 @@ def record_contact_enrichment(
         conn.execute("begin immediate")
         _ensure_person(conn, name, timestamp)
         # Imports may refresh background facts, never overwrite a WorkBuddy edit.
-        current = conn.execute("select fields_json from contact_enrichments where person_name=?",(name,)).fetchone()
+        current = conn.execute("select fields_json,source,raw_text from contact_enrichments where person_name=?",(name,)).fetchone()
+        # Track only values actually written by the importer, never a rejected edit.
+        conn.execute("""create table if not exists enrichment_import_baselines(
+            person_name text primary key references contact_enrichments(person_name) on delete cascade,
+            fields_json text not null)""")
+        previous = conn.execute("select fields_json from enrichment_import_baselines where person_name=?", (name,)).fetchone()
+        baseline = json.loads(previous[0]) if previous else {}
+        if current and not previous and current["source"] == "obsidian":
+            from .obsidian_memory import _manual_fields
+            baseline = _manual_fields(current["raw_text"])
+        incoming = normalized_fields.copy()
         if current:
             existing = json.loads(current[0])
             normalized_fields = {**existing, **normalized_fields}
             # Older dashboard edits predate the field history.
-            for key in ("category", "tags", "notes"):
-                if key in existing:
+            for key in SYNC_FIELDS:
+                if key in existing and existing[key] != baseline.get(key):
                     normalized_fields[key] = existing[key]
+                    incoming.pop(key, None)
             for event in conn.execute("select after_json from contact_profile_events where person_name=?", (name,)):
                 for field in json.loads(event[0]):
+                    incoming.pop(field, None)
                     if field in existing:
                         normalized_fields[field] = existing[field]
                     else:
@@ -87,6 +100,10 @@ def record_contact_enrichment(
             """,
             (name, source, payload, raw_text, file_path, timestamp, timestamp),
         )
+        baseline.update(incoming)
+        conn.execute("""insert into enrichment_import_baselines(person_name,fields_json) values (?,?)
+                        on conflict(person_name) do update set fields_json=excluded.fields_json""",
+                     (name, json.dumps({k:v for k,v in baseline.items() if k in SYNC_FIELDS}, ensure_ascii=False)))
         conn.commit()
     records = list_contact_enrichments(db_path, person_name=name, limit=1)
     return records[0]

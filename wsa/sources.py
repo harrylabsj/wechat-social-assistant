@@ -4,6 +4,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
+from email.errors import HeaderParseError
+from email.header import decode_header, make_header
 from email.parser import Parser
 from email.utils import getaddresses, parsedate_to_datetime
 import hashlib
@@ -574,9 +576,14 @@ def _attendees_from_text(text: str) -> list[str]:
 
 
 def _email_people(message) -> list[str]:
-    headers = [str(message.get(name) or "") for name in ("From", "To", "Cc")]
+    headers = [str(h) for name in ("From", "To", "Cc") for h in message.get_all(name, []) if h]
     names = []
     for display_name, address in getaddresses(headers):
+        if "=?" in display_name:
+            try:
+                display_name = str(make_header(decode_header(display_name)))
+            except (HeaderParseError, LookupError, UnicodeError, ValueError):
+                pass
         names.append(display_name or address.split("@", 1)[0])
     return _dedupe(name for name in names if name)
 

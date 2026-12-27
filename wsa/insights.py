@@ -8,6 +8,46 @@ from . import opportunities as business, task_extract
 from .privacy import redact_text
 
 
+def _screen(events):
+    """Keep source evidence intact. Only suppress likely OCR artifacts in derived analytics."""
+    from .timefmt import parse_datetime
+    seen = {}
+    for e in events:
+        if e["group_name"] or e["kind"] != "text":
+            continue
+        text = e["summary"]
+        automatic = e.get("inferred") and not (e.get("corrected") or e.get("message_at")
+                                               or e.get("date_source") == "confirmed")
+        if re.search(r"�|[□■]{2,}|微信电脑版|查找聊天内容|消息免打扰|清空聊天记录|置顶聊天|(.)\1{6}", text):
+            noise = automatic and bool(re.search(r"�|[□■]{2,}", text) or re.fullmatch(
+                r"微信电脑版|查找聊天内容|消息免打扰|清空聊天记录|置顶聊天", text.strip()))
+            yield e, "noise", bool(noise), None
+            if noise:
+                continue
+        norm = re.sub(r"[\W_]+", "", text.casefold())
+        if len(norm) < 7 or "[" in text:
+            continue
+        key = (e["direction"], norm, e["message_date"] or e["estimated_date"] or e["capture_date"])
+        prior = seen.get(key)
+        if prior and prior["capture_id"] != e["capture_id"]:
+            repeat = (automatic and prior.get("inferred") and not prior.get("corrected")
+                      and e["direction"] in ("incoming","outgoing")
+                      and text == prior["summary"] and e.get("source_chat") == prior.get("source_chat")
+                      and e.get("anchor_raw") == prior.get("anchor_raw")
+                      and e.get("capture_date") == prior.get("capture_date")
+                      and 0 <= (parse_datetime(e["captured_at"])-parse_datetime(prior["captured_at"])).total_seconds() <= 90)
+            yield e, "duplicate", bool(repeat), prior["evidence_id"]
+            if repeat:
+                continue
+        seen[key] = e
+
+
+def analysis_cards(cards):
+    for card in cards:
+        skip = {id(e) for e, _, suppressed, _ in _screen(card["timeline"]) if suppressed}
+        yield dict(card, timeline=[e for e in card["timeline"] if id(e) not in skip])
+
+
 def quality(cards, today):
     issues=[]
     coverage=Counter()
@@ -21,10 +61,13 @@ def quality(cards, today):
             issues.append(dict(name=name,kind=kind,reason=reason,
                                evidence_id=event and event["evidence_id"],**details))
         if c["identity_warning"] or c["alias_candidates"]:
-            flag("identity","核对同名、别名或微信号冲突")
+            aliases = "、".join(a["name"] for a in c["alias_candidates"])
+            flag("identity", c["identity_warning"] or f"「{aliases}」与这位联系人是同一人吗？暂时分开保留。", decision=True)
         for field in c["profile_candidates"]:
             if field["conflict"]:
-                flag("career","核对"+field["label"]+"变化",candidate_ref=field["candidate_ref"])
+                old = field["current"] or field["history"][-1]["value"]
+                flag("career", f'{field["label"]}有两种记录「{old}」和「{field["value"]}」。应保留哪一个？',
+                     candidate_ref=field["candidate_ref"],decision=True)
         if c["last_seen_at"][:10]<(today-timedelta(days=180)).isoformat():
             flag("stale","超过 180 天未见新采集，资料可能已变化")
         if not c["timeline"] or re.fullmatch(r"[\d\W_]+",name):
@@ -33,7 +76,12 @@ def quality(cards, today):
             if task.get("lifecycle_hint") or task.get("review_warning") or task.get("historical_review") or (
                     task["status"] in ("candidate","open") and task.get("due") and task["due"]<today.isoformat()):
                 flag("task","待办状态或期限待复核",task_id=task["task_id"])
-        seen={}
+        for event, kind, suppressed, prior in _screen(c["timeline"]):
+            if kind == "noise":
+                reason = "疑似识别噪声，已从经营分析中排除" if suppressed else "可能是正常对话，保留原文"
+            else:
+                reason = "短时间连续截图中的相同长句，经营分析只计一次" if suppressed else "可能是重复发送，保留两条记录"
+            flag(kind,reason,event,suppressed=suppressed,prior=prior)
         for e in c["timeline"]:
             if e["group_name"]:
                 continue
@@ -60,7 +108,7 @@ def quality(cards, today):
                         hour_hits += int(abs((actual.replace(tzinfo=None)-predicted).total_seconds()) <= 3600)
                 if not e["message_date"]:
                     bounds = e.get("date_bounds")
-                    reason = "日期待核验" if e["estimated_date"] else "发言日期缺失"
+                    reason = "使用估算日期" if e["estimated_date"] else "日期不足，不计入互动趋势"
                     if not e["estimated_date"]:
                         unresolved[e.get("date_uncertainty") or "no_marker"] += 1
                         if bounds:
@@ -69,19 +117,7 @@ def quality(cards, today):
                     flag("time",reason,e,estimate=e["estimated_date"],observed=e["capture_date"],
                          date_bounds=bounds,date_source=source,date_confidence=e.get("date_confidence"))
             if e["direction"]=="unknown":
-                flag("direction","无法确认发言人方向",e)
-            if e["kind"]!="text":
-                continue
-            text=e["summary"]
-            if re.search(r"�|[□■]{2,}|微信电脑版|查找聊天内容|消息免打扰|清空聊天记录|置顶聊天|(.)\1{6}",text):
-                flag("noise","可能包含界面文字或 OCR 异常，核对原图来源",e)
-            norm=re.sub(r"[\W_]+","",text.casefold())
-            if len(norm)<7 or "[" in text:
-                continue
-            key=(e["direction"],norm,e["message_date"] or e["estimated_date"] or e["capture_date"])
-            if key in seen and seen[key]["capture_id"]!=e["capture_id"]:
-                flag("duplicate","同一天同方向出现相同长句，核对是否重复",e,prior=seen[key]["evidence_id"])
-            seen[key]=e
+                flag("direction","收发方向不明，不计入双向交流",e)
     n=sum(coverage.values())
     counts={k:coverage[k] for k in ("exact","day","estimated","unknown")}
     return dict(coverage=dict(**counts,total=n,screenshot_estimated=screenshots,dated_percent=round((n-counts["unknown"])*100/n,1) if n else None,confirmed_percent=round((counts["exact"]+counts["day"])*100/n,1) if n else None,
@@ -89,7 +125,9 @@ def quality(cards, today):
                 checked_by_source=dict(checked),hour_samples=hour_samples,
                 within_hour_percent=round(hour_hits*100/hour_samples,1) if hour_samples else None,
                 verified_samples=verified,agreement_percent=round(agree*100/verified,1) if verified else None),
-                counts=dict(Counter(i["kind"] for i in issues)),items=issues)
+                counts=dict(Counter(i["kind"] for i in issues)),
+                suppressed=dict(Counter(i["kind"] for i in issues if i.get("suppressed"))),
+                decisions=sum(bool(i.get("decision")) for i in issues),items=issues)
 
 
 def graph(cards):

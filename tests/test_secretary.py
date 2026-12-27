@@ -65,12 +65,48 @@ class SecretaryTests(unittest.TestCase):
             self.apply(rows)
         self.assertFalse(read_directory(self.db)["crm"]["contacts"])
 
+    def test_health_screens_inferred_repeats_without_changing_evidence(self):
+        self.add("经营报表的价格是多少")
+        card=read_directory(self.db,name="张三")["contact"]
+        event=dict(card["timeline"][0],inferred=True,message_at=None,message_date=None,
+                   estimated_date="2025-12-21",date_source="screenshot")
+        repeated=dict(event,capture_id=2,evidence_id="second",captured_at="2025-12-21T10:01:10+08:00")
+        noise=dict(repeated,summary="□达人□□",capture_id=3,evidence_id="noise")
+        card["timeline"]=[event,repeated,noise]
+        data=insights.quality([card],datetime.now().date())
+        self.assertEqual(data["suppressed"],{"duplicate":1,"noise":1})
+        self.assertEqual(data["decisions"],0)
+        self.assertEqual(next(insights.analysis_cards([card]))["timeline"],[event])
+        self.assertEqual(len(card["timeline"]),3)
+        for change in (dict(corrected=True),dict(direction="outgoing"),dict(anchor_raw="昨日"),
+                       dict(captured_at="2025-12-21T10:05:10+08:00"),dict(date_source="confirmed")):
+            card["timeline"]=[event,dict(repeated,**change)]
+            self.assertEqual(next(insights.analysis_cards([card]))["timeline"],card["timeline"])
+
+    def test_health_only_requests_identity_or_field_decisions(self):
+        self.add("经营报表的价格是多少")
+        card=read_directory(self.db,name="张三")["contact"]
+        card["alias_candidates"]=[dict(name="小张")]
+        with patch("wsa.secretary.snapshot",return_value=([card],{},[])):
+            result=self.ask("quality")
+            self.assertEqual(result["total"],1)
+            self.assertIn("小张",result["items"][0]["reason"])
+            card.update(alias_candidates=[],profile_candidates=[dict(conflict=True,label="公司",
+                        current="甲公司",value="乙公司",candidate_ref="ref")])
+            result=self.ask("quality")
+            self.assertEqual(result["decisions"],1)
+            self.assertIn("甲公司",result["items"][0]["reason"])
+            self.assertIn("乙公司",result["items"][0]["reason"])
+
     def test_reversible_batch_and_stale(self):
         self.add("经营报表的价格是多少")
         self.add("经营报表的价格是多少")
         a,b=self.get()
         issues=self.ask("quality")
         self.assertEqual(issues["counts"]["duplicate"],1)
+        self.assertEqual(issues["decisions"],0)
+        self.assertEqual(issues["items"],[])
+        self.assertFalse(self.ask("quality",kind="duplicate")["items"][0]["suppressed"])
         items=[dict(kind="text",name="张三",evidence_id=a["evidence_id"],value="经营报表怎么收费？"),
                dict(kind="exclude",name="张三",evidence_id=b["evidence_id"],value=True)]
         p=self.preview(items)

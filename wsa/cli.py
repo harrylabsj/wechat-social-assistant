@@ -556,7 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
     privacy_policy.set_defaults(func=cmd_privacy_policy)
     privacy_purge = privacy_sub.add_parser("purge", help="Preview or delete captures older than the retention window.")
     privacy_purge.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
-    privacy_purge.add_argument("--as-of", help="Reference ISO timestamp; defaults to now.")
+    privacy_purge.add_argument("--as-of", help="Preview only (--dry-run). Deletion always uses the current time.")
     privacy_purge.add_argument("--dry-run", action="store_true", help="Preview only (default).")
     privacy_purge.add_argument("--yes", action="store_true", help="Confirm deletion of expired local evidence.")
     privacy_purge.set_defaults(func=cmd_privacy_purge)
@@ -602,7 +602,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Delete WSA-named image files inside the managed capture directories that no capture row "
         "in this database references. Other files, user imports, and other databases' screenshots "
-        "are never touched. Add --yes to delete; without it, only list.",
+        "are never touched. --yes requires an exclusive local default directory and valid filenames for all orphans. Shared, iCloud and Windows directories are preview-only.",
     )
     captures_dir.add_argument("--yes", action="store_true", help="Actually delete orphans with --purge-orphans.")
     captures_dir.set_defaults(func=cmd_captures_dir)
@@ -1571,6 +1571,8 @@ def cmd_privacy_policy(args: argparse.Namespace) -> int:
 def cmd_privacy_purge(args: argparse.Namespace) -> int:
     if not args.dry_run and not args.yes:
         raise SystemExit("Use --dry-run to preview, or --yes to delete expired local evidence.")
+    if not args.dry_run and args.as_of is not None:
+        raise SystemExit("--as-of requires --dry-run. Deletion always uses the current time.")
     result = purge_expired_captures(
         args.db,
         retention_days=args.retention_days,
@@ -1846,7 +1848,10 @@ def _write_obsidian(path: Path, text: str) -> bool:
         raise ValueError("拒绝写入符号链接。")
     old = path.read_bytes() if path.exists() else None
     if old is not None and marked(old.rpartition(b"\n<!-- wsa-generated ")[0]) != old:
-        print(f"skipped edited file: {path.name}")
+        if b"<!-- wsa-generated " not in old:
+            print(f"跳过未标记文件（可能为旧版导出）：{path.name}。请先备份并移出原目录，再导出并核对手工内容。")
+        else:
+            print(f"skipped edited file: {path.name}")
         return False
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         tmp = Path(stream.name)
@@ -1946,7 +1951,7 @@ def cmd_export_obsidian(args: argparse.Namespace) -> int:
         ),
     )
     print(
-        f"exported contacts={len(written_contacts)} "
+        f"exported contacts={len(written_contacts)} skipped_contacts={len(profiles)-len(written_contacts)} "
         f"people_dir={people_dir} index={people_index_path} report={report_path} weekly={weekly_path}"
     )
     return 0
