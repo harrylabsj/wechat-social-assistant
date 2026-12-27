@@ -194,7 +194,10 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("请核对查询条件。")
                     key = json.dumps(args, sort_keys=True)
                     if key not in srv.responses:
-                        result = redact_payload(secretary.query(srv.db,args,now=clock,directory=srv.directory(clock),opportunity_cache=srv.commercial))
+                        lazy = srv.large and args.get("view")=="people_search"
+                        result = redact_payload(secretary.query(srv.db,args,now=clock,
+                            directory=None if lazy else srv.directory(clock),
+                            catalog=srv.catalog if lazy else None,opportunity_cache=srv.commercial))
                         if len(srv.responses) >= 32:
                             srv.responses.pop(next(iter(srv.responses)))
                         srv.responses[key] = result

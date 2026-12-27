@@ -456,7 +456,12 @@ def _dispatch(db, operation, args):
                         item["hint"] = None
         if operation=="get_daily_brief" and db.is_file():
             from .contact_directory import read_directory
-            visible=read_directory(db)["crm"]["tasks"]
+            from . import secretary
+            from datetime import datetime
+            clock=datetime.now().astimezone()
+            directory=read_directory(db,maintenance_at=clock,full=True)
+            visible=directory["crm"]["tasks"]
+            result["morning"]=secretary.query(db,{"view":"morning"},now=clock,directory=directory)
             result["counts"]["review"]=sum(t["status"]=="candidate" for t in visible if not t.get("group_name"))
             result["counts"]["waiting"]+=sum(t["status"]=="waiting" for t in visible)
         if operation in watch_service.TOOLS:

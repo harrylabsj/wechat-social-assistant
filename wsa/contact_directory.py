@@ -293,6 +293,15 @@ def _prepare(conn,path,*,slim=False):
         hidden_ids = {pid for pid,n in conn.execute("select id,name from people") if n in hidden}
         friend_cards_all = [fc for fc in friend_cards_all if fc.get("person_id") not in hidden_ids
                             and not any(fc.get(k) in hidden for k in ("nickname","remark","display_name"))]
+    # An unlinked roster with distinct normalized names and no account or
+    # card evidence has no possible alias pairs. Still enforce all normal
+    # visibility checks above and per-contact person-ID checks below.
+    if (slim and not friend_cards_all and not people_wechat_ids
+            and not any(f.get("wechat_id") for f in metadata.values())
+            and all(row["title"] == name and row["link_member_id"] is None
+                    for name, rows in groups_all.items() for row in rows)
+            and len({identity_review.key(n) for n in groups_all}) == len(groups_all)):
+        return (groups_all,metadata,confirmed_links,people_wechat_ids,group_by_cid,[],{}, {}, {})
     cards_meta = []
     for name, rows in groups_all.items():
         fields = metadata.get(name, {})

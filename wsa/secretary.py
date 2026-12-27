@@ -4,7 +4,7 @@ from datetime import date, datetime
 from pathlib import Path
 import sqlite3
 
-from . import action_plan, governance, insights, maintenance, opportunities
+from . import action_plan, governance, insights, maintenance, opportunities, people_search, relationship_progress
 from collections import Counter
 from .contact_directory import read_directory
 
@@ -28,17 +28,17 @@ def snapshot(db,now=None,*,through=None,directory=None):
     return cards,history,events
 
 
-def query(db,args,*,now=None,directory=None,opportunity_cache=None):
+def query(db,args,*,now=None,directory=None,opportunity_cache=None,catalog=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"ai_history":{"name"},"report_queue":{"basis"},"ai_plan":{"name","period","day","basis","scope"},"ai_usage":set(),"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by","bucket"},"resources":{"query"},
+    allowed={"morning":set(),"progress":{"stage","name","product","bucket","group_by"},"people_search":{"query","region","tag","days","stage","relation","intent"},"ai_history":{"name"},"report_queue":{"basis"},"ai_plan":{"name","period","day","basis","scope"},"ai_usage":set(),"profiles":{"name","section"},"profile_summary":set(),"availability":set(),"identity":{"state","name"},"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by","bucket"},"resources":{"query"},
              "matches":{"mode","query"},"introduction":{"need","provider"},"action_draft":{"name","anchor"},"opportunity_draft":{"name","id","anchor"},"distribution":set(),"network":{"start","end"},"report":{"period","day","basis"},"relationship_changes":{"period","day","basis","kind"},"draft":{"name","scene","topic"},
              "brief":{"section"},"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
         raise ValueError("不支持的秘书视图或参数。")
     page=args.get("page",1)
     if type(page) is not int or not 1<=page<=100000 or any(
-            not isinstance(v,str) or not v.strip() or len(v)>120 for k,v in args.items() if k!="page"):
+            not isinstance(v,str) or not v.strip() or len(v)>120 for k,v in args.items() if k not in ("page","days")):
         raise ValueError("请核对页码和查询条件。")
     if view=="report_queue":
         # WorkBuddy owns the schedule. Only prepare completed periods; no local timer.
@@ -105,13 +105,50 @@ def query(db,args,*,now=None,directory=None,opportunity_cache=None):
         opps=discover(visible,history)
         result=business_report.build([c for c in cards if business_report._eligible(c)],opps,events,
                                      period,day,basis)
+        routes=relationship_progress.journeys(visible,end=day.isoformat(),confirmed=basis=="confirmed")
+        funnel=relationship_progress.funnel(routes,result["activity"]["start"],day.isoformat())
+        if funnel["counts"]:
+            result["trial_funnel"]=funnel
         return business_report.attach(db,result)
     if directory is None and view in ("availability","summary"):
         directory=read_directory(db,maintenance_at=clock,full=True)
     if view=="ai_plan":
         from . import profile_delta
         return profile_delta.plan(db,clock,args)
+    if view=="people_search":
+        spec = people_search.parse(args)
+        limited = False
+        if directory is None:
+            directory,limited = people_search.shortlist(db,clock,spec,catalog)
+        if directory is None:
+            directory=read_directory(db,maintenance_at=clock,full=True)
+        cards,_,_ = snapshot(db,clock,directory=directory)
+        results=people_search.search(cards, spec, clock.date())
+        if not (spec["days"] or spec["stage"] or spec["relation"]) and spec["intent"]=="any":
+            results.extend(people_search.standalone(directory["crm"],spec,clock.date()))
+        return output(results, filters=spec,limited=limited)
     cards,history,events=snapshot(db,clock,directory=directory)
+    if view=="progress":
+        stage=args.get("stage")
+        if stage and stage not in relationship_progress.GUIDANCE:
+            raise ValueError("无效的合作进展。")
+        if args.get("bucket") not in (None,"stalled","active"):
+            raise ValueError("请选择停滞或推进中的关系。")
+        rows=relationship_progress.journeys(cards,today=clock.date())
+        if args.get("bucket")=="stalled":
+            rows=[r for r in rows if r["stalled"]]
+        elif args.get("bucket")=="active":
+            rows=[r for r in rows if r["stage"] not in ("已暂停","已合作")]
+        rows=[r for r in rows if all(r[k].casefold()==v.casefold() for k,v in args.items()
+                                     if k in ("stage","name","product"))]
+        if args.get("group_by") not in (None,"contact"):
+            raise ValueError("仅支持按联系人归组。")
+        if args.get("group_by")=="contact":
+            groups={}
+            for row in rows:
+                groups.setdefault(row["name"],[]).append(row)
+            return output([dict(name=name,journeys=items) for name,items in groups.items()])
+        return output(rows)
     if view=="distribution":
         fields={}
         for key in ("industry","region","company","category"):
@@ -153,6 +190,7 @@ def query(db,args,*,now=None,directory=None,opportunity_cache=None):
             archive_counts = archive(db,dict(view="archive_summary"),directory=directory)
             actions=action_plan.build(db,cards,opps,clock)
             return dict(view=view,profiles=len(items),resources=len(pool),opportunities=len(opps),
+                        progress=len(relationship_progress.journeys(cards)),
                         actions=len(actions),distribution=any(any(c.get(k) for k in ("company","industry","region","category"))
                         for c in cards if opportunities.eligible(c)),
                         stages=sorted({o["stage"] for o in opps}),
@@ -256,8 +294,17 @@ def query(db,args,*,now=None,directory=None,opportunity_cache=None):
             filtered=[o for o in filtered if o["bucket"]==args["bucket"]]
         if grouped:
             people, summary = opportunities.by_contact(filtered)
+            latest={}
+            for row in relationship_progress.journeys(cards,today=clock.date()):
+                if row["name"] not in latest or (latest[row["name"]]["stage"]=="已介绍" and row["stage"]!="已介绍"):
+                    latest[row["name"]]=row
+            for person in people:
+                if person["name"] in latest and any(o["active"] for o in person["opportunities"]):
+                    person["progress"]=latest[person["name"]]
             return output(people, summary=summary, buckets=dict(buckets))
         return output(filtered)
+    if view=="morning":
+        return action_plan.morning(action_plan.build(db,cards,opps,clock),cards,clock)
     pool=opportunities.resources(cards)
     if view=="resources":
         if not args.get("query"):

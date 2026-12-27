@@ -49,9 +49,10 @@ def review(meta, cards, history):
         accounts[name] = key(row.get("wechat_id"))
         if accounts[name]:
             by_account[accounts[name]].add(name)
-        for label in [name, *row.get("source_chats", ())]:
-            if key(label):
-                by_name[key(label)].add(name)
+        for label in {name, *row.get("source_chats", ())}:
+            normalized = key(label)
+            if normalized:
+                by_name[normalized].add(name)
         if row.get("id_conflict"):
             warnings[name].add("同一档案有多个微信号")
     for names in by_name.values():

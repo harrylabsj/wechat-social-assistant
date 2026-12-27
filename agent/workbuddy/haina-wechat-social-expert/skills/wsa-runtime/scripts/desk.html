@@ -837,7 +837,7 @@ function reportChanges(root,d,args){
 }
 function reportCommerce(root,d){
  const c=d.conversion;
- if(!c.qualified&&!c.weak)return;
+ if(!c.qualified&&!c.weak&&!d.trial_funnel)return;
  const area=el("section",null,"report-block"),head=el("div",null,"line");
  head.append(el("h3","商业转化"));area.append(head);
  if(c.qualified){
@@ -849,6 +849,17 @@ function reportCommerce(root,d){
   }
   area.append(chips);
   if(d.prior_conversion.qualified)area.append(el("small","上期同期首次记录的商机，按同一截止日统计成交率 "+d.prior_conversion.win_percent+"%。"))
+ }
+ if(d.trial_funnel){
+  const f=d.trial_funnel, more=el("details");
+  more.append(el("summary","私聊中的合作进展"));
+  const chips=el("div",null,"chips");
+  for(const [step,n] of Object.entries(f.counts))if(n)chips.append(pill(step+" "+n+" 人"));
+  more.append(chips);
+  if(f.agreed)more.append(el("p","本期同意试用 "+f.agreed+" 人，其中实际试用 "+f.tried+" 人，已反馈 "+f.feedback+" 人。"));
+  if(f.introduced)more.append(el("p","本期已介绍 "+f.introduced+" 人，其中有明确进展回复 "+f.responded+" 人。"));
+  more.append(el("small","每阶段按人去重，仅统计同一产品的后续进展。成交仍以确认记录为准。"));
+  area.append(more)
  }
  if(c.weak)area.append(el("small",c.weak+" 组弱线索未计入商机和成交率。"));
  root.append(area)
@@ -886,7 +897,7 @@ function renderReport(root,d,args){
 const insightViews=["profiles","opportunities","resources","matches","network","distribution"];
 function navModes(){
  const active=insightViews.includes(mode)?"profiles":["archive","identity"].includes(mode)?"directory":mode;
- const firstInsight=available.deferred?"profiles":insightViews.find(k=>available[k]);
+ const firstInsight=available.deferred?(crm?.compact?"resources":"profiles"):insightViews.find(k=>available[k])||(crm?.contacts?.length||friendCards().length?"resources":null);
  const enabled={directory:true,brief:available.actions||available.deferred,profiles:firstInsight,report:crm?.contacts?.length};
  const keys=Object.keys(enabled).filter(k=>enabled[k]||active===k);
  $("modes").replaceChildren(...keys.map(k=>button(sections[k],()=>{
@@ -965,11 +976,15 @@ function opportunityContact(root,person){
  const card=el("article",null,"insight"),head=el("div",null,"line");
  head.append(el("h3",person.name),pill(active?active+" 项活跃":!rest.length?"仅弱线索":rest.every(o=>o.bucket==="closed")?"已结束":"待复核",active?"good":""));
  card.append(head,el("small",[person.company,person.signal_count+" 条原话","最近采集 "+person.latest].filter(Boolean).join(" · ")));
+ if(person.progress){
+  const j=person.progress;
+  card.append(el("p",[j.product,j.stage,j.next_step].filter(Boolean).join(" · "),"advice"),evidence(person.name,j.evidence_id))
+ }
  function renderThread(parent,o){
   const box=el("section",null,"opportunity-thread");
   const title=[o.kind,o.topics.join("、"),o.suspended?"需求有变":o.stage,o.signal_count+" 条依据"].filter(Boolean);
   box.append(el("h4",title.join(" · ")));
-  if(o.bucket!=="closed"&&(!o.weak_signal||o.reviewed_at))box.append(el("p",o.next_step+(o.due?" · 跟进日 "+o.due:"")));
+  if(o.bucket!=="closed"&&(!o.weak_signal||o.reviewed_at)&&(!person.progress||o.reviewed_at||o.due||o.kind!=="演示试用"))box.append(el("p",o.next_step+(o.due?" · 跟进日 "+o.due:"")));
   const proof=el("details");proof.append(el("summary","查看需求依据"));
   if(o.stop_evidence)proof.append(el("p","后续变化 · "+o.stop_evidence.excerpt),evidence(person.name,o.stop_evidence.evidence_id));
   for(const s of o.signals){
@@ -1023,7 +1038,7 @@ function controls(root,key,a){
  }
  if(insightViews.includes(key)){
   for(const k of insightViews){
-   if(k==="resources"||available[k]||key===k)
+   if(k==="resources"||available[k]||key===k||(k==="opportunities"&&available.progress))
     bar.append(button(k==="profiles"?"人物画像":sections[k],()=>openMode(k),k===key))
   }
  }
@@ -1036,12 +1051,16 @@ function controls(root,key,a){
   bar.append(button("更正记录",()=>openMode("history")))
  }
  if(key==="history")bar.append(button("返回数据健康",()=>openMode("quality")));
- if(key==="opportunities"&&(available.stages?.length>1||a.stage)){
+ if(key==="opportunities"&&available.progress){
+  bar.append(button(a.progress?"查看商机":"合作进展",()=>openMode(key,a.progress?{}:{progress:true}),!!a.progress));
+  if(a.progress)filter("bucket","合作进展范围",{"":"全部进展",active:"推进中",stalled:"14 天无新进展"})
+ }
+ if(key==="opportunities"&&!a.progress&&(available.stages?.length>1||a.stage)){
   filter("stage","机会阶段",Object.fromEntries(["",...(available.stages||[])].map(v=>[v,v||"全部阶段"])))
  }
  if(key==="report"){bar.remove();reportOptions(root,a)}
  if(key==="resources"){
-  const q=el("input");q.placeholder="行业、能力或关键词";q.value=a.query||"";q.maxLength=120;
+  const q=el("input");q.placeholder="试试：北京做电商的朋友、谁答应试用还没反馈";q.value=a.query||"";q.maxLength=120;
   const pick=el("select");pick.setAttribute("aria-label","查找方式");
   for(const [value,label] of [["search","搜人脉"],["need","我需要"],["offer","我能提供"]])pick.add(new Option(label,value));
   pick.value=a.intent||"search";bar.append(pick);
@@ -1069,16 +1088,24 @@ async function openMode(key,args={}){
  if(key==="draft"&&!args.name){root.append(empty("选择联系人与场景，草稿仅供本人审阅。"));return}
  const waiting=empty("正在读取本机资料…");root.append(waiting);
  try{
-  if(available.deferred&&insightViews.includes(key)){
+  if(available.deferred&&key==="resources"&&crm?.compact){
+   if(!args.query){
+    waiting.remove();
+    root.append(button("更多人脉洞察",()=>openMode("profiles")));
+    return
+   }
+  }else if(available.deferred&&insightViews.includes(key)){
    const known=await load("/insights",{view:"availability"});
    if(ticket!==seq)return;
    available=known;
    return openMode(available[key]?key:(insightViews.find(k=>available[k])||"resources"),args)
   }
   const request={view:key,...args};
+  if(key==="resources"&&args.query&&(!args.intent||args.intent==="search"))request.view="people_search";
+  if(key==="opportunities"&&args.progress){request.view="progress";request.group_by="contact";delete request.progress}
   if(key==="resources"&&args.intent&&args.intent!=="search"){request.view="matches";request.mode=args.intent}
   delete request.intent;
-  if(key==="opportunities")request.group_by="contact";
+  if(request.view==="opportunities")request.group_by="contact";
   const d=await load("/insights",request);if(ticket!==seq)return;waiting.remove();
   if(key==="distribution"){
    for(const [field,label] of Object.entries({industry:"行业",region:"地区",company:"公司",category:"分类"})){
@@ -1140,9 +1167,9 @@ async function openMode(key,args={}){
    }
   }
   if(key==="brief"){
-   segmentBar(root,key,args,"section",{review:"核实进展",task:"我来办",promise:"核实承诺",reply:"待回复",opportunity:"商机跟进",care:"问候"},d.counts);
+   segmentBar(root,key,args,"section",{meeting:"今天有约",review:"核实进展",task:"我来办",promise:"核实承诺",reply:"待回复",opportunity:"商机跟进",care:"问候"},d.counts);
    for(const x of d.actions){
-    const bar=lineItem(root,x.title,x.kind,x.next_step,x.due?"截止 "+x.due:"");
+    const bar=lineItem(root,x.title,x.kind,x.next_step,[x.why,x.due&&x.section!=="meeting"?"截止 "+x.due:""].filter(Boolean).join(" · "));
     bar.append(evidence(x.name,x.evidence_id));
     if(x.draft_available)previewDraft(bar,"写草稿",async()=>{
      const result=await load("/insights",{view:"action_draft",name:x.name,anchor:x.anchor});
@@ -1167,6 +1194,25 @@ async function openMode(key,args={}){
    }));return
   }
   if(key==="network")graphView(root,d);
+  if(d.limited)root.append(el("small","仅显示优先匹配的联系人，可补充关键词缩小范围。"));
+  if(key==="opportunities"&&d.view==="progress"){
+   for(const person of d.items){
+    const row=person.journeys.find(j=>j.stage!=="已介绍")||person.journeys[0];
+    const bar=lineItem(root,person.name,[row.product,row.stage].filter(Boolean).join(" · "),row.next_step,[row.day?(row.estimated?"约 ":"")+row.day:"",row.stalled?row.days_since+" 天未见新进展":""].filter(Boolean).join(" · "));
+    const more=el("details");more.append(el("summary",person.journeys.length>1?"查看全部进展与依据":"查看进展依据"));
+    for(const j of person.journeys){
+     if(j.product)more.append(el("strong",j.product));
+     for(const e of j.evidence){
+      more.append(el("p",[e.day?(e.estimated?"约 ":"")+e.day:"",e.stage,e.excerpt].filter(Boolean).join(" · ")),evidence(person.name,e.evidence_id))
+     }
+    }
+    bar.before(more)
+   }
+   if(!d.total)root.append(empty("暂无明确的合作进展。"));
+   if(d.page>1)root.append(button("上一页",()=>openMode(key,{...args,page:d.page-1})));
+   if(d.more)root.append(button("下一页",()=>openMode(key,{...args,page:d.page+1})));
+   return
+  }
   if(key==="opportunities"){
    const m=d.summary;
    segmentBar(root,key,args,"bucket",{due:"该跟进",active:"推进中",paused:"待复核",closed:"已结束",weak:"弱线索"},d.buckets);
@@ -1212,6 +1258,18 @@ async function openMode(key,args={}){
     bar.append(evidence(r.name))
    }
    if(key==="resources"){
+    if(d.view==="people_search"){
+     const bar=lineItem(root,r.name,r.stage||"匹配依据",r.reason,r.stage?r.next_step:"");
+     if(r.card_id){
+      const fc=friendCards().find(c=>c.card_id===r.card_id);
+      if(fc)bar.append(button("查看资料卡",async()=>{
+       await openMode("directory");lastMode=key;lastArgs=args;
+       $("back-mode").hidden=false;$("back-mode").textContent="返回找人找资源";
+       showCardOnlyDetail(fc,"card:"+fc.card_id)
+      }))
+     }else bar.append(evidence(r.name,r.evidence[0]?.evidence_id));
+     continue
+    }
     const fields=r.confirmed||r.fields||{},clues=r.evidence||Object.values(r.clues||{});
     const level=r.draft?({offers:"能力自述",confirmed:"档案匹配",needs:"需求线索"}[r.level]):r.level?r.priority:(r.reason?"档案或自述":"资源线索");
     const bar=lineItem(root,r.name,level,(r.matched||r.topics).join("、")||"档案匹配",[...Object.values(fields),r.reason].filter(Boolean).join(" · "));
@@ -1251,13 +1309,13 @@ async function refresh(){
   if(data.crm.first){
    crm=data.crm;available={deferred:true};directoryRows=contactRows(crm.contacts,friendCards());
    people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-   $("stamp").textContent="V3.16.0 · "+time(data.generated_at)+" 更新";
+   $("stamp").textContent="V3.19.0 · "+time(data.generated_at)+" 更新";
    navModes();renderNav();renderList();
    data=await load("/directory")
   }
   photos.clear();crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="V3.16.0 · "+time(data.generated_at)+" 更新";
+  $("error").textContent="";$("stamp").textContent="V3.19.0 · "+time(data.generated_at)+" 更新";
   const snapshot=crm;
   if(crm.compact){
    available={deferred:true};

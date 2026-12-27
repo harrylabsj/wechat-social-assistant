@@ -6,7 +6,7 @@ import re
 from . import care, maintenance, opportunities, task_extract
 from .privacy import redact_text
 
-SECTIONS = {"promise","reply","review","task","opportunity","care"}
+SECTIONS = {"meeting","promise","reply","review","task","opportunity","care"}
 
 
 def _short(text, limit=52):
@@ -35,7 +35,7 @@ def _reply(name, quote):
         return f"回复{name}的询价", "确认使用范围和数量，再说明费用。"
     if opportunities.explicit_signal("演示试用",quote):
         return f"和{name}约演示时间", "询问想试用的场景，提供可选时间。"
-    if re.search(r"拉我进群|拉我入群|帮我拉群",quote):
+    if re.search(r"拉我进群|拉我入群|帮我拉群|报名加入.{0,10}群|我想进群",quote):
         return f"回复{name}的入群请求", "核对要加入的群，再决定是否邀请。"
     if re.search(r"怎么用|如何使用|如何操作",quote):
         return f"回复{name}的使用问题", f"说明操作步骤。对方问「{_short(quote)}」"
@@ -92,13 +92,30 @@ def build(db, cards, opps, clock):
         if section in ("reply","opportunity","care") and title != f"回复{name}" and not any(t.get("lifecycle_hint") or t.get("review_warning")
                                              for t in card.get("tasks",[]) if not t.get("group_name")):
             point["draft_available"]=True
+        point["why"] = ("已逾期" if due and due < today else "今天到期" if due and section!="meeting" else {
+            "meeting":"今天有约","task":"你有未完成的承诺","promise":"尚无履约记录",
+            "reply":"对方提出了问题","opportunity":"对方表达了具体需求","care":"已到维护日",
+            "review":"后续消息有变化"}[section])
         point["anchor"] = opportunities.digest(point)[:24]
         ranked[name] = rank,point
 
     today=clock.date().isoformat()
     excluded = set()
+    waiting = set()
     for c in visible.values():
         for task in c["tasks"]:
+            if task.get("group_name"):
+                continue
+            if task["status"] in ("waiting","scheduled"):
+                waiting.add(c["name"])
+                for ref in (task.get("resolution_ref"),(task.get("agreement") or {}).get("reply")):
+                    if ref:
+                        excluded.add((c["name"],ref))
+            if task["status"]=="scheduled" and meeting_day(task,c)==clock.date():
+                plan=task["agreement"]
+                add(c["name"],"meeting","今天有约",f"按约与{c['name']}见面",
+                    _short(plan["description"],90), (0,today,0), ref=plan["proposal"],due=today,
+                    task_id=task["task_id"])
             if task.get("primary_message") and (task["status"] in ("done","ignored","scheduled","waiting","promised")
                     or (task["status"]=="open" and not _mine(task,today))):
                 excluded.add((c["name"],task["primary_message"]))
@@ -130,7 +147,7 @@ def build(db, cards, opps, clock):
         add(r["name"],"reply","待回复",*_reply(r["name"],r["last_message"]),
             (4,"",i),ref=r.get("evidence_id"))
     for i,o in enumerate(opps):
-        if not o["active"] or o.get("requires_review") or (o["due"] and o["due"]>clock.date().isoformat()):
+        if o["name"] in waiting or not o["active"] or o.get("requires_review") or (o["due"] and o["due"]>clock.date().isoformat()):
             continue
         if not o["due"] and (o["last_date"] or o["last_estimate"] or o["last_observed"]) < (clock.date()-timedelta(days=14)).isoformat():
             continue
@@ -145,6 +162,8 @@ def build(db, cards, opps, clock):
             o["next_step"],(2 if o["due"] else 4,o["due"] or "",i),due=o["due"],
             opportunity=o["id"],ref=o["primary_signal"]["evidence_id"])
     for i,r in enumerate(digest["maintenance_picks"]):
+        if r["name"] in waiting:
+            continue
         add(r["name"],"care","维护关系",f"问候{r['name']}",f"问问上次聊到的{r.get('topic') or '事情'}最近进展如何。",(5,"",i),
             ref=r.get("evidence_id"),draft=r["draft"])
     return [v[1] for v in sorted(ranked.values(),key=lambda v:v[0])]
@@ -188,3 +207,54 @@ def draft(action, card):
     if (card.get("maintenance") or {}).get("tone")=="gentle" and section!="care":
         body+="有空时再说就好。"
     return dict(draft=body,sent=False,evidence_id=action.get("evidence_id"),name=card["name"])
+
+
+def meeting_day(task, card):
+    """Use the agreed proposal's message day, never the screenshot acquisition day."""
+    from datetime import date
+    agreement = task.get("agreement") or {}
+    event = _message(card, agreement.get("proposal"))
+    if not event:
+        return None
+    stamp = event.get("message_date") or event.get("estimated_date")
+    if not stamp:
+        return None
+    day = date.fromisoformat(stamp)
+    text = agreement.get("description","")
+    match = re.search(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]", text)
+    if match:
+        try:
+            year = int(match[1] or day.year)
+            planned = date(year,int(match[2]),int(match[3]))
+            if not match[1] and day.month == 12 and planned.month == 1:
+                planned = planned.replace(year=year+1)
+            return planned
+        except ValueError:
+            return None
+    match = re.search(r"(下|本|这)?(?:周|星期|礼拜)([一二三四五六日天])",text)
+    if match:
+        weekday = "一二三四五六日".index(match[2].replace("天","日"))
+        delta = weekday-day.weekday()
+        if match[1]=="下" or (not match[1] and delta<0):
+            delta+=7
+        return day+timedelta(days=delta)
+    for word, offset in (("后天",2),("明天",1),("明早",1),("明晚",1),("今天",0),("今晚",0)):
+        if word in text:
+            return day+timedelta(days=offset)
+    return None
+
+
+def morning(rows, cards, clock):
+    """A quiet, replayable digest for an authorized WorkBuddy daily trigger."""
+    waiting = []
+    for card in cards:
+        if not _allowed(card):
+            continue
+        for task in card["tasks"]:
+            if task["status"]=="waiting" and not task.get("group_name"):
+                waiting.append(dict(name=card["name"],label=task.get("status_label") or "等待对方",
+                                    evidence_id=task.get("resolution_ref") or task.get("primary_message")))
+    focus = rows[:5]
+    return dict(view="morning",day=clock.date().isoformat(),actions=focus,remaining=max(0,len(rows)-5),
+                waiting=waiting[:5],waiting_count=len(waiting),quiet=not focus,sent=False,
+                digest_id=opportunities.digest([clock.date().isoformat(),[a["anchor"] for a in focus]])[:24])

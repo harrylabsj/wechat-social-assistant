@@ -40,7 +40,7 @@ def usage(db):
 
 def report_input(result):
     return {key:result[key] for key in ("period","basis","activity","comparison","trend",
-                                        "relationships","conversion","prior_conversion","narrative")}
+                                        "relationships","conversion","prior_conversion","narrative","trial_funnel") if key in result}
 
 
 def report_plan(result):
