@@ -46,6 +46,22 @@ class DirectTests(unittest.TestCase):
                      [card[0],after,*card[1:]]):
             self.assertEqual(timeline._shop_cards(rows),rows)
 
+    def test_rating_and_drawer_do_not_leave_unknown_card_fragments(self):
+        from types import SimpleNamespace
+        share=[timeline.Bubble(text,side,"",None,(i,)) for i,(side,text) in enumerate([
+            ("outgoing","丫 大众点评美食电影运动旅游门票\n示例茶馆｜茶饮"),
+            ("outgoing","示例茶馆（南\n门店）\n★★★因★4.0\n收录12年"),
+            ("unknown","液节日礼赠"),("outgoing","8大众点评・热门徬\n销量榜第3名"),
+            ("unknown","J小程序")])]
+        self.assertEqual([b.body for b in timeline._shop_cards(share)],["示例茶馆（南门店）"])
+        layout=SimpleNamespace(body=[box("查找聊天内容",.84,.81),box("消息免打扰",.84,.76),
+            box("置顶聊天",.84,.72),box("（大众点",.79,.52,.05),box("好旳",.25,.17,.03)])
+        batch=[timeline.Bubble("（大众点","unknown","",None,(3,)),
+               timeline.Bubble("好旳","incoming","",None,(4,))]
+        self.assertEqual(timeline._visible_bubbles(layout,batch),batch[1:])
+        layout.body[0]=box("普通消息",.84,.81)
+        self.assertEqual(timeline._visible_bubbles(layout,batch),batch)
+
     def test_dianping_single_bubble_and_split_branch(self):
         def incoming(text):
             return timeline.Bubble(text,"incoming","",None,(1,))

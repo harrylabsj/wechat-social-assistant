@@ -172,7 +172,12 @@ def _conversation(conn, groups):
     needs_frames = any(r["source"] in ("watch","workbuddy-watch","ocr","reprocess")
                        for r in by_id.values())
     for cid, owner, _, at, batch in (frames(conn,include_ids=by_id) if needs_frames else ()):
-        if cid not in by_id or not batch:
+        if cid not in by_id:
+            continue
+        if not batch:
+            # Never recover cropped-off text from the raw transcript of an occluded frame.
+            if sum(label in by_id[cid]["body"] for label in ("查找聊天内容","消息免打扰","置顶聊天","清空聊天记录","折叠该聊天"))>=3:
+                seen_frames.add(cid)
             continue
         seen_frames.add(cid)
         if speech_time.old_viewport(batch, at):
@@ -296,6 +301,27 @@ def _prepare(conn,path,*,slim=False):
         if cid in card_pub_by_id:
             contact_card_map[cname] = card_pub_by_id[cid]
 
+    for info in cards_meta:
+        name = info["name"]
+        fc = contact_card_map.get(name)
+        if not fc or warnings.get(name) or aliases.get(name):
+            continue
+        if len(info["resolved_person_ids"]) != 1 or any(
+                r["link_member_id"] is not None and (r["link_member_id"],r["link_primary_id"]) not in confirmed_links
+                for r in groups_all[name]):
+            continue
+        if fc.get("person_id") is None and not (info["wechat_id"] and
+                info["wechat_id"] == identity_review.key(fc.get("wechat_id"))):
+            warnings[name] = "仅姓名匹配，请核对资料卡身份"
+            continue
+        fields = metadata.setdefault(name, {})
+        cleared = profile_advisor.cleared_fields(conn, name)
+        inherited = {k:v for k,v in crm.card_defaults(fc).items()
+                     if k not in cleared and not fields.get(k,"").strip()}
+        fields.update(inherited)
+        fields["_inherited"] = inherited
+        fields["_cleared"] = cleared
+
     return (groups_all,metadata,confirmed_links,people_wechat_ids,group_by_cid,friend_cards_all,
             aliases,warnings,contact_card_map)
 
@@ -371,7 +397,7 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False, p
             _fc_match = None
         resolved_wechat_id = (fields.get("wechat_id") or "").strip() or db_wechat_id or ((_fc_match.get("wechat_id") or "") if _fc_match else "")
         field_values = {field: redact_text(fields.get(field,"")) for field in (*crm.FIELDS,"tags")}
-        if resolved_wechat_id:
+        if resolved_wechat_id and "wechat_id" not in fields.get("_cleared", ()):
             field_values["wechat_id"] = resolved_wechat_id
         cards.append(dict(name=name, kind="direct", is_valid_contact=True,
                           tag_list=[redact_text(t) for t in tag_list], tasks=linked_tasks,
@@ -392,7 +418,7 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False, p
         card["alias_candidates"] = aliases.get(name, [])
         cleared = profile_advisor.cleared_fields(conn, name)
         card["profile_candidates"] = portrait.dossier(card, all_events, cleared)
-        card["review_count"] = len(card["profile_candidates"]) + len(card["alias_candidates"])
+        card["review_count"] = sum(x["conflict"] for x in card["profile_candidates"]) + len(card["alias_candidates"])
         if maintenance_at is not None:
             card["maintenance"] = care.describe(card, all_events, preferences.get(name, {}), maintenance_at)
         if requested and _fc_match and not identity_warn:
@@ -507,10 +533,14 @@ class Catalog:
                 item["identity_warning"]=warning
             elif fc:
                 item["friend_card"]={"card_id":fc["card_id"]}
-            if wx and not warning:
+            if wx and not warning and "wechat_id" not in fields.get("_cleared", ()):
                 item["wechat_id"]=next(iter(wx))
             if name in aliases:
                 item["review_count"]=len(aliases[name])
+            elif fc and not warning:
+                from . import portrait
+                conflicts = portrait.dossier(dict(fields, name=name, friend_card=fc), [], fields.get("_cleared", set()))
+                item["review_count"] = sum(x["conflict"] for x in conflicts)
             if first["title"]!=name or len(rows)>1:
                 item["source_chats"]=list(dict.fromkeys(r["title"] for r in rows))
             cards.append(item)

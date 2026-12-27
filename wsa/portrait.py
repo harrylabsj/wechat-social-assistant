@@ -90,6 +90,10 @@ def dossier(card, events, cleared):
                     if field == "company" and re.search(r"^(?:我们|公司|自己|这家|一家|你们|他们|之前|客户)",value):
                         continue
                     record(field, value, e["evidence_id"], e.get("captured_at"), "对方自述")
+        if fc.get("relationship") and card.get("category"):
+            from .crm import card_defaults
+            record("category", card_defaults(fc).get("category"), fc["card_id"],
+                   fc["source"].get("updated_at"), "朋友资料卡")
         if fc.get("region"):
             record("region", fc["region"], fc["card_id"], fc["source"].get("updated_at"), "朋友资料卡")
     candidates = []
@@ -100,13 +104,17 @@ def dossier(card, events, cleared):
                     or x["estimated_date"] or x["captured_at"] or "", sequence.get(x["evidence_id"],-1))
         seq.sort(key=chronology)
         latest = seq[-1]
-        previous=[x for x in seq[:-1] if x["value"]!=latest["value"]]
+        def comparable(value):
+            return "".join(value.split()) if field == "region" else value
+        previous = [x for x in seq[:-1] if comparable(x["value"]) != comparable(latest["value"])]
         current = card.get(field) or ""
-        if current == latest["value"]:
+        if comparable(current) == comparable(latest["value"]):
             continue
-        candidates.append(dict(field=field, label=backfill.LABELS[field], current=current,
+        conflict = "名称线索" not in latest["source"] and bool(
+            current or any("名称线索" not in h["source"] for h in previous))
+        candidates.append(dict(field=field, label="分类" if field=="category" else backfill.LABELS[field], current=current,
                                candidate_ref=_ref([card["name"],field,current,seq]),
-                               history=previous[-3:], conflict=bool(current or previous), evidence_count=len(seq)-len(previous), **latest))
+                               history=previous[-3:], conflict=conflict, evidence_count=len(seq)-len(previous), **latest))
     return candidates
 
 

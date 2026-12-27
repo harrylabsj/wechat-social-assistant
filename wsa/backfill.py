@@ -49,7 +49,8 @@ def claims(card,events):
             for field,value in _from_label(fc.get(key)):
                 yield field,value,fc["card_id"],stamp,"资料卡名称线索"
         source=(fc.get("source_info") or "").strip()
-        if _safe(source) and len(source)<=40 and not re.search(r"群|手机号|电话号码|微信号",source):
+        from .crm import safe_origin
+        if safe_origin(source):
             yield "context",source,fc["card_id"],stamp,"资料卡添加来源"
     for e in events:
         text=e["summary"]
@@ -134,7 +135,8 @@ def archive(db,args,*,directory=None):
             linked.add(fc["card_id"])
         conflict=bool(c.get("identity_warning") or c.get("alias_candidates"))
         changes=[] if conflict else [*c["profile_candidates"],*proposals[c["name"]]]
-        state=("conflict" if conflict else "review" if changes else
+        conflicts = [x for x in changes if x.get("conflict")]
+        state=("conflict" if conflict else "review" if conflicts else
                "partial" if any(c.get(k) for k in LABELS) or c.get("tag_list") or c.get("category") else "missing")
         record=dict(name=c["name"],person_ref=profile_advisor.person_ref(c["name"]),state=state,card_id=fc.get("card_id"),
                     confirmed={k:c[k] for k in (*LABELS,"category","tag_list") if c.get(k)},candidates=changes,
@@ -168,6 +170,9 @@ def archive(db,args,*,directory=None):
         rows=[r for r in rows if r["history"] and r["history"]["topics"]]
     elif state!="all":
         rows=[r for r in rows if r["state"]==state]
+    if state == "review":
+        for row in rows:
+            row["candidates"] = [x for x in row["candidates"] if x.get("conflict")]
     if args.get("field"):
         rows=[r for r in rows if any(x["field"]==args["field"] for x in r["candidates"])]
     if args.get("name"):

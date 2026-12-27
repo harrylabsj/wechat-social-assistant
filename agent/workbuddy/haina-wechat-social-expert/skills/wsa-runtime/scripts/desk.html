@@ -168,7 +168,7 @@ function careOrder(r){
  if(careMatch(r,"estimated"))return 1;
  return ({due_soon:2,review:3,unknown_time:4,healthy:5,exempt:6})[m.health_state]??7
 }
-const states={all:"全部状态",candidate:"待确认",open:"待办进行中",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
+const states={all:"全部状态",candidate:"待确认",scheduled:"已约定",open:"待办进行中",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
 const progressLabels={not_started:"未开始",in_progress:"推进中",waiting:"等待对方",blocked:"已阻塞",done:"已完成",cancelled:"已取消"};
 const actors={all:"全部参与人",me:"我来办",other:"等对方",unknown:"责任人待确认"};
 const buckets={review:"履约待核实",promises:"我的承诺",theirs:"对方承诺",requests:"对方请求",pending:"待确认",mine:"待我处理",other:"等待对方",joint:"双方约定",overdue:"已逾期",done:"已完成",ignored:"已忽略"};
@@ -204,7 +204,7 @@ function resetFilters(){
 }
 let tagGroups=[],directoryRows=[];
 function friendTags(row){
- const tags=(row.friend_card||row).tags;
+ const tags=row.kind==="direct"||row.ref?[]:(row.friend_card||row).tags;
  return [...new Set([...(row.tag_list||[]),...(Array.isArray(tags)?tags:[])].map(t=>t.trim()).filter(Boolean))]
 }
 function buildTagGroups(){
@@ -231,7 +231,7 @@ function renderNav(){
  if(view==="contacts"){
   const n=available.review??crm.contacts.filter(r=>r.review_count&&!r.identity_warning).length;
   if(n)f.append(button("资料待核对 · "+n,()=>openMode("archive",{state:"review"})));
-  if(available.conflicts||crm.contacts.some(r=>r.identity_warning||r.source_chats?.length>1))
+  if(available.conflicts||crm.contacts.some(r=>r.identity_warning||r.alias_candidates?.length))
    f.append(button("身份核对",()=>openMode("identity")));
   for(const cat of crm.categories.filter(c=>c.value).slice(0,6))f.append(button(cat.label+" · "+cat.count,()=>{bucket=bucket===cat?null:cat;renderNav();renderList()},bucket===cat))
  }else if(view==="tags"){
@@ -276,13 +276,14 @@ function taskInfo(t,onLocate){
   tags.append(pill("进展："+progressLabels[t.progress_status],t.progress_status==="blocked"?"warn":"good"));
  }
  if(t.group_name)tags.append(pill("来自群聊："+t.group_name,"good"));
- if(t.joint)tags.append(pill("双方约定","good"));
+ if(t.joint&&!t.agreement)tags.append(pill("双方约定","good"));
  if(t.commitment_label&&!t.joint&&!t.group_name)tags.append(pill(t.commitment_label));
  const owner=t.actor&&t.actor!=="unknown"?"已确认":"推测";
- tags.append(pill(effActor(t)==="unknown"?"责任人待核实":owner+" · "+actors[effActor(t)]));
+ if(!t.agreement)tags.append(pill(effActor(t)==="unknown"?"责任人待核实":owner+" · "+actors[effActor(t)]));
  if(t.historical_review)tags.append(pill("历史约见·待核对","warn"));
  const basis={explicit_date:"原文日期",relative_day:"相对日期推算",weekday:"星期推算",month_end:"月底推算",confirmed:"已核对"};
- n.append(tags,el("b",t.title),el("small",t.due?"截止 "+t.due+" · "+(basis[t.due_basis]||"日期待核对"):"未定期限"));
+ if(t.agreement)n.append(tags,el("b",t.agreement.description));
+ else n.append(tags,el("b",t.title),el("small",t.due?"截止 "+t.due+" · "+(basis[t.due_basis]||"日期待核对"):"未定期限"));
  if(t.review_warning)n.append(el("small",t.review_warning));
  const hint=t.lifecycle_hint;
  if(hint){
@@ -292,6 +293,7 @@ function taskInfo(t,onLocate){
   n.append(box)
  }
  if(t.progress_note)n.append(el("p","进展备注："+t.progress_note));
+ if(t.agreement&&onLocate){const bar=el("div",null,"task-actions");bar.append(button("查看安排",()=>onLocate({primary_message:t.agreement.proposal})),button("查看答复",()=>onLocate({primary_message:t.agreement.reply})));n.append(bar);return n}
  if(t.evidence&&t.evidence!==t.title)n.append(el("p",t.evidence,"muted"));
  if(onLocate){const act=el("div",null,"task-actions");act.append(button("定位证据",()=>onLocate(t)));if(hint)act.append(button("定位后续消息",()=>onLocate({primary_message:hint.evidence_ref})));n.append(act)}
  return n
@@ -303,13 +305,13 @@ function matchTask(t,q){
  if(taskBucket==="pending"&&t.status!=="candidate")return false;
  if(taskBucket==="mine"&&!(effActor(t)==="me"&&(t.status==="candidate"||t.status==="open")))return false;
  if(taskBucket==="other"&&!(effActor(t)==="other"&&(t.status==="candidate"||t.status==="open")))return false;
- if(taskBucket==="joint"&&!(t.joint&&(t.status==="candidate"||t.status==="open")))return false;
+ if(taskBucket==="joint"&&!(t.joint&&["candidate","open","scheduled"].includes(t.status)))return false;
  if(taskBucket==="overdue"&&!(t.stage==="overdue"&&!t.historical_review))return false;
  if(taskBucket==="done"&&t.status!=="done")return false;
  if(taskBucket==="ignored"&&t.status!=="ignored")return false;
  if(statusKey!=="all"&&!(statusKey===t.status||statusKey===t.stage))return false;
  if(actor!=="all"&&effActor(t)!==actor)return false;
- return [t.name,t.title].join(" ").toLowerCase().includes(q)
+ return [t.name,t.title,t.agreement?.description].join(" ").toLowerCase().includes(q)
 }
 function friendCards(){return (crm&&Array.isArray(crm.friend_cards))?crm.friend_cards:[]}
 const photos=new Map();
@@ -344,13 +346,14 @@ function friendCardTopSection(c,fc,head){
  const name=c.name||fc.display_name||fc.remark||fc.nickname||fc.name||fc.wechat_id||"未命名联系人";
  head.firstChild.textContent=name;
  sec.append(head,el("h3","朋友资料卡"));
- const wx=c.wechat_id||fc.wechat_id,region=c.region||fc.region;
+ const unified=c.kind==="direct"||!!c.ref;
+ const wx=unified?c.wechat_id:fc.wechat_id,region=unified?c.region:fc.region;
  const hero=el("div",null,"fc-hero"),meta=el("div");
  hero.append(fcPhoto(fc,72)||el("div",Array.from(name)[0],"fc-hero-empty"),meta);
  meta.append(el("strong",name));
  const intro=[wx!==name?wx:null,region].filter(Boolean);
  if(intro.length)meta.append(el("small",[...new Set(intro)].join(" · ")));
- const labels=[...new Set([c.category,fc.relationship,c.priority,...friendTags({...c,friend_card:fc})].filter(x=>x&&x!=="未分类"&&x!=="无标签"))];
+ const labels=[...new Set([c.category,!unified&&fc.relationship,c.priority,...friendTags({...c,friend_card:fc})].filter(x=>x&&x!=="未分类"&&x!=="无标签"))];
  if(labels.length){
   const chips=el("div",null,"chips");
   labels.slice(0,4).forEach(x=>chips.append(pill(x,"good")));meta.append(chips)
@@ -371,13 +374,13 @@ function friendCardTopSection(c,fc,head){
  add(main,"公司",c.company);add(main,"职务",c.role);
  const used=new Set([name,display,wx]);
  for(const [key,label] of Object.entries({remark:"备注名",nickname:"昵称",name:"名字",display_name:"显示名"})){
-  if(!used.has(fc[key]))add(extra,label,fc[key]);used.add(fc[key])
+  if(!used.has(fc[key]))if(!unified||!["memo","source_info"].includes(key))add(extra,label,fc[key]);used.add(fc[key])
  }
  if(c.wechat_id&&fc.wechat_id!==wx)add(extra,"资料卡微信号",fc.wechat_id);
- if(c.region&&fc.region!==c.region)add(extra,"资料卡地区",fc.region);
+
  if(labels.length>4)add(extra,"其他标签",labels.slice(4).join("、"));
  for(const [key,label] of Object.entries({industry:"行业",context:"认识渠道",next_followup:"下次跟进",notes:"备注"}))add(extra,label,c[key]);
- for(const [key,label] of Object.entries({memo:"备忘",signature:"签名",permission:"权限",source_info:"来源"}))add(extra,label,fc[key]);
+ for(const [key,label] of Object.entries({memo:"备忘",signature:"签名",permission:"权限",source_info:"来源"}))if(!unified||!["memo","source_info"].includes(key))add(extra,label,fc[key]);
  add(extra,"共同群聊",fc.common_groups_count?fc.common_groups_count+" 个":fc.common_groups_text);
  if(fc.moments_section)add(extra,"朋友圈区域","页面显示");
  add(extra,"来源截图",fc.source?.image_name);add(extra,"首次导入",fc.source?.first_imported_at);add(extra,"最近更新",fc.source?.updated_at);
@@ -504,7 +507,7 @@ function renderList(){
   }else if(tasks){b.onclick=()=>{savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name,{locate:row})};info.append(taskInfo(row))}
   else{
    const pills=el("span",null,"chips");if(row.category)pills.append(pill(row.category,"good"));
-   if(row.review_count)pills.append(pill("建档待核对 "+row.review_count,"warn"));
+   if(row.review_count)pills.append(pill("资料待核对 "+row.review_count,"warn"));
    if(row.cardKey){
     const fc=row.friend_card;
     if(fc.region)pills.append(pill(fc.region));
@@ -635,10 +638,11 @@ async function detail(name,opt){
 
   }
   if(c.review_count){
-   const reviewPanel=el("details");reviewPanel.append(el("summary","建档待核对 · "+c.review_count));
+   const reviewPanel=el("details");reviewPanel.append(el("summary","资料待核对 · "+c.review_count));
    reviewPanel.append(el("small","下列内容尚未写入正式档案。请在专家对话中确认或更正。"));
    for(const a of c.alias_candidates||[])reviewPanel.append(el("p",a.name+" · "+a.reason));
    for(const it of c.profile_candidates||[]){
+    if(!it.conflict)continue;
     const row=el("div",null,"proposal");
     row.append(el("strong",it.label+" · "+it.value),el("small",it.source+(it.message_date?" · 发言日期 "+it.message_date:it.captured_at?" · 采集于 "+time(it.captured_at):" · 请先核实")));
     if(it.current)row.append(el("p","现有档案："+it.current));
@@ -997,7 +1001,7 @@ function controls(root,key,a){
   }
  }
  if(key==="archive"){
-  filter("state","建档状态",{review:"有候选",conflict:"身份待核对",missing:"资料待补",partial:"已有资料",topics:"有话题线索"});
+  filter("state","建档状态",{review:"资料冲突",conflict:"身份待核对",missing:"资料待补",partial:"已有资料",topics:"有话题线索"});
   filter("field","待补字段",{"":"全部字段",company:"公司",role:"职务",industry:"行业",region:"地区",context:"认识渠道",category:"分类",tag:"标签"})
  }
  if(key==="quality"){
@@ -1081,7 +1085,7 @@ async function openMode(key,args={}){
   }
   if(key==="archive"){
    const m=d.summary;
-   if(m.review&&args.state==="review")root.append(el("small",m.review+" 人 · "+m.candidates+" 条线索，确认后才写入档案。"))
+   if(m.review&&args.state==="review")root.append(el("small",m.review+" 人的资料存在冲突，已保留原档案。"))
   }
   if(key==="quality"){
    const c=d.coverage;
@@ -1149,10 +1153,10 @@ async function openMode(key,args={}){
   if(weakRows.length)weakOnly.append(el("summary","展开弱线索 · "+weakRows.length+" 人"));
   for(const r of rows){
    if(key==="archive"){
-    const state={review:"有候选",missing:"资料待补",conflict:"身份待核实",partial:"已有资料"}[r.state];
+    const state={review:"资料冲突",missing:"资料待补",conflict:"身份待核实",partial:"已有资料"}[r.state];
     const h=r.history;
     const facts=h?.incoming?"私聊来信 "+h.incoming+" 条":"";
-    const bar=lineItem(root,r.name,state,r.warning||r.candidates.map(c=>c.label+" · "+c.value+"（"+c.source+"）").join(" / ")||Object.values(r.confirmed).join(" · ")||"",facts);
+    const bar=lineItem(root,r.name,state,r.warning||r.candidates.map(c=>c.label+" · "+(c.current?c.current+" 与 ":"")+c.value+"（"+c.source+"）").join(" / ")||Object.values(r.confirmed).join(" · ")||"",facts);
     if(h){
      const who=crm.contacts.find(c=>c.person_ref===r.person_ref)?.name||r.name;
      bar.append(evidence(who));

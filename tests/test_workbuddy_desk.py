@@ -68,7 +68,7 @@ class WorkbenchTests(unittest.TestCase):
         self.setUpServer()
         ingest_capture(self.db,contact_hint="张三",raw_text="张三：我常驻上海。我想了解AI报表。",source="manual")
         _,page=self.request("/contacts")
-        self.assertIn("建档待核对",page)
+        self.assertIn("资料待核对",page)
         self.assertIn("动态人脉画像",page)
         self.assertIn('if(incoming)heading.append(el("small","其中私聊来信 "+incoming+" 条"))',page)
         self.assertNotIn("查看时间依据",page)
@@ -77,7 +77,7 @@ class WorkbenchTests(unittest.TestCase):
         card=json.loads(body)["crm"]["contacts"][0]
         self.assertNotIn("portrait",card)
         self.assertNotIn("profile_candidates",card)
-        self.assertGreater(card["review_count"],0)
+        self.assertEqual(card["review_count"],0)
         _,detail=self.request("/person/"+card["ref"],**headers)
         c=json.loads(detail)["contact"]
         self.assertEqual(c["profile_candidates"][0]["value"],"上海")

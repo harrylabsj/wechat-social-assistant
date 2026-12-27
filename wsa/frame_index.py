@@ -9,7 +9,7 @@ import sqlite3
 
 from . import direct, store
 
-VERSION = "frames-312-1"
+VERSION = "frames-313-shop2"
 
 
 def _digest(value):

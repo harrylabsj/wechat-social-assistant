@@ -214,7 +214,7 @@ def inventory(cards):
         signals = derive(card)
         changes = [dict(field=p["field"],label=p["label"],value=p["value"],
                         evidence_id=p.get("evidence_id"),prior=p.get("current") or p["history"][-1]["value"])
-                   for p in card.get("profile_candidates",()) if p.get("current") or p.get("history")]
+                   for p in card.get("profile_candidates",()) if p.get("conflict")]
         if changes:
             signals["changes"] = changes
         if signals or _identity_facts(card):

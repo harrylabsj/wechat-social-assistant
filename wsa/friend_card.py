@@ -206,6 +206,56 @@ def _is_ui_label_or_button(text: str) -> bool:
             or nl in SECTION_LABEL_SET)
 
 
+def _profile_columns(items):
+    """Pair a vertical label stack with its own account header, independent of screen origin."""
+    anchors = [r for r in items if _norm_label(r["text"]) in SECTION_LABEL_SET]
+    headers = [r for r in items if _norm_label(re.split("[：:]", r["text"], maxsplit=1)[0]) in
+               ("微信号","微信帐号","微信号码","WeChatID","wechatid") or _extract_inline_wechat_id(r["text"])]
+    candidates = []
+    for section in anchors:
+        if _norm_label(section["text"]) not in SECTION_HEADERS:
+            continue
+        col = [r for r in anchors if abs(r["x"]-section["x"]) <= .025]
+        labels = {_norm_label(r["text"]) for r in col}
+        if len(labels)<2 or not labels.difference(SECTION_HEADERS):
+            continue
+        left = sum(r["x"] for r in col)/len(col)
+        # The four-character heading estimates the physical width of this card.
+        width = section["w"]
+        for header in headers:
+            gap = header["x"]-left
+            if not .015 <= gap <= min(.42, max(.09,2.2*width)):
+                continue
+            if header["y"]<=max(r["y"] for r in col):
+                continue
+            if not any(abs(r["x"]-header["x"])<=.03 and header["y"]<r["y"]<=header["y"]+.14
+                       and not _is_ui_label_or_button(r["text"]) for r in items):
+                continue
+            if left<=.25 and (len(labels)<3 or not any(
+                    r["text"] in ("发消息","语音聊天","视频聊天") and r["y"]<section["y"]
+                    and left-.02<=r["x"]<=left+3*gap for r in items)):
+                continue
+            candidates.append((left,header))
+    if candidates:
+        left,header=candidates[0]
+        if any(abs(x-left)>.025 or abs(h["y"]-header["y"])>.012
+               or abs(h["x"]-header["x"])>.025 or h["text"]!=header["text"] for x,h in candidates):
+            raise ValueError("画面包含多个资料区，无法确定所属联系人。")
+        if any(abs(h["x"]-header["x"])<.03 and abs(h["y"]-header["y"])>.012
+               for h in headers):
+            raise ValueError("画面有多个微信号，无法确定资料卡归属。")
+        return left,header
+    # Retain the legacy partial-card path only for a right-hand panel.
+    cols=[[r for r in anchors if r["x"]>.25 and abs(r["x"]-a["x"])<=.03]
+          for a in anchors if a["x"]>.25]
+    if len(headers)>1:
+        raise ValueError("未能定位唯一的朋友资料卡。")
+    best=max(cols,key=len,default=[])
+    if len({_norm_label(r["text"]) for r in best})<2:
+        raise ValueError("未识别到朋友资料页关键栏目（微信号、备注、添加时间等），未做任何写入。")
+    return sum(r["x"] for r in best)/len(best),None
+
+
 def parse_friend_profile_observations(observations, *, source_name: str = "") -> dict:
     """Parse WeChat friend profile fields from full-page or popup-card OCR observations.
 
@@ -224,43 +274,21 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
             continue
         items.append(dict(i=idx, text=text, x=x, y=y, w=w, h=h, right=x + w))
 
-    # 1. Locate the body section-label column L using known section labels (x > .25, never sidebar).
-    sec_anchors = [r for r in items if r["x"] > .25 and _norm_label(r["text"]) in SECTION_LABEL_SET
-                   and (r["text"].strip() == _norm_label(r["text"]) or _norm_label(r["text"]) in ("朋友资料", "更多信息"))]
-    if not sec_anchors:
-        sec_anchors = [r for r in items if r["x"] > .25 and _norm_label(r["text"]) in SECTION_LABEL_SET]
-
-    best_col = []
-    for a in sec_anchors:
-        col = [r for r in sec_anchors if abs(r["x"] - a["x"]) <= .03]
-        if len(col) > len(best_col):
-            best_col = col
-    if len(best_col) < 2:
-        raise ValueError("未识别到朋友资料页关键栏目（微信号、备注、添加时间等），未做任何写入。")
-
-    L = sum(r["x"] for r in best_col) / len(best_col)
+    L, header = _profile_columns(items)
     panel_left = L - .015
-
-    # Inline header labels (微信号：xxx / 微信号 xxx / 地区：xxx) establish the header/value column x.
-    inline_hdr_xs = []
-    for r in items:
-        wx_inline = _extract_inline_wechat_id(r["text"])
-        parts = re.split(r"[：:]", r["text"], maxsplit=1)
-        is_hdr = bool(wx_inline) or (len(parts) == 2 and _norm_label(parts[0]) in ("微信号", "微信帐号", "微信号码", "WeChatID", "wechatid", "地区"))
-        if is_hdr and L + .015 <= r["x"] <= L + .12:
-            inline_hdr_xs.append(r["x"])
-    if inline_hdr_xs:
-        inline_hdr_xs.sort()
-        header_x = inline_hdr_xs[len(inline_hdr_xs) // 2]
-    else:
-        header_x = L + .052
+    header_x = header["x"] if header else L + .052
+    gap = header_x-L
+    if header:
+        # Ignore unrelated chat fragments outside the inferred card width.
+        items=[r for r in items if panel_left<=r["x"]<=L+3.5*gap
+               and r["y"]<=header["y"]+min(.14, max(.07,4.5*header["h"]))]
 
     def _near_label_x(r) -> bool:
         return abs(r["x"] - L) <= .028 or abs(r["x"] - header_x) <= .032
 
     # 2. Collect label rows (pure label or inline label:value) with card vertical bound above buttons.
-    button_ys = [r["y"] for r in items if r["text"].strip() in BUTTON_TEXTS and abs(r["x"] - L) < .2]
-    min_label_y = (min(button_ys) + .03) if button_ys else 0.0
+    button_ys = [r["y"] for r in items if r["text"].strip() in ("发消息","语音聊天","视频聊天") and -.015 <= r["x"]-L < max(.2,3*gap) and (not header or r["y"]<header["y"])]
+    min_label_y = (max(button_ys) + .015) if button_ys else 0.0
     labels_rows = []
     for r in items:
         if r["x"] < panel_left or r["y"] <= min_label_y or not _near_label_x(r):
@@ -302,7 +330,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         cands = [c for c in items
                  if c["i"] != row["i"] and not _is_ui_label_or_button(c["text"])
                  and abs(c["y"] - row["y"]) <= .012 and c["x"] >= row["right"] - .005
-                 and c["x"] <= L + .14 and c["x"] - row["right"] <= .10]
+                 and c["x"] <= max(L + .14,header_x+.03) and c["x"] - row["right"] <= max(.10,gap+.01)]
         for c in cands:
             value_xs.append(c["x"])
     if value_xs:
@@ -324,7 +352,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
                           and abs(c["y"] - row["y"]) <= (.015 if is_header_field else .012)
                           and (is_header_field or abs(c["x"] - V) <= .026)
                           and c["x"] >= row["right"] - .005
-                          and c["x"] - row["right"] <= (.16 if is_header_field else .12)]
+                          and c["x"] - row["right"] <= (.16 if is_header_field else max(.12,gap+.01))]
             candidates.sort(key=lambda c: c["x"])
             val_lines = []
             for c in candidates:
@@ -408,7 +436,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
                  if r["i"] not in consumed_ids and not _is_ui_label_or_button(r["text"])
                  and abs(r["x"] - header_x) <= .038
                  and (ref_row["y"] + .010) < r["y"] < (ref_row["y"] + .14)
-                 and not r["text"].strip().startswith(("微信号", "地区", "昵称"))]
+                 and not r["text"].strip().startswith(("微信号", "地区", "昵称", "称：","称:"))]
     # Group fragments on the same visual line by y proximity.
     line_groups = []
     for r in sorted(nick_rows, key=lambda r: (-r["y"], r["x"])):
@@ -435,6 +463,14 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         else:
             joined_nick += part
     nickname = _clean_nickname(joined_nick)
+    # Gender icons can be read as punctuation or 上. Require an aligned corroborating row.
+    if remark and joined_nick in {remark+suffix for suffix in ("上","！","!","♂","♀")}:
+        nickname = remark
+    explicit = [r["text"].strip()[3:].strip() for r in items
+                if r["text"].strip().startswith(("昵称：","昵称:"))
+                and abs(r["x"]-header_x)<.03 and ref_row["y"]<r["y"]<nick_top_v]
+    if remark and len(explicit)==1 and explicit[0]:
+        nickname = _clean_text(explicit[0],80)
 
     # Extra unknown inline label:value pairs strictly inside label/header columns below nickname.
     extra = {}
@@ -449,7 +485,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         if len(parts) == 2:
             lname, lval = _clean_text(parts[0], 24), _clean_text(parts[1], 200)
             if lname and lval and 1 <= len(lname) <= 16 and lname not in LABEL_MAP:
-                if lname not in extra and lname not in SECTION_HEADERS:
+                if lname not in extra and lname not in SECTION_HEADERS and lname not in ("称","昵称"):
                     extra[lname] = lval
 
     if not nickname:
@@ -485,7 +521,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         extra=extra,
         field_evidence=field_evidence,
         field_confidence=field_confidence,
-        _avatar_geom={"header_x": header_x, "nick_top": nick_top_v},
+        _avatar_geom={"header_x": header_x, "nick_top": nick_top_v, "gap":gap},
     )
     result["field_evidence"]["nickname"] = {"label": "昵称", "value": nickname_raw}
     result["field_confidence"].setdefault("nickname", 0.85 if nickname_raw else 0.6)
@@ -757,9 +793,10 @@ def extract_avatar_photo(image_file, geom: dict | None):
         W, H = _image_size(path)
         header_x = float(geom["header_x"])
         nick_top = float(geom["nick_top"])
-        S = round(.0397 * W)
-        left = round((header_x - .0105) * W) - S
-        top = round((1 - (nick_top + .006)) * H)
+        gap = float(geom.get("gap",.05))
+        S = round(.79 * gap * W)
+        left = round((header_x - .20*gap) * W) - S
+        top = round((1 - nick_top) * H - .09*S)
         if S < 16 or left < 0 or top < 0 or left + S > W or top + S > H:
             return None
         with tempfile.TemporaryDirectory(prefix="fc-avatar-") as td:
@@ -802,6 +839,13 @@ def _sync_person_wechat_id(conn, person_id: int | None, wechat_id: str | None) -
         return
     from .store import ensure_people_wechat_id_column
     ensure_people_wechat_id_column(conn)
+    from .profile_advisor import cleared_fields
+    owner = conn.execute("select name from people where id=?", (person_id,)).fetchone()
+    if not owner or "wechat_id" in cleared_fields(conn, owner[0]):
+        return
+    manual = conn.execute("select fields_json from contact_enrichments where person_name=?", (owner[0],)).fetchone()
+    if manual and json.loads(manual[0]).get("wechat_id"):
+        return
     conn.execute("update people set wechat_id=? where id=?", (wechat_id, int(person_id)))
 
 

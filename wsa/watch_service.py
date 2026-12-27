@@ -92,6 +92,25 @@ def _try_ingest_friend_card(db, session, policy, frame: Path) -> str | None:
     return "card_updated" if res.get("updated") else "card_unchanged"
 
 
+def _profile_overlay(db, session, policy, frame, text):
+    """Route profile popups even when the conversation header behind them is valid."""
+    if not text or "微信号" not in text or not any(k in text for k in ("朋友资料","更多信息","详细资料")):
+        return None
+    from . import friend_card
+    rows = getattr(text,"observations",())
+    labels = {friend_card._norm_label(r.text) for r in rows}
+    if len(labels & friend_card.SECTION_LABEL_SET)<3:
+        return None
+    try:
+        result = friend_card.parse_friend_profile_observations(rows)
+    except ValueError:
+        # Never treat an ambiguous profile overlay as a private message.
+        return "filtered:profile_ambiguous"
+    if not result.get("wechat_id") or not policy.get("capture_friend_cards",True):
+        return "filtered:profile_skipped"
+    return _try_ingest_friend_card(db,session,policy,frame) or "filtered:profile_skipped"
+
+
 def _try_ingest_group_friends(db, session, policy, frame: Path, stamp: str | None = None) -> str | None:
     """When a foreground WeChat frame is a group chat, capture only known local friends' messages."""
     if not policy.get("capture_group_friends", True) or not _allowed(db, session, policy):
@@ -588,6 +607,9 @@ def _frame(db, session, policy, previous):
             same_window = False
         if not same_window or not _allowed(db, session, policy):
             return "cancelled", None
+        overlay = _profile_overlay(db,session,policy,frame,text)
+        if overlay:
+            return overlay,fingerprint
         connector = "windows-window-capture" if sys.platform == "win32" else "macos-window-capture"
         result = ingest_capture(db, raw_text=str(text), layout_frame=frame, observations=getattr(text, "observations", None),
                                 source="workbuddy-watch", interaction_at=None,
@@ -691,6 +713,9 @@ def _recognize_saved(db, session, policy, saved, memo=None):
             return "filtered:" + reason
         if not _allowed(db, session, policy):
             return "cancelled"
+        overlay = _profile_overlay(db,session,policy,frame,text)
+        if overlay:
+            return overlay
         from .timeline import repeated_capture
         if repeated_capture(db, text, stamp):
             if memo is not None:

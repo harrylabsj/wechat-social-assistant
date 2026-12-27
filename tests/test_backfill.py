@@ -108,7 +108,8 @@ class BackfillTests(unittest.TestCase):
 
     def test_title_is_review_only(self):
         self.add("你好",name="张三-星河科技-产品总监")
-        row,=self.ask(state="review")["items"]
+        self.assertEqual(self.ask(state="review")["items"],[])
+        row,=self.ask()["items"]
         self.assertEqual({c["field"] for c in row["candidates"]},{"role","company"})
         self.assertFalse(row["confirmed"])
         self.assertTrue(all(c["confidence"]=="需核实" for c in row["candidates"]))
@@ -121,3 +122,71 @@ class BackfillTests(unittest.TestCase):
         candidate=next(c for c in row["candidates"] if c["field"]=="region")
         self.apply([dict(person_ref=row["person_ref"],candidate_ref=candidate["candidate_ref"])])
         self.assertEqual(self.card(name)["fields"]["region"],"上海")
+
+class UnifiedProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.db=Path(self.enterContext(TemporaryDirectory())).resolve()/"social.db"
+        store.init_db(self.db,upgrade=True)
+        store.ingest_capture(self.db,raw_text="张三：你好",contact_hint="张三",source="manual")
+        image=self.db.with_suffix(".png")
+        image.write_bytes(b"fake"*50)
+        friend_card.import_friend_card(self.db,image_file=str(image),confirmed=True,
+            confirmation_text=friend_card.IMPORT_CONFIRM,ocr_runner=lambda _:sample_obs(nickname="张三",region="四川 成都"))
+        with store.connect(self.db) as conn:
+            conn.execute("""update contact_friend_cards set tags_json='["同学"]',source_info='通过群聊添加',
+                         relationship='朋友',memo='老同学'""")
+
+    def profile(self):
+        return workbuddy.call(self.db,"get_contact_profile",dict(name="张三",portrait=True))
+
+    def change(self,**kw):
+        return workbuddy.call(self.db,"update_contact_profiles",dict(confirmed=True,confirmation_text=crm.CONFIRM,
+            changes=[dict(name="张三",version=self.profile()["version"],**kw)]))
+
+    def test_inherit_and_protect(self):
+        before=self.db.read_bytes()
+        card=self.profile()
+        self.assertEqual(card["tags"],["同学"])
+        self.assertEqual([card["fields"][k] for k in ("region","context","notes","category")],
+                         ["四川 成都","通过群聊添加","老同学","朋友"])
+        self.assertEqual(card["profile_candidates"],[])
+        self.assertEqual(self.db.read_bytes(),before)
+        self.change(region="上海",add_tags=["手工"],append_notes="保留")
+        self.assertEqual(self.profile()["tags"],["同学","手工"])
+        self.assertIn("老同学",self.profile()["fields"]["notes"])
+        self.assertEqual(self.profile()["fields"]["region"],"上海")
+        self.assertTrue(self.profile()["profile_candidates"][0]["conflict"])
+        self.change(region="",tags=[],notes="",category="",context="")
+        with store.connect(self.db) as conn:
+            conn.execute("update contact_friend_cards set region='北京'")
+        self.assertFalse(self.profile()["tags"])
+        for key in ("region","context","category","notes"):
+            self.assertFalse(self.profile()["fields"][key])
+        self.assertFalse(self.profile()["profile_candidates"])
+
+    def test_conflicts_only_and_equivalent_region(self):
+        self.change(region="四川成都",category="客户")
+        result=workbuddy.call(self.db,"secretary",dict(view="archive",state="review"))
+        row,=result["items"]
+        self.assertEqual([c["field"] for c in row["candidates"]],["category"])
+        self.assertEqual(self.profile()["fields"]["category"],"客户")
+
+    def test_cleared_account_stays_empty_on_import(self):
+        self.change(wechat_id="")
+        with store.connect(self.db) as conn:
+            pid=conn.execute("select id from people where name='张三'").fetchone()[0]
+            friend_card._sync_person_wechat_id(conn,pid,"wx_demo_1024")
+            self.assertFalse(conn.execute("select wechat_id from people where id=?",(pid,)).fetchone()[0])
+        self.assertFalse(self.profile()["fields"]["wechat_id"])
+
+    def test_updated_card_and_identity(self):
+        self.change(company="手填公司")
+        previous=self.profile()["version"]
+        with store.connect(self.db) as conn:
+            conn.execute("update contact_friend_cards set region='北京'")
+        self.assertNotEqual(previous,self.profile()["version"])
+        self.assertEqual(self.profile()["fields"]["region"],"北京")
+        with store.connect(self.db) as conn:
+            conn.execute("update people set wechat_id='different_account' where name='张三'")
+        self.assertEqual(self.profile()["fields"]["region"],"")
+        self.assertEqual(self.profile()["fields"]["company"],"手填公司")

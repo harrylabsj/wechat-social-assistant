@@ -113,11 +113,63 @@ def _version(name, fields, last_id):
     return sha256(raw.encode()).hexdigest()[:24]
 
 
-def _load(conn,name):
+def card_defaults(card):
+    """Only explicit, compatible fields. Never infer employment from a nickname."""
+    values = {}
+    for key, source in (("region","region"), ("wechat_id","wechat_id"), ("notes","memo"),
+                        ("category","relationship"), ("context","source_info"), ("tags","tags")):
+        value = card.get(source)
+        if not value or value in ("未分类", "无标签", "未填写", "未设置", "未识别"):
+            continue
+        if key == "context" and not safe_origin(value):
+            continue
+        try:
+            values.update(_patch({}, {key:value}))
+        except ValueError:
+            continue
+    return values
+
+
+def safe_origin(value):
+    from .backfill import _safe
+    return value in ("通过群聊添加", "来自群聊", "通过微信号添加", "通过手机号添加") or (
+        _safe(value) and len(value)<=40 and not re.search(r"群|手机号|电话号码|微信号", value))
+
+
+def _inherited(conn, name):
+    # Resolve against the same eligible private conversations as the dashboard.
+    if not conn.execute("select 1 from sqlite_master where name='contact_friend_cards'").fetchone() or not conn.execute(
+            "select 1 from contact_friend_cards limit 1").fetchone():
+        return {}
+    from .contact_directory import _prepare
+    path = Path(conn.execute("pragma database_list").fetchone()[2])
+    def read(reader):
+        metadata = _prepare(reader, path, slim=True)[1]
+        return metadata.get(name, {}).get("_inherited", {})
+    if conn.execute("select 1 from sqlite_temp_master where name='allowed'").fetchone() and conn.row_factory is sqlite3.Row:
+        return read(conn)
+    token = direct.ACTIVE.set(True)
+    try:
+        with closing(direct.connect(path.as_uri()+"?mode=ro", uri=True)) as reader:
+            reader.row_factory = sqlite3.Row
+            reader.execute("begin")
+            return read(reader)
+    finally:
+        direct.ACTIVE.reset(token)
+
+
+def _load(conn,name,*,raw=False):
     row=conn.execute("select fields_json from contact_enrichments where person_name=?",(name,)).fetchone()
     fields=json.loads(row[0]) if row else {}
     if not isinstance(fields,dict):
         raise ValueError("原有档案异常，未更改。")
+    if not raw:
+        inherited = _inherited(conn, name)
+        if inherited:
+            # A write transaction can already contain edits newer than the scoped reader.
+            from .profile_advisor import cleared_fields
+            cleared = cleared_fields(conn, name)
+            fields.update({k:v for k,v in inherited.items() if not fields.get(k) and k not in cleared})
     events=[]
     if conn.execute("select 1 from sqlite_master where name='contact_profile_events'").fetchone():
         events=conn.execute("""select id,changed_at,before_json,after_json from contact_profile_events
@@ -132,11 +184,17 @@ def apply_profile_patch(conn, name, patch):
     new = _patch(old, patch)
     changed = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
     if changed:
+        stored = _load(conn, name, raw=True)[0]
+        for key in changed:
+            if key in new:
+                stored[key] = new[key]
+            else:
+                stored.pop(key, None)
         stamp = now_iso()
         conn.execute("""insert into contact_enrichments(person_name,source,fields_json,raw_text,imported_at,updated_at)
                 values(?,'workbuddy',?,'',?,?) on conflict(person_name) do update set
                 fields_json=excluded.fields_json,updated_at=excluded.updated_at""",
-                (name, json.dumps(new, ensure_ascii=False), stamp, stamp))
+                (name, json.dumps(stored, ensure_ascii=False), stamp, stamp))
         values = [json.dumps({k: fields.get(k) for k in changed}, ensure_ascii=False) for fields in (old, new)]
         conn.execute("""insert into contact_profile_events(person_name,changed_at,before_json,after_json)
                         values(?,?,?,?)""", (name, stamp, *values))
@@ -256,7 +314,7 @@ def set_contact_visibility(db, data):
             for ddl in PROFILE_SCHEMA.split(";"):
                 if ddl.strip():
                     conn.execute(ddl)
-        old, _, _ = _load(conn, name)
+        old, _, _ = _load(conn, name, raw=True)
         was_hidden = is_hidden(old)
         if not visible:
             if not was_hidden:
@@ -369,7 +427,7 @@ def query(db,data):
         raise ValueError("请核对待办编号。")
     if any(not isinstance(v,str) for k,v in data.items() if k not in ("page","incomplete","joint","task_id")):
         raise ValueError("筛选值须为文字。")
-    if data.get("actor","all") not in ("me","other","unknown","all") or data.get("status","all") not in ("candidate","open","done","ignored","today","overdue","all"):
+    if data.get("actor","all") not in ("me","other","unknown","all") or data.get("status","all") not in ("candidate","open","scheduled","done","ignored","today","overdue","all"):
         raise ValueError("待办筛选值无效。")
     assignee = data.get("assignee", "all")
     if assignee not in ("me", "other", "unknown", "all") or ("joint" in data and type(data["joint"]) is not bool):
@@ -546,9 +604,20 @@ def task_view(conn, groups, messages, today):
         if task_group:
             item_dict["group_name"] = task_group
         item_dict["lifecycle_hint"] = fulfillment.followup(item_dict, contact_events)
+        agreement = fulfillment.agreed_meeting(item_dict, contact_events)
+        if agreement:
+            item_dict["agreement"] = agreement
         result.append(item_dict)
+    # One confirmation cannot settle two different invitations.
+    replies = [t["agreement"]["reply"] for t in result if t.get("agreement")]
+    for t in result:
+        if t.get("agreement"):
+            if replies.count(t["agreement"]["reply"])==1:
+                t.update(status="scheduled",stage="scheduled",stored_status="candidate")
+            else:
+                t.pop("agreement")
     fulfillment.disambiguate(result)
-    order = ["overdue", "today", "open", "candidate", "done", "ignored"]
+    order = ["overdue", "today", "open", "scheduled", "candidate", "done", "ignored"]
     result.sort(key=lambda t: (order.index(t["stage"]), t["due"] or "9999-12-31", -t["task_id"]))
     return result
 

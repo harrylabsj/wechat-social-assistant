@@ -264,6 +264,22 @@ def _clock_row(row, geom=None, boxes=None):
     return .46 <= cx <= .77 and x > .41 and x + w < .90
 
 
+def drawer_edge(layout):
+    # A WeChat details drawer occludes the right edge. Its cut-off labels
+    # and snippets must not turn into standalone messages with invented senders.
+    controls = {r.text.strip(): r.bbox_x for r in layout.body if r.bbox and r.bbox_x>.65
+                and r.text.strip() in {"查找聊天内容","消息免打扰","置顶聊天","清空聊天记录","折叠该聊天"}}
+    return min(controls.values())-.02 if len(controls)>=3 else None
+
+
+def _visible_bubbles(layout, batch):
+    edge=drawer_edge(layout)
+    if edge is not None:
+        batch = [b for b in batch if all(
+            layout.body[i].bbox_x+layout.body[i].bbox_width < edge for i in b.slots)]
+    return _shop_cards(batch)
+
+
 def bubbles(layout, at, *, geom=None, bboxes=None):
     """Group aligned direct-chat text and classify non-text blocks from layout evidence."""
     if not layout or layout.history:
@@ -490,7 +506,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 px_out.append(Bubble(cleaned, bb["side"], "", mk, slots, mraw, "text", bb.get("ink")))
             if px_out:
                 px_out.sort(key=lambda b: -max(layout.body[s].bbox_y for s in b.slots if s < len(layout.body)))
-                return _shop_cards(px_out)
+                return _visible_bubbles(layout, px_out)
         # Pixel boxes failed alignment check -> fall through to text geometry.
 
     # Pane geometry: use window-level calibration when supplied, otherwise estimate
@@ -625,7 +641,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 elif .92 <= mr <= .965 and not (.18 <= mx <= .41):
                     b.direction = "outgoing"
     out.sort(key=lambda b: -max(layout.body[s].bbox_y for s in b.slots if s < len(layout.body)))
-    return _shop_cards(out)
+    return _visible_bubbles(layout, out)
 
 
 _DIANPING_HEADER = re.compile(r"^[^一-鿿]{0,3}[丫Y]?大众点评(?:美食电影运动旅游门票)?$")
@@ -676,7 +692,8 @@ def _shop_cards(batch):
                     break
                 title, last = name, 2
             # A missing footer must not consume a later conversation or another share.
-            if any(not re.search(r"礼赠|收录\s*\d+年|大众点评|热门榜|销量榜|榜第\d+名|人均[¥￥]|条评价", line)
+            if any(not re.fullmatch(r"[★☆⭐✭✩✰]{2,}[^\s]{0,3}[★☆⭐✭✩✰]*\s*[0-5](?:[.．]\d)?(?:分)?",line)
+                   and not re.search(r"礼赠|收录\s*\d+年|大众点评|热门榜|销量榜|榜第\d+名|人均[¥￥]|条评价", line)
                    for line, _ in card[last+1:-1]):
                 break
             original = card[2][1]

@@ -34,6 +34,40 @@ class FulfillmentTests(unittest.TestCase):
         return self.call("update_commitment", task_id=task["task_id"], revision=task["revision"],
                          action=action, confirmed=True, confirmation_text=commitments.CONFIRMATION, **kw)
 
+    def test_meeting_agreement_is_not_pending_or_completed(self):
+        self.add("我：下周见面讨论一下？")
+        self.add("张三：我都行，到时看您时间。")
+        self.add("我：好，那就下周二上午10点，老地方星巴克。")
+        self.add("我：星巴克（示例中心店）")
+        self.assertTrue(self.tasks(status="candidate"))
+        self.add("张三：好旳")
+        before=self.db.read_bytes()
+        item=self.one(status="scheduled")
+        self.assertEqual(item["stored_status"],"candidate")
+        self.assertNotEqual(item["agreement"]["reply"],item["primary_message"])
+        self.assertFalse(self.tasks(status="candidate"))
+        self.assertFalse(self.tasks(status="done"))
+        self.assertEqual(self.db.read_bytes(),before)
+        self.add("张三：临时有事，改期吧。")
+        self.assertFalse(self.tasks(status="scheduled"))
+
+    def test_meeting_responses_require_specific_corresponding_evidence(self):
+        from wsa.fulfillment import agreed_meeting
+        def event(i,text,side="outgoing",**extra):
+            return dict(evidence_id=str(i),capture_id=i,summary=text,direction=side,
+                        kind="text",message_date="2026-12-26",message_at=f"2026-12-26T1{i}:00:00+08:00",**extra)
+        task=dict(status="candidate",joint=True,primary_message="1")
+        start=event(1,"下周见面讨论一下？")
+        offer=event(2,"那就下周二上午10点，老地方咖啡厅。")
+        answer=event(3,"时间地点都可以。","incoming")
+        self.assertTrue(agreed_meeting(task,[start,offer,answer]))
+        for other in [event(3,"好的"),event(3,"可以吗？","incoming"),event(3,"好","incoming",group_name="项目群"),
+                      event(3,"不行","incoming"),event(3,"待定","incoming"),event(3,"好","unknown")]:
+            self.assertIsNone(agreed_meeting(task,[start,offer,other]))
+        self.assertIsNone(agreed_meeting(task,[start,answer]))
+        self.assertIsNone(agreed_meeting(task,[start,offer,event(3,"我发个资料"),event(4,"好的","incoming")]))
+        self.assertIsNone(agreed_meeting(dict(task,revision=1),[start,offer,answer]))
+
     def opened(self):
         self.add("我：我明天把方案发给你。")
         self.act(self.one(), "confirm", actor="me")

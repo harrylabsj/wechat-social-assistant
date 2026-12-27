@@ -104,6 +104,53 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(d["remark"], "老张·合作")
         self.assertEqual(d["display_name"], "老张·合作")
 
+    @staticmethod
+    def floating(left=.14,top=.89,scale=1,wx="demo_friend_123"):
+        def row(text,x,y,w=.1):
+            return obs(text,left+x*scale,top-y*scale,w*scale,.026*scale)
+        return [row("张三！",.23,0),row("称：错读",.23,.04),
+                row("微信号："+wx,.235,.075,.33),row("地区：上海",.235,.11),
+                row("朋友资料",0,.18,.175),row("备注",0,.23),row("张三",.23,.23),
+                row("标签",0,.28),row("老朋友",.235,.28),row("更多信息",0,.40,.17),
+                row("共同群聊",0,.45,.17),row("12个",.23,.45),
+                row("添加时间",0,.55,.17),row("2021-01-02",.235,.55,.25),
+                row("发消息",.05,.72),row("语音聊天",.3,.72)]
+
+    def test_floating_positions_and_scales(self):
+        for x,y,k in ((.14,.89,1),(.02,.77,.6),(.35,.71,.52),(.68,.52,.32)):
+            with self.subTest(left=x,top=y,scale=k):
+                rows=self.floating(x,y,k)+[obs("背景聊天内容",.95,y-.28*k,.04)]
+                data=friend_card.parse_friend_profile_observations(rows)
+                self.assertEqual((data["nickname"],data["remark"]),("张三","张三"))
+                self.assertEqual(data["wechat_id"],"demo_friend_123")
+                self.assertEqual(data["region"],"上海")
+                self.assertEqual(data["tags"],["老朋友"])
+                self.assertEqual(data["added_date"],"2021-01-02")
+                self.assertEqual(data["common_groups_count"],12)
+                self.assertAlmostEqual(data["_avatar_geom"]["gap"],.235*k)
+                self.assertNotIn("背景聊天内容",str(data))
+                self.assertNotIn("错读",str(data))
+
+    def test_reject_ambiguous_cards_and_sidebar(self):
+        a=self.floating(.04,.9,.42)
+        b=self.floating(.55,.9,.42,"demo_second")
+        for rows in (a+b,a+self.floating(.04,.48,.42,"demo_second"),
+                     [obs("朋友资料",.05,.7),obs("共同群聊",.05,.6),obs("添加时间",.05,.51)]):
+            with self.assertRaises(ValueError):
+                friend_card.parse_friend_profile_observations(rows)
+
+    def test_popup_over_a_chat_honours_collection_switch(self):
+        from unittest.mock import patch
+        from wsa import watch_service, ocr
+        rows=self.floating()
+        text=ocr.OCRText("\n".join(r.text for r in rows),tuple(rows))
+        with patch.object(watch_service,"_try_ingest_friend_card",return_value="card_updated") as ingest:
+            self.assertEqual(watch_service._profile_overlay(None,"s",{"capture_friend_cards":False},None,text),"filtered:profile_skipped")
+            ingest.assert_not_called()
+            self.assertEqual(watch_service._profile_overlay(None,"s",{},None,text),"card_updated")
+            ingest.assert_called_once()
+            self.assertIsNone(watch_service._profile_overlay(None,"s",{},None,"请告诉我微信号和朋友资料"))
+
     def test_invalid_non_profile_image_rejected(self):
         rows = [obs("普通聊天窗口", .05, .9), obs("你好呀", .3, .6)]
         with self.assertRaises(ValueError):
