@@ -26,7 +26,7 @@ def snapshot(db,now=None):
 def query(db,args,*,now=None):
     clock=now or datetime.now().astimezone()
     view=args.get("view","brief")
-    allowed={"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id"},"resources":{"query"},
+    allowed={"group_review":{"name"},"time_check":{"state","name","source","since","until"},"time_audit":{"state","name","source"},"archive_summary":set(),"archive":{"state","name","field"},"summary":set(),"quality":{"kind"},"opportunities":{"stage","name","id","group_by"},"resources":{"query"},
              "matches":set(),"network":{"start","end"},"report":{"period","day"},"draft":{"name","scene","topic"},
              "brief":set(),"history":set()}
     if not isinstance(view,str) or view not in allowed or set(args)-allowed[view]-{"view","page"}:
@@ -101,11 +101,18 @@ def query(db,args,*,now=None):
         if "start" in args or "end" in args:
             return dict(view=view,path=insights.route(graph,args.get("start"),args.get("end")))
         return output(graph["edges"],nodes=graph["nodes"][:30],industries=graph["industries"],circles=graph["circles"][:15])
-    opps=opportunities.discover(cards,history)
+    grouped = args.get("group_by") == "contact"
+    if "group_by" in args and not grouped:
+        raise ValueError("仅支持按联系人分组。")
+    opps=opportunities.discover(cards,history,all_signals=grouped)
     if view=="opportunities":
         if args.get("stage") and args["stage"] not in governance.STAGES:
             raise ValueError("阶段无效。")
-        return output([o for o in opps if all(o[k]==v for k,v in args.items() if k in ("name","id","stage"))])
+        filtered=[o for o in opps if all(o[k]==v for k,v in args.items() if k in ("name","id","stage"))]
+        if grouped:
+            people, summary = opportunities.by_contact(filtered)
+            return output(people, summary=summary)
+        return output(filtered)
     pool=opportunities.resources(cards)
     if view=="resources":
         return output(opportunities.match(pool,args["query"]) if args.get("query") else pool)

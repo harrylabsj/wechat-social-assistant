@@ -63,6 +63,7 @@ footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#e
 #insights .tools{margin:10px 0}#insights select,#insights input{max-width:100%;padding:9px;border:1px solid var(--edge);border-radius:8px;font:inherit}
 #insights input{min-width:0}#insights .insight{padding:17px 0 8px;border-bottom:1px solid var(--edge)}
 #insights p{margin:9px 0;line-height:1.6}#insights summary{color:var(--teal);cursor:pointer}
+#insights .weak-signals{margin:12px 0}#insights .opportunity-thread{margin:12px 0;padding:2px 14px 10px;border-left:3px solid var(--edge)}#insights .opportunity-thread h4{margin:8px 0}#insights .opportunity-thread p{overflow-wrap:anywhere}
 #insights svg{width:100%;max-height:390px;background:var(--paper);border-radius:12px}
 .facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:16px 0}
 .facts>div{padding:14px;background:var(--paper);border-radius:12px}
@@ -567,6 +568,35 @@ function lineItem(root,title,tag,body,meta){
  if(body)n.append(el("p",body));if(meta)n.append(el("small",meta));
  const actions=el("div",null,"tools");n.append(actions);root.append(n);return actions
 }
+function opportunityContact(root,person){
+ const rows=person.opportunities,active=rows.filter(o=>o.active).length;
+ const weak=rows.filter(o=>o.weak_signal),rest=rows.filter(o=>!o.weak_signal);
+ const card=el("article",null,"insight"),head=el("div",null,"line");
+ head.append(el("h3",person.name),pill(active?active+" 项活跃":rest.length?"待复核或已结束":"仅弱线索",active?"good":""));
+ card.append(head,el("small",[person.company,person.signal_count+" 条原话","最近采集 "+person.latest].filter(Boolean).join(" · ")));
+ function renderThread(parent,o){
+  const box=el("section",null,"opportunity-thread");
+  const title=[o.kind,o.topics.join("、"),o.suspended?"需求有变":o.stage,o.signal_count+" 条依据"].filter(Boolean);
+  box.append(el("h4",title.join(" · ")));
+  if(!o.weak_signal||o.reviewed_at)box.append(el("p",o.next_step+(o.due?" · 跟进日 "+o.due:"")));
+  const proof=el("details");proof.append(el("summary","查看需求依据"));
+  if(o.stop_evidence)proof.append(el("p","后续变化 · "+o.stop_evidence.excerpt),evidence(person.name,o.stop_evidence.evidence_id));
+  for(const s of o.signals){
+   const date=s.date?"发言日 "+s.date:s.estimated_date?"估算日 "+s.estimated_date:"采集日 "+s.observed;
+   proof.append(el("p",s.signal+" · "+date+" · "+s.excerpt),evidence(person.name,s.evidence_id))
+  }
+  box.append(proof);parent.append(box)
+ }
+ for(const o of rest)renderThread(card,o);
+ if(weak.length){
+  const fold=el("details",null,"weak-signals");
+  const kinds=[...new Set(weak.map(o=>o.kind))].join("、");
+  fold.append(el("summary","弱线索 · "+kinds+" · "+weak.reduce((sum,o)=>sum+o.signal_count,0)+" 条原话"));
+  for(const o of weak)renderThread(fold,o);
+  card.append(fold)
+ }
+ root.append(card)
+}
 function graphView(root,d){
  if(!d.nodes?.length)return;
  const nodes=d.nodes.filter(n=>n.degree).slice(0,12);
@@ -633,7 +663,7 @@ async function openMode(key,args={}){
  if(key==="draft"&&!args.name){root.append(empty("选择联系人与场景，草稿仅供本人审阅。"));return}
  const waiting=empty("正在读取本机资料…");root.append(waiting);
  try{
-  const d=await load("/insights",{view:key,...args});if(ticket!==seq)return;waiting.remove();
+  const d=await load("/insights",{view:key,...args,...(key==="opportunities"?{group_by:"contact"}:{})});if(ticket!==seq)return;waiting.remove();
   if(key==="archive"){
    const m=d.summary;
    tiles(root,[["可见联系人",m.contacts,"私聊来信 "+m.incoming+" 条"],["建档候选",m.candidates,"涉及 "+m.review+" 人"],["独立资料卡",m.independent,"已关联 "+m.linked+" 张"],["有话题线索",m.with_topics+" 人","仅用于了解沟通背景"]]);
@@ -661,6 +691,11 @@ async function openMode(key,args={}){
    root.append(el("small","请核对语境和日期后自行发送。可在专家对话中反馈喜欢的语气。"));return
   }
   if(key==="network")graphView(root,d);
+  if(key==="opportunities"){
+   const m=d.summary;
+   tiles(root,[["涉及朋友",m.contacts+" 人"],["活跃机会",m.active+" 项"],["弱线索",m.weak+" 组"],["原话依据",m.signals+" 条"]]);
+   if(m.weak)root.append(el("small","仅命中关键词的线索默认收起，不计入活跃机会。展开后可逐条核对原话。"))
+  }
   const rows=d.path||d.items||[];
   if(!rows.length)root.append(empty(key==="network"?"暂未发现有依据的关联。":"当前没有匹配记录。"));
   for(const r of rows){
@@ -684,12 +719,7 @@ async function openMode(key,args={}){
    }
    if(key==="history")lineItem(root,r.name,({text:"文字更正",exclude:"排除标记",style:"语气偏好",opportunity:"机会跟进",time:"时间更正"})[r.kind]||r.kind,time(r.at),"最新记录 · 可在专家对话中核实后撤销");
    if(key==="quality")lineItem(root,r.name,issueLabels[r.kind],r.reason,r.estimate?"估算 "+r.estimate:r.date_bounds?"不晚于 "+r.date_bounds.latest:r.observed?"采集日 "+r.observed:"").append(evidence(r.name,r.evidence_id));
-   if(key==="opportunities"){
-    const x=r.signals[r.signals.length-1];
-    const bar=lineItem(root,r.name+" · "+r.kind,r.suspended?"需求有变":r.weak_signal?"弱线索 · 不计入活跃":r.stage,r.next_step,[r.company,r.topics.join("、"),"意向推断 "+r.intent,r.reason,r.due?"跟进日 "+r.due:"",r.last_date?"发言日 "+r.last_date:"最近采集 "+r.last_observed].filter(Boolean).join("　"));
-    bar.append(evidence(r.name,r.stop_evidence?.evidence_id||x.evidence_id));
-    const more=el("details");more.append(el("summary","查看需求依据"));if(r.stop_evidence)more.append(el("p","后续变化 · "+r.stop_evidence.excerpt));for(const s of r.signals)more.append(el("p",s.signal+" · "+s.excerpt));bar.parentElement.append(more)
-   }
+   if(key==="opportunities") opportunityContact(root,r);
    if(key==="resources"){
     const fields=r.confirmed||r.fields||{},clues=r.evidence||Object.values(r.clues||{});
     lineItem(root,r.name,r.priority||"资源线索",(r.matched||r.topics).join("、")||"档案匹配",[...Object.values(fields),r.reason].filter(Boolean).join(" · ")).append(evidence(r.name,clues[0]?.evidence_id))

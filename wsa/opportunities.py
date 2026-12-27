@@ -64,6 +64,8 @@ def signal_strength(kind, text, trigger):
     clause=text[left:trigger.end()+right.end() if right else None]
     if re.search(r"限时|原价|特价|欢迎咨询|扫码|加盟热线|招商|优惠价|仅售|立即报名", text):
         return False
+    if re.search(r"(?:无需|不再|没有|并非|不是|不用|不想|暂不).{0,6}(?:询价|报价|合作|试用|演示|采购)", clause):
+        return False
     if kind=="询价":
         if re.search(r"(?:给[你您]|帮[你您]|我来|我可以|我可以给您).{0,8}报(?:个|一下)?价",clause):
             return False
@@ -84,7 +86,7 @@ def explicit_signal(kind,text):
     return any(signal_strength(kind,text,m) for m in re.finditer(pattern,text))
 
 
-def discover(cards,history):
+def discover(cards,history, *, all_signals=False):
     found=[]
     for c in cards:
         if not eligible(c):
@@ -126,16 +128,27 @@ def discover(cards,history):
             if kind=="询价" and re.search(r"(?:我|我们).{0,6}(?:给你|发你|提供|已发|做好).{0,6}报价",text):
                 continue
             tags=tags or context
-            key=tuple(sorted(tags)) or (kind,)
-            related=[k for k,v in groups.items() if not v["suspended"] and set(tags)&set(v["topics"])
-                     and (current-date.fromisoformat(v["last_date"] or v.get("last_estimate") or v["last_observed"])).days<=30]
-            if len(related)==1:
-                key=related[0]
-            if not related and key in groups:
-                key=(*key,e["evidence_id"])
-            if key not in groups or groups[key]["suspended"]:
-                oid="opp_"+digest([c["name"],e["capture_id"],e["evidence_id"]])[:18]
-                saved=history.get((e["capture_id"],oid,"opportunity"),{})
+            oid="opp_"+digest([c["name"],e["capture_id"],e["evidence_id"]])[:18]
+            saved=history.get((e["capture_id"],oid,"opportunity"),{})
+            # A prior user decision is a durable boundary. Never fold it into
+            # another record, even when both opportunities have the same topic.
+            related = []
+            if not saved.get("value"):
+                for key, candidate in groups.items():
+                    if candidate["suspended"] or candidate["stage"] in ("已关闭","已成交"):
+                        continue
+                    last = candidate["last_date"] or candidate["last_estimate"] or candidate["last_observed"]
+                    if not 0 <= (current - date.fromisoformat(last)).days <= 30:
+                        continue
+                    if tags:
+                        if set(tags) & set(candidate["topics"]):
+                            related.append(key)
+                    elif (not candidate["topics"] and kind == candidate["kind"]
+                          and score < 50 and candidate["score"] < 50 and not candidate["reviewed_at"]):
+                        # Generic mentions are one weak thread, never one inferred deal per line.
+                        related.append(key)
+            key = related[0] if len(related)==1 else oid
+            if key not in groups:
                 override=saved.get("value") or {}
                 groups[key]=dict(id=oid,name=c["name"],company=c.get("company",""),topics=tags,
                     kind=kind,stage=override.get("stage","待核实"),score=score,suspended=False,
@@ -167,8 +180,24 @@ def discover(cards,history):
             row["next_step"]="先核实相关待办进展，避免重复联系"
         row["intent"]="高" if row["score"]>=80 else "中" if row["score"]>=60 else "待核实"
         row["reason"]=("关键词线索" if row["weak_signal"] else row["kind"]+"信号")+"，依据 "+str(len(row["signals"]))+" 条对方私聊"
-        row["signals"]=row["signals"][-5:]
+        if not all_signals:
+            row["signals"]=row["signals"][-5:]
     return sorted(found,key=lambda r:(not r["active"],r["due"] or "9999",-r["score"],r["name"]))
+
+
+def by_contact(rows):
+    """Group already identity-checked directory entries before pagination."""
+    contacts = {}
+    for row in rows:
+        entry = contacts.setdefault(row["name"], dict(name=row["name"], company=row["company"],
+                                    opportunities=[], signal_count=0, latest=None))
+        entry["opportunities"].append(row)
+        entry["signal_count"] += row["signal_count"]
+        entry["latest"] = max(entry["latest"] or "", row["last_observed"])
+    summary = dict(contacts=len(contacts), active=sum(r["active"] for r in rows),
+                   weak=sum(r["weak_signal"] for r in rows),
+                   signals=sum(r["signal_count"] for r in rows))
+    return list(contacts.values()), summary
 
 
 def resources(cards):
