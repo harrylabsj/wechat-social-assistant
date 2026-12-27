@@ -217,7 +217,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         return {
             "generated_at": clock.isoformat(timespec="seconds"),
             "window_days": days,
-            "counts": {"hot_unfulfilled": 0, "unreplied_incoming": 0, "stalled_outgoing": 0, "open_commitments": 0, "candidate_commitments": 0, "fulfillment_reviews": 0, "active_contacts": 0},
+            "counts": {"hot_unfulfilled": 0, "unreplied_incoming": 0, "stalled_outgoing": 0, "open_commitments": 0, "candidate_commitments": 0, "waiting_commitments": 0, "fulfillment_reviews": 0, "active_contacts": 0},
             "maintenance_picks": [],
             "maintenance_checks": [],
             "top_actions": [],
@@ -227,6 +227,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "stalled_outgoing": [],
             "open_commitments": [],
             "candidate_commitments": [],
+            "waiting_commitments": [],
             "fulfillment_reviews": [],
             "recent_active_threads": [],
         }
@@ -243,7 +244,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
                for t in crm_data["tasks"] if t.get("lifecycle_hint") and t["name"] not in blocked
                and not t.get("group_name") and t["status"] in ("open","candidate")]
     resolved = {t["primary_message"] for t in crm_data["tasks"]
-                if (t["status"] in ("done", "ignored") or t.get("lifecycle_hint")) and t.get("primary_message")}
+                if (t["status"] in ("done", "ignored", "promised", "scheduled") or t.get("lifecycle_hint")) and t.get("primary_message")}
     resolved.update(r["hint"]["evidence_ref"] for r in reviews)
     hot_unfulfilled = []
     unreplied_incoming = []
@@ -367,6 +368,9 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "title": t["title"],
             "status": t["status"],
             "stage": t["stage"],
+            "status_label": t.get("status_label"),
+            "decision": t.get("decision"),
+            "next_step": t.get("next_step"),
             "actor": t["actor"],
             "suggested_actor": t.get("suggested_actor"),
             "commitment_kind": t.get("commitment_kind"),
@@ -376,10 +380,11 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "progress_note": t.get("progress_note", ""),
         }
         for t in crm_data["tasks"]
-        if t["status"] in ("open", "candidate") and t["name"] not in blocked and not t.get("group_name")
+        if t["status"] in ("open", "candidate", "waiting", "promised") and t["name"] not in blocked and not t.get("group_name")
     ]
 
-    open_commitments = [t for t in unresolved if t["status"]=="open"]
+    open_commitments = [t for t in unresolved if t["status"] in ("open","promised")]
+    waiting = [t for t in unresolved if t["status"]=="waiting"]
     candidates = [t for t in unresolved if t["status"]=="candidate"]
 
     # Confirmed deadlines remain eligible outside the chat lookback window.
@@ -427,7 +432,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
     for item in stalled_outgoing:
         offer(item["name"], "stalled_outgoing", "等待对方回复", item["signal"], item["last_message"])
     for task in crm_data["tasks"]:
-        if (task["status"] == "open" and not task.get("historical_review")
+        if (task["status"] in ("open","promised") and not task.get("historical_review")
                 and not task.get("group_name") and task["name"] not in blocked):
             due = task.get("due")
             hint = task.get("lifecycle_hint")
@@ -435,9 +440,9 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
                 offer(task["name"], "review_fulfillment", "核对履约线索", hint["label"] + "，先核实再跟进",
                       hint["excerpt"], task, ref=hint["evidence_ref"])
             else:
-                label = {"me":"我来办", "other":"等待对方"}.get(task.get("actor"),"核对责任人")
+                label = "我的待办" if task["status"]=="promised" else {"me":"我来办", "other":"等待对方"}.get(task.get("actor"),"核对责任人")
                 offer(task["name"], "open_commitment", label,
-                      ("截止日期 " + due) if due else "已确认且尚未完成", task["title"], task)
+                      ("截止日期 " + due) if due else ("原话中的明确承诺" if task["status"]=="promised" else "已确认且尚未完成"), task["title"], task)
     top_actions = [dict(action, rank=i) for i, (_, action) in enumerate(sorted(ranked.values())[:3], 1)]
     remaining_count = max(0, len(ranked) - len(top_actions))
     # Do not push a social check-in for someone already featured in follow-ups.
@@ -458,6 +463,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
             "stalled_outgoing": len(stalled_outgoing),
             "open_commitments": len(open_commitments),
             "candidate_commitments": len(candidates),
+            "waiting_commitments": len(waiting),
             "fulfillment_reviews": len(reviews),
             "active_contacts": len(active_threads),
         },
@@ -471,6 +477,7 @@ def daily_followup_digest(db: Path | str, data: dict | None = None, *, now: date
         "stalled_outgoing": stalled_outgoing[:limit],
         "open_commitments": open_commitments[:20],
         "candidate_commitments": candidates[:20],
+        "waiting_commitments": waiting[:20],
         "fulfillment_reviews": reviews[:20],
         "recent_active_threads": active_threads[:limit],
     }
@@ -522,7 +529,7 @@ def maintenance_due(db: Path | str, data: dict | None = None, *, now: datetime |
                 default_cadences=dict(DEFAULT_CADENCE_BY_PRIORITY),
                 summary=dict(total_evaluated=len(records)-len(groups["exempt"])-len(groups["unknown_time"]),
                              due_today=len(due), due_only=len(groups["due"]), cooling=len(groups["cooling"]),
-                             important_due=len(important), estimated_due=len(estimated), due_soon=len(groups["due_soon"]), healthy=len(groups["healthy"]),
+                             important_due=len(important), estimated_due=len(estimated), due_soon=len(groups["due_soon"]), healthy=len(groups["healthy"]), tracked=len(groups["tracked"]),
                              exempt=len(groups["exempt"]), unknown_time=len(groups["unknown_time"]),
                              review=len(groups["review"]), with_draft=sum(bool(r["draft"]) for r in due)),
                 items=visible[state][:limit], total=len(visible[state]), more=len(visible[state])>limit,

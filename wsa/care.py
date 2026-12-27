@@ -10,7 +10,7 @@ from . import identity, task_extract
 from .timefmt import parse_datetime
 
 LABELS = {"cooling": "间隔偏长", "due": "今日可维护", "due_soon": "即将到期",
-          "healthy": "周期内", "review": "先核实", "exempt": "暂停维护", "unknown_time": "时间待核实"}
+          "tracked": "已有安排", "healthy": "周期内", "review": "先核实", "exempt": "暂停维护", "unknown_time": "时间待核实"}
 TOPICS = (
     ("经营报表", r"经营报表|经营分析|门店报表|销售报表"),
     ("门店运营", r"门店运营|门店管理|连锁零售"),
@@ -189,6 +189,12 @@ def describe(card, timeline, pref, clock):
     if slower:
         reason += f"，以往典型间隔 {usual:g} 天"
     rec.update(due_state=state,score=round(_WEIGHT.get(priority,1)*min(ratio,5)+(0.5 if slower else 0),3))
+    tracked = next((t for t in card.get("tasks",[]) if t["status"] in ("promised","waiting","scheduled")
+                    and not t.get("group_name")),None)
+    if tracked and not any(t.get("status")=="candidate" for t in card.get("tasks",[])):
+        rec.update(action="track_task", evidence_id=tracked.get("primary_message"))
+        return dict(finish("tracked",tracked.get("next_step") or "已有明确安排，暂不重复提醒"),
+                    label=tracked.get("status_label") or "已约定")
     if rec["time_is_estimated"]:
         origin=next(e for e in reversed(events) if estimated(e)==estimate)
         rec["evidence_id"]=origin["evidence_id"]

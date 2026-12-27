@@ -36,13 +36,13 @@ class ActionPlanTests(unittest.TestCase):
     def test_plan_sections_and_context(self):
         self.add("能否给我发一份门店报表报价单？")
         self.add("方便确认物流方案吗？","李四",out=True,hours=72)
-        self.add("我明天把合同发给你","王五",out=True)
+        self.add("我今天把合同发给你","王五",out=True)
         data=self.ask("brief")
         self.assertEqual(len(set(a["name"] for a in data["actions"])),2)
-        self.assertEqual(data["counts"],{"reply":1,"promise":1})
+        self.assertEqual(data["counts"],{"reply":1,"task":1})
         self.assertNotIn("李四",str(data["actions"]))
         self.assertTrue(all(a["actor"]=="me" for a in data["actions"]))
-        promise,=self.ask("brief",section="promise")["actions"]
+        promise,=self.ask("brief",section="task")["actions"]
         self.assertIn("合同",promise["title"])
         self.assertIn("王五",promise["title"])
         self.assertFalse(promise.get("draft_available"))

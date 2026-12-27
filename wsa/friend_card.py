@@ -256,7 +256,7 @@ def _profile_columns(items):
     return sum(r["x"] for r in best)/len(best),None
 
 
-def parse_friend_profile_observations(observations, *, source_name: str = "") -> dict:
+def parse_friend_profile_observations(observations, *, source_name: str = "", image_path=None) -> dict:
     """Parse WeChat friend profile fields from full-page or popup-card OCR observations.
 
     Only the dominant section-label column and its aligned value column are read.
@@ -368,6 +368,8 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
                         and (next_label_y is None or c["y"] > next_label_y + .011)
                         and abs(c["x"] - V) <= .026 and abs(c["x"] - row["x"]) > .04]
                 cont.sort(key=lambda c: -c["y"])
+                if fkey=="remark" and "".join(val_lines).strip() in PLACEHOLDER_REMARKS:
+                    cont = []
                 for c in cont[:4]:
                     val_lines.append(c["text"].strip())
                     consumed_ids.add(c["i"])
@@ -462,9 +464,24 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
             joined_nick += " " + part
         else:
             joined_nick += part
-    nickname = _clean_nickname(joined_nick)
+    badge = None
+    if image_path and ordered_groups and line_texts:
+        from . import profile_badge
+        line = ordered_groups[-1]
+        x = min(r["x"] for r in line)
+        y = min(r["y"] for r in line)
+        box = (x, y, max(r["right"] for r in line)-x, max(r["y"]+r["h"] for r in line)-y)
+        last = line_texts[-1]
+        badge = profile_badge.read(image_path, box, last)
+        if badge:
+            badge["raw"] = joined_nick
+            badge["clean"] = (joined_nick[:-len(last)] + badge["clean"]).strip()
+    if image_path:
+        nickname = _clean_text(badge["clean"] if badge else joined_nick,80)
+    else:
+        nickname = _clean_nickname(joined_nick)
     # Gender icons can be read as punctuation or 上. Require an aligned corroborating row.
-    if remark and joined_nick in {remark+suffix for suffix in ("上","！","!","♂","♀")}:
+    if not image_path and remark and joined_nick in {remark+suffix for suffix in ("上","！","!","♂","♀")}:
         nickname = remark
     explicit = [r["text"].strip()[3:].strip() for r in items
                 if r["text"].strip().startswith(("昵称：","昵称:"))
@@ -524,6 +541,8 @@ def parse_friend_profile_observations(observations, *, source_name: str = "") ->
         _avatar_geom={"header_x": header_x, "nick_top": nick_top_v, "gap":gap},
     )
     result["field_evidence"]["nickname"] = {"label": "昵称", "value": nickname_raw}
+    if badge:
+        result["field_evidence"]["nickname"]["badge"] = badge
     result["field_confidence"].setdefault("nickname", 0.85 if nickname_raw else 0.6)
     if nickname and nickname != joined_nick:
         result["field_confidence"]["nickname"] = 0.9
@@ -548,10 +567,10 @@ def parse_friend_profile_image(image_file, *, ocr_runner=None) -> dict:
     else:
         from . import ocr
         observations = ocr.ocr_image_observations(rp)
+    parsed = parse_friend_profile_observations(observations, source_name=rp.name, image_path=rp)
     sha_after = hashlib.sha256(rp.read_bytes()).hexdigest()
     if sha_before != sha_after:
         raise ValueError("图片在 OCR 过程中发生变化，请重试。")
-    parsed = parse_friend_profile_observations(observations, source_name=rp.name)
     parsed["_image_sha256"] = sha_before
     parsed["_image_name"] = rp.name
     return parsed
@@ -639,7 +658,83 @@ def _confirmed_owner(conn, pid):
     return row[0] if row else pid
 
 
+def _automatic_owner(conn, parsed):
+    """Resolve one account or an exact unique private-chat label, never fuzzy names."""
+    from . import crm, direct, group_friends, identity, identity_review, profile_advisor
+    from .profile_badge import name_key
+    key = identity_review.key
+    account = key(parsed.get("wechat_id"))
+    if not account:
+        raise CardConflict("缺少微信号。")
+    labels = {name_key(parsed.get(k)) for k in ("nickname","remark")} - {""}
+    people = {}
+    names, accounts = set(), set()
+    has_wx = any(r[1]=="wechat_id" for r in conn.execute("pragma table_info(people)"))
+    sql = "select id,name,wechat_id from people" if has_wx else "select id,name,null from people"
+    for pid,name,wx in conn.execute(sql):
+        people[pid] = (name,key(wx))
+        if name_key(name) in labels:
+            names.add(pid)
+        if key(wx)==account:
+            accounts.add(pid)
+    # Conversation labels explicitly disambiguated by the user are not bare-name matches.
+    if not accounts and any("〔" in name and name_key(name.split("〔",1)[0]) in labels
+                            for name,_ in people.values()):
+        raise CardConflict("同名联系人有区分备注，请核对。")
+    manual = {}
+    for name,raw in conn.execute("select person_name,fields_json from contact_enrichments"):
+        try:
+            fields = json.loads(raw)
+        except (TypeError, ValueError):
+            fields = None
+        if not isinstance(fields,dict):
+            if name_key(name) in labels:
+                raise CardConflict("已有手动档案不可读，请核对。")
+            continue
+        manual[name] = key(fields.get("wechat_id"))
+    accounts.update(pid for pid,(name,_) in people.items() if manual.get(name)==account)
+    if any(value==account and name not in {people[pid][0] for pid in accounts}
+           for name,value in manual.items()):
+        raise CardConflict("微信号与已有手动档案冲突。")
+    matched = names | accounts
+    owners = {_confirmed_owner(conn,pid) for pid in matched}
+    if len(owners)>1:
+        raise CardConflict("微信号、昵称或备注对应不同联系人。")
+    pid = next(iter(owners),None)
+    family = identity._family(conn,pid) if pid is not None else set()
+    if pid is not None:
+        hidden = crm.hidden_names(conn)
+        for member in family:
+            name, wx = people[member]
+            if (_confirmed_owner(conn,member)!=pid or name in hidden
+                    or (wx and wx!=account) or (manual.get(name) and manual[name]!=account)
+                    or "wechat_id" in profile_advisor.cleared_fields(conn,name)):
+                raise CardConflict("已有档案的账号或关联状态不允许自动绑定。")
+        if conn.execute("select 1 from contact_links where member_id=?", (pid,)).fetchone():
+            raise CardConflict("原有关联尚未确认。")
+        if not accounts:
+            groups = group_friends.group_source_map(conn)
+            if not any(owner in family and cid not in groups and name_key(title) in labels
+                       for cid,owner,title in direct.visible(conn)):
+                raise CardConflict("没有唯一匹配的私聊依据。")
+    cards = conn.execute("select card_id,person_id,wechat_id,nickname,remark from contact_friend_cards").fetchall()
+    history = identity_review.history_names(conn, [dict(card_id=r[0],wechat_id=r[2]) for r in cards])
+    for cid,owner,wx,nick,remark in cards:
+        if key(wx)==account:
+            if owner is not None and pid is not None and owner not in family:
+                raise CardConflict("原资料卡已关联其他联系人。")
+            if owner is None and pid is not None and conn.execute(
+                    "select 1 from contact_friend_card_events where card_id=? and changed_fields like '%manual_binding%'",
+                    (cid,)).fetchone():
+                raise CardConflict("保留用户手动解除的关联。")
+        elif owner in family or labels.intersection({name_key(n) for n in (nick,remark,*history.get(cid,()))}):
+            raise CardConflict("已有资料卡与本次微信号不同。")
+    return pid
+
+
 def _link_person_id(conn, parsed, *, automatic=False) -> int | None:
+    if automatic:
+        return _automatic_owner(conn, parsed)
     wx = parsed.get("wechat_id")
     has_wx = any(r[1] == "wechat_id" for r in conn.execute("pragma table_info(people)"))
     if wx and has_wx:
@@ -648,11 +743,7 @@ def _link_person_id(conn, parsed, *, automatic=False) -> int | None:
             owners = {_confirmed_owner(conn, int(row[0])) for row in matches}
             if len(owners) == 1:
                 return next(iter(owners))
-            if automatic:
-                raise CardConflict("微信号对应多位联系人，请人工核实。")
             return None
-    if automatic:
-        return None
     names = {n for n in (parsed.get("nickname"), parsed.get("remark")) if n}
     if not names:
         return None
@@ -888,6 +979,34 @@ def preview_digest(db, parsed):
     return _review_digest(db, parsed, parsed["_image_sha256"], row, person_id)
 
 
+def _badge_patch(row, parsed, prior_changes):
+    """Correct only a proven OCR suffix on the same account, never a reviewed name."""
+    from .profile_badge import name_key, SUFFIX
+    evidence = parsed.get("field_evidence", {})
+    badge = evidence.get("nickname", {}).get("badge")
+    if not badge or {"nickname","name","remark","manual_binding"} & prior_changes:
+        return {}
+    old = row.get("nickname") or ""
+    clean = badge["clean"]
+    if (not clean or old==clean or not old.startswith(clean)
+            or not SUFFIX.fullmatch(old[len(clean):].strip())
+            or name_key(old)!=name_key(badge["raw"])
+            or not parsed.get("wechat_id") or parsed["wechat_id"].casefold()!=(row.get("wechat_id") or "").casefold()):
+        return {}
+    remark = row.get("remark") or ""
+    patch = {"nickname":clean}
+    if remark.startswith("添加备注名") and not parsed.get("remark"):
+        patch["remark"] = remark = ""
+    if row["display_name"] == (row.get("remark") or old):
+        patch["display_name"] = remark or clean
+    previous = json.loads(row["evidence_json"] or "{}")
+    previous["nickname"] = evidence["nickname"]
+    if "remark" in patch:
+        previous["remark"] = evidence.get("remark", {})
+    patch["evidence_json"] = json.dumps(previous,ensure_ascii=False)
+    return patch
+
+
 def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_text: str = "",
                        ocr_runner=None, photo_provider=None, expected_digest=None,
                        automatic=False, still_allowed=None) -> dict:
@@ -955,17 +1074,6 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             if automatic and not still_allowed():
                 conn.rollback()
                 return {"cancelled": True}
-            if automatic and not row_d and conn.execute(
-                "select 1 from contact_friend_cards where nickname=? or (remark<>'' and remark=?)",
-                (snap["nickname"], snap["remark"]),
-            ).fetchone():
-                conn.rollback()
-                return {"conflict": True}
-            if automatic and person_id is None and conn.execute(
-                "select 1 from people where name in (?, ?)", (snap["nickname"], snap["remark"])
-            ).fetchone():
-                conn.rollback()
-                return {"conflict": True}
             if row_d and (row_d.get("wechat_id") or "").strip().casefold() != (snap.get("wechat_id") or "").strip().casefold():
                 raise CardConflict("资料卡微信号冲突，请人工核对。")
 
@@ -1045,11 +1153,21 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
                 for event in conn.execute(
                         "select changed_fields from contact_friend_card_events where card_id=? and action='update'",
                         (card_id,)):
-                    prior_changes.update(json.loads(event[0]))
+                    fields = set(json.loads(event[0]))
+                    # An OCR reimport may change both avatar and nickname. Manual edits
+                    # cannot change the photo hash in the same update.
+                    if "photo_sha256" in fields:
+                        fields -= {"nickname","name","display_name"}
+                    prior_changes.update(fields)
                 for key in list(mapping):
-                    if (key not in {"region", "phone", "signature", "source_info", "added_date"}
+                    if (key not in {"region", "phone", "signature", "source_info", "added_date", "person_id"}
                             or row_d.get(key) or key in prior_changes or not mapping[key]):
                         mapping[key] = row_d.get(key)
+                corrected = _badge_patch(row_d, parsed, prior_changes)
+                if corrected:
+                    mapping.update(corrected)
+                if corrected or mapping["person_id"] != row_d.get("person_id"):
+                    mapping["updated_at"] = stamp
                 if all(mapping[k] == row_d.get(k) for k in mapping):
                     conn.rollback()
                     return dict(card_id=card_id, created=False, updated=False, changed_fields=[])
@@ -1062,7 +1180,7 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
             set_keys = [k for k in mapping if k != "updated_at"] + ["updated_at"]
             conn.execute("update contact_friend_cards set " + ",".join(f"{k}=?" for k in set_keys) + " where card_id=?",
                          [mapping[k] for k in set_keys[:-1]] + [stamp, card_id])
-            if not automatic:
+            if not automatic or mapping["person_id"] != row_d.get("person_id"):
                 _sync_person_wechat_id(conn, mapping["person_id"], mapping["wechat_id"])
 
             if changed:

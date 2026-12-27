@@ -44,7 +44,7 @@ ACTION = re.compile(
 )
 PROMISE_CORE = re.compile(
     r"发合同|发清单|发报表|发文档|发报告|发预算|发样品|提交|发送|发给|发给你|发您|发给我|发文件|发资料|发材料|发照片|发截图|发链接|发方案|发报价"
-    r"|寄出|寄给|交付|联系(?!人|方式)|跟进|整理|回复|准备|安排|校对|登记|处理|负责|转给|提供|建群|拉群|核算"
+    r"|试用|试一下|体验一下|寄出|寄给|交付|联系(?!人|方式)|跟进|整理|回复|准备|安排|校对|登记|处理|负责|转给|提供|建群|拉群|核算"
 )
 SELF_SUBJ = re.compile(r"^(?:我(?:会|来|负责|保证|答应|一定|将|再|把|给|帮|明天|后天|今天|今晚|下周|本周|这周|周[一二三四五六日天]|下(?:周|月))[^，,]{0,80})")
 SELF_INNER = re.compile(r"(?:^|[\s，,])(?:稍后|马上|明天|后天|今天|今晚|回头|下周)?\s*我(?:会|来|负责|保证|答应|一定|将|再|把|给你|给您|帮你|帮您)")
@@ -92,7 +92,12 @@ def action_sentences(text):
     return [s.strip() for s in re.split(r"[。；;！!\n]+|(?<=[?？])", text) if s.strip()]
 
 
+DELEGATED = re.compile(r"^我(?:会|来|将|明天|后天|今天|稍后|马上|这就)?(?:请|让|安排)(?!你|您).{0,16}(?:同事|同学|同仁|团队|专员|负责人|经理|工程师|助理|人).{0,12}(?:联系|试用|试一下|体验|跟进|对接|回复|提供|处理|核算|发送|测试)")
+
+
 def _speaker_pledge(text):
+    if DELEGATED.search(text) and not any(p.search(text) for p in (NEGATION,FINISHED,CONDITION,STATUS_Q,INJECTION)) and not re.search(r"[?？]|吗$|可能|也许|打算|能否",text):
+        return True
     return bool(re.match(r"^(?:我(?:会|来|负责|将|把|明天|后天|今天|今晚|下周|本周|周|月底|下月底|本月底|稍后|晚点|再|发你|发您)|(?:明天|后天|月底|稍后)我)", text)
                 and not re.search(r"麻烦|请你|请您|能否|可否|[?？]|吗$|可能|尽量|如果|不发|不能|无法|帮我",text)
                 and (PROMISE_CORE.search(text) or re.search(r"发[你您]|给[你您]|交给|寄给|付款|开票",text)))

@@ -57,6 +57,18 @@ class PixelBubbleTests(unittest.TestCase):
         self.assertEqual(out[1].direction, "outgoing")
         self.assertEqual(len(out[1].body.splitlines()), 4)
 
+    def test_long_edge_reply_needs_alignment_and_time_marker(self):
+        boxes = [dict(x0=.24,x1=.40,y0=.70,y1=.76,side="incoming"),
+                 dict(x0=.5,x1=.95,y0=.40,y1=.48,side="outgoing")]
+        def read(x, marker):
+            rows = [OCRObservation(t, .99, left, y, .10, .019, source="vision-right-body")
+                    for t, left, y in [("前一条消息",.25,.72),("介绍产品",.8,.46),("帮我看看",.8,.43),
+                                       (marker,.55,.23),("好嘞，我有空去学习下",x,.174)]]
+            return [b.body for b in bubbles(Layout("张三",tuple(rows)), datetime(2026,12,23,12), bboxes=boxes)]
+        self.assertIn("好嘞，我有空去学习下", read(.251,"礼拜二 10:27"))
+        self.assertNotIn("好嘞，我有空去学习下", read(.31,"昨天 10:27"))
+        self.assertNotIn("好嘞，我有空去学习下", read(.251,"文字"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,17 +66,38 @@ def display(item,stored,versions,card,fc,stages):
         return None
     version = versions.get(item["ref"])
     pending = row[0]!=item["snapshot"]
+    progress_changed = False
     if version:
         state = delta.checkpoint(card,fc,delta.safe_events(card),stages)
         if version["snapshot"]!=row[0] or not delta.compatible({"state":state},version):
             return None
         pending = version["state"]!=state
+        progress_changed = (version["state"].get("state") != state["state"] or
+                            version["state"]["fields"].get("commitments") != state["fields"].get("commitments"))
     elif pending:
         return None
+    review = None
+    progress_source = None
+    if version and not pending:
+        options = delta.review_options(card)
+        selected = version.get("progress")
+        if selected and selected in options.values():
+            review, progress_source = selected, "workbuddy_ai"
+        elif not selected and len(options) == 1 and len(card.get("tasks", [])) == 1:
+            # Legacy writers omit review_id. Link only an unambiguous, grounded
+            # task reply from the exact saved checkpoint, never infer a model vote.
+            task = card["tasks"][0]
+            if (task.get("resolution_ref") or task.get("agreement")
+                    or (task.get("commitment_kind") == "their_promise"
+                        and task.get("direction") == "incoming"
+                        and task.get("status_label") == "等待试用反馈")):
+                review, progress_source = next(iter(options.values())), "commitment"
     blocked = "仅内部整理" in item["facts"]
-    return dict(portrait=row[1],suggestion="" if blocked and pending else row[2],
+    return dict(portrait=row[1],suggestion="" if progress_changed or (blocked and pending) else row[2],
                 saved_at=row[3],source="workbuddy_ai",pending_update=pending,
-                kind="人物画像",advice_kind="合作关系推进建议",evidence_id=None)
+                kind="人物画像",advice_kind="合作关系推进建议",
+                progress=review["label"] if review else None,progress_source=progress_source,
+                evidence_id=review["evidence_id"] if review else None)
 
 
 def attach(db,cards,opps,clock,insights):
@@ -124,7 +145,8 @@ def save(db,data):
 
 
 # A full refresh also covers short exchanges and standalone friend cards.
-# Never expose names, free text, contact identifiers or group content to the model.
+# full_context returns structured facts only. Incremental plans can also include
+# redacted excerpts (profile_delta.excerpt and task_excerpt, see docs/architecture.md).
 def full_context(card=None, fc=None):
     import re
     from . import task_extract
@@ -204,7 +226,7 @@ def save_batch(db,items):
         seen = set()
         stamp = store.now_iso()
         for row in items:
-            if not isinstance(row,dict) or set(row)!={"ref","snapshot","portrait","suggestion"} or not all(
+            if not isinstance(row,dict) or set(row)-{"review_id"}!={"ref","snapshot","portrait","suggestion"} or not all(
                     isinstance(v,str) for v in row.values()):
                 raise ValueError("画像格式错误。")
             ref = row["ref"]
@@ -212,10 +234,15 @@ def save_batch(db,items):
             if ref in seen or not item:
                 raise ValueError("联系人重复或证据已变化，请重新读取。")
             seen.add(ref)
+            progress = None
+            if "review_id" in row:
+                progress = delta.review_options(item["card"]).get(row["review_id"])
+                if not progress:
+                    raise ValueError("待办依据已变化，请重新读取。")
             portrait,suggestion = check_text(row["portrait"]),check_text(row["suggestion"])
             version=versions.get(ref) if ref in stored else None
             request=row["snapshot"]
-            if version and request==version["request"] and version["state"]==item["state"] and stored[ref][1:3]==(portrait,suggestion):
+            if version and progress==version.get("progress") and request==version["request"] and version["state"]==item["state"] and stored[ref][1:3]==(portrait,suggestion):
                 reused+=1
                 continue
             if request!=delta.token(item,version):
@@ -238,7 +265,7 @@ def save_batch(db,items):
                                (ref,item["snapshot"],item["card_id"],portrait,suggestion,stamp))
             else:
                 raise ValueError("没有可关联的证据。")
-            delta.remember(writer,item,request,portrait,suggestion,stamp)
+            delta.remember(writer,item,request,portrait,suggestion,stamp,progress)
             record(writer,"profile",item["facts"],[portrait,suggestion])
     if reused==len(seen):
         stamp=max(stored[ref][3] for ref in seen)

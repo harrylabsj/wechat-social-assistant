@@ -83,7 +83,7 @@ class CRMTests(unittest.TestCase):
         self.assertEqual(result["total"],2)
         self.assertEqual({x["name"] for x in result["items"]},{"张三","李四"})
         for item in result["items"]:
-            self.assertEqual((item["status"],item["actor"],item["suggested_actor"]),("candidate","unknown","me"))
+            self.assertEqual((item["status"],item["actor"],item["suggested_actor"]),("promised" if item["name"]=="张三" else "candidate","unknown","me"))
         item=self.read()["tasks"][0]
         self.assertEqual(item["due"],"2026-12-22")
         self.call("update_commitment",action="confirm",actor="me",task_id=item["task_id"],
@@ -105,3 +105,38 @@ class CRMTests(unittest.TestCase):
         with connect(self.db) as conn:
             conn.execute("delete from contact_enrichments where person_name='张三'")
             self.assertEqual(conn.execute("select count(*) from contact_profile_events").fetchone()[0],0)
+
+    def test_card_inheritance_scoped_to_one_batch_with_thousand_contacts(self):
+        from unittest.mock import patch
+        from wsa import friend_card, contact_directory
+        stamp = "2026-12-21T16:30:00+08:00"
+        names = [f"测试联系人{i:04d}" for i in range(1000)]
+        with connect(self.db) as c:
+            for ddl in friend_card.CARD_DDL:
+                c.execute(ddl)
+            for name in names:
+                person = c.execute("insert into people(name,created_at,updated_at) values(?,?,?)",
+                                   (name,stamp,stamp)).lastrowid
+                cid = c.execute("""insert into captures(person_id,captured_at,source,raw_text,clean_text,text_hash,created_at)
+                              values(?,?,'manual','测试','测试',?,?)""",(person,stamp,name,stamp)).lastrowid
+                c.execute("""insert into library_documents(capture_id,slot,zone,title,body,speaker,stamp,
+                              occurrence,reviewed,terms) values(?,0,'正文','','测试','','',0,0,'')""",(cid,))
+            c.execute("""insert into contact_friend_cards(card_id,dedupe_key,person_id,nickname,display_name,
+                      region,source_image_sha256,source_image_name,imported_at,updated_at)
+                      select 'fixture','fixture',id,name,name,'上海','abc','demo',?,? from people where name='张三'""",
+                      (stamp,stamp))
+            c.execute("delete from library_dirty where capture_id>3")
+        first = self.patch(notes="人工备注")
+        self.assertEqual(self.read()["fields"]["region"],"上海")
+        changes = [dict(name=n,version=crm._version(n,{},0),notes="新备注") for n in names[:29]]
+        with patch.object(contact_directory,"_prepare",wraps=contact_directory._prepare) as prepare:
+            result = self.save(first,*changes)
+            self.assertEqual(prepare.call_count,1)
+        self.assertEqual(len(result["items"]),30)
+        with connect(self.db) as c:
+            self.assertNotIn("region",crm._load(c,"张三",raw=True)[0])
+        self.save(self.patch(region="北京"))
+        self.assertEqual(self.read()["fields"]["region"],"北京")
+        self.save(self.patch(region=""))
+        self.assertEqual(self.read()["fields"]["region"],"")
+        self.assertEqual(self.read()["fields"]["notes"],"人工备注")

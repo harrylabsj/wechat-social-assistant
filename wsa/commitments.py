@@ -426,13 +426,14 @@ def _completion_hint(conn, item):
     return None
 
 
-def list_tasks(db, *, status="all", query="", page=1, as_of=None):
-    if status not in (*STATES,"all") or type(page) is not int or not 1 <= page <= 1000000:
+def list_tasks(db, *, status="all", query="", page=1, as_of=None, projections=None):
+    states = STATES if projections is None else (*STATES,"waiting","promised","scheduled")
+    if status not in (*states,"all") or type(page) is not int or not 1 <= page <= 1000000:
         raise ValueError("无效的待办状态或页码。")
     if not isinstance(query,str) or len(query)>200:
         raise ValueError("请使用不超过 200 字的关键词。")
     today = (parse_datetime(as_of).date() if as_of else date.today()).isoformat()
-    result = dict(items=[],counts=dict.fromkeys(STATES,0),overdue=0,total=0,page=page,more=False)
+    result = dict(items=[],counts=dict.fromkeys(states,0),overdue=0,total=0,page=page,more=False)
     path = Path(db).resolve()
     if not path.is_file():
         return result
@@ -458,6 +459,10 @@ def list_tasks(db, *, status="all", query="", page=1, as_of=None):
             order by case t.status when 'open' then 0 when 'candidate' then 1 else 2 end,
             t.due is null,t.due,t.id desc""",args).fetchall()
         visible_rows = [row for row in rows if row["owner"] not in hidden and row["name"] not in hidden]
+        if projections is not None:
+            visible_rows = [dict(row,**{k:v for k,v in projections[row["id"]].items()
+                            if k in ("status","stage","stored_status","status_label","next_step","decision","resolution_ref","agreement")})
+                            for row in visible_rows if row["id"] in projections]
         for row in visible_rows:
             st = row["status"]
             result["counts"][st] += 1
@@ -488,6 +493,15 @@ def validate_transition(action, state, actor, progress):
         raise ValueError("完成或取消请分别使用 complete 或 ignore。")
 
 
+def projected_transition(task, action):
+    """Permit explicit user actions on a still-current derived state."""
+    if not task or task.get("stored_status")!="candidate" or task.get("revision"):
+        return False
+    if action=="reopen":
+        return task["status"] in ("done","ignored")
+    return action in ("complete","postpone") and task["status"] in ("waiting","promised")
+
+
 def update_task(db, *, task_id, revision, action, confirmed=False, confirmation_text="",
                 actor=None, due=None, title=None, progress_status=None, progress_note=None):
     from .store import connect, now_iso
@@ -515,8 +529,13 @@ def update_task(db, *, task_id, revision, action, confirmed=False, confirmation_
         if not row or row["revision"] != revision:
             raise ValueError("记录已变化，请刷新。")
         allowed, new_state = TRANSITIONS[action]
+        derived = None
         if row["status"] not in allowed:
-            raise ValueError("当前状态不允许该操作。")
+            if row["status"]=="candidate" and action in ("complete","postpone","reopen"):
+                from .contact_directory import read_directory
+                derived = next((t for t in read_directory(db)["crm"]["tasks"] if t["task_id"]==task_id),None)
+            if not projected_transition(derived,action):
+                raise ValueError("当前状态不允许该操作。")
         if action == "confirm":
             if actor not in ("me","other"):
                 raise ValueError("请明确责任人是我还是对方。")
@@ -528,6 +547,8 @@ def update_task(db, *, task_id, revision, action, confirmed=False, confirmation_
             raise ValueError("请填写晚于原截止日的新日期。")
         new_due = row["due"] if due is None else due or None
         owner = actor if actor is not None else row["actor"]
+        if derived:
+            owner=derived["suggested_actor"]
         if action == "reopen":
             owner = "unknown"
         validate_transition(action, row["status"], owner, status_val)

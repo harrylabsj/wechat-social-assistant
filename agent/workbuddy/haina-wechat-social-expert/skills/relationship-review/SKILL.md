@@ -25,6 +25,8 @@ description: 在当前 WorkBuddy 对话中查询今日优先事项、私聊原�
 
 ## 智能待办与履约核对
 
+- 查询待办以 query_crm 的 view=tasks 或 list_commitments 返回的 status 和 status_label 为准。candidate 才是待确认，说明 decision 所需判断。promised 是我的明确承诺，waiting 是等待对方，scheduled 是已约定。对方承诺试用时写“等待试用反馈”，不要再次确认时间或催试用；有明确反馈才算完成。对方尚未接受的请求只写“等待对方回复”。展示 next_step，不代发消息。stored_status 仅供追溯，不能当成另一个待办，不能把推断说成用户确认。
+
 - “我答应过谁 / 谁答应了我 / 谁在等我回复”使用 query_crm，view=tasks，kind 分别为 my_promise、their_promise、their_request；my_request 表示我提出的请求，meeting 表示约定，group 只作群聊线索，unknown 需核实。区分 status=candidate 和 open，actor 是正式责任人，suggested_actor 只是推测。无可靠消息日期时保留原话，不按截图日期换算。只有用户明确要求时才补扫历史。
 - “哪些已经办完 / 有无改期、取消或受阻”用 query_crm 的 view=tasks、signal=any。可按 suggest_complete、suggest_reschedule、suggest_cancel、suggest_progress、suggest_blocked、suggest_recheck 筛选。给定 task_id 可读取最近 20 次状态变更。晨报先看 fulfillment_reviews，发现线索先核实，不直接催促对方。
 - 用户希望采纳线索时，先查看原始证据与后续消息。仅在 lifecycle_hint.review_action 有值时用 preview_crm_changes，items 每项只传 task_id、revision 和 hint_ref，不附带手动改值。回显联系人、事项、双方证据、责任人、旧值和拟改值。明确确认后才用 apply_crm_changes。取消以 ignore 保留记录，若需恢复使用 reopen 回到候选。证据已变应重新查询，不得自动改期、关闭、发消息。没有确定日期或责任人时先询问。完成使用 complete，禁止单独将进度设为 done 或 cancelled。

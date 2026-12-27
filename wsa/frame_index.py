@@ -9,7 +9,7 @@ import sqlite3
 
 from . import direct, store
 
-VERSION = "frames-313-shop2"
+VERSION = "frames-3141-edge"
 
 
 def _digest(value):
@@ -109,16 +109,21 @@ def candidates(conn, key, groups):
     return [f for f in frames if f[1] in owners]
 
 
-def refresh(db):
+def refresh(db, *, cancel=None):
     from . import directory_index
-    result = _refresh_frames(db)
+    try:
+        result = _refresh_frames(db, cancel)
+    except sqlite3.OperationalError:
+        if cancel is None or not cancel.is_set():
+            raise
+        return dict(indexed=0,changed=0,retry=True)
     if not result.get("retry"):
-        if directory_index.rebuild(db) is False:
+        if (cancel is not None and cancel.is_set()) or directory_index.rebuild(db, cancel=cancel) is False:
             result["retry"] = True
     return result
 
 
-def _refresh_frames(db):
+def _refresh_frames(db, cancel=None):
     """Recompute changed frames only. Never upgrade or create the source database."""
     from . import timeline
     path = Path(db).resolve()
@@ -127,6 +132,8 @@ def _refresh_frames(db):
     token = direct.ACTIVE.set(True)
     try:
         with closing(direct.connect(path.as_uri()+"?mode=ro",uri=True)) as reader:
+            if cancel is not None:
+                reader.set_progress_handler(cancel.is_set, 5000)
             version = reader.execute("pragma data_version").fetchone()[0]
             reader.execute("begin")
             if not reader.execute("select 1 from sqlite_master where name='capture_bubble_layouts'").fetchone():
@@ -166,6 +173,8 @@ def _refresh_frames(db):
             # Discard staged results if a source writer committed during the build.
             reader.commit()
             with store.connect(path) as writer:
+                if cancel is not None:
+                    writer.set_progress_handler(cancel.is_set, 5000)
                 writer.execute("begin immediate")
                 if reader.execute("pragma data_version").fetchone()[0] != version:
                     return dict(indexed=0,changed=0,retry=True)

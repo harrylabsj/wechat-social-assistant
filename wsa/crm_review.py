@@ -116,11 +116,23 @@ def _encode(db, scope: str, payload: dict) -> tuple[str, str]:
 def _contacts_and_maps(db):
     from .contact_directory import read_directory
     cards = read_directory(db)["crm"]["contacts"]
+    return _maps(cards)
+
+
+def _maps(cards):
     ref_map, name_map = {}, {}
     for c in cards:
         name_map[c["name"]] = c
         ref_map[profile_advisor.person_ref(c["name"])] = c
     return cards, ref_map, name_map
+
+
+def _profile_roster(db):
+    # Manual edits and undo need current visibility, identity and card defaults,
+    # but not the message history of every unrelated contact.
+    from .contact_directory import Catalog
+    catalog = Catalog(db, datetime.now().astimezone())
+    return _maps(catalog.listing["crm"]["contacts"]), crm._card_defaults_map(catalog.prepared[1])
 
 
 def _resolve_name(item, ref_map, name_map):
@@ -166,7 +178,7 @@ def list_suggestions(db, args):
                 more=start + PAGE_SIZE < total, page_size=PAGE_SIZE, model=model_info)
 
 
-def _latest_undo(conn, name, undo_event_id=None):
+def _latest_undo(conn, name, undo_event_id=None, *, current=None):
     if undo_event_id is not None:
         row = conn.execute("select id,before_json,after_json from contact_profile_events where person_name=? and id=?",
                            (name, undo_event_id)).fetchone()
@@ -176,7 +188,8 @@ def _latest_undo(conn, name, undo_event_id=None):
     if not row:
         raise ReviewError("STALE", "没有可撤销的档案变更记录。")
     old, after = json.loads(row["before_json"]), json.loads(row["after_json"])
-    current, _, _ = crm._load(conn, name)
+    if current is None:
+        current, _, _ = crm._load(conn, name)
     changes = {}
     for k, after_val in after.items():
         if k in (*crm.FIELDS, "tags"):
@@ -195,11 +208,16 @@ def preview(db, args):
     if not 1 <= len(raw_items) <= 30:
         raise ValueError("每次预览需 1 至 30 项变更。")
 
-    all_cards, ref_map, name_map = _contacts_and_maps(db)
+    if not all(isinstance(item, dict) for item in raw_items):
+        raise ValueError("预览项格式不正确。")
+    needs_evidence = any({"task_id","candidate_ref","suggestion_id"} & item.keys() for item in raw_items)
+    if needs_evidence:
+        all_cards, ref_map, name_map = _contacts_and_maps(db)
+        defaults = None
+    else:
+        (all_cards, ref_map, name_map), defaults = _profile_roster(db)
     scope = _scope(db)
-    cards_by_name = {c["name"]: c for c in all_cards}
-
-    task_map = {t["task_id"]: t for c in all_cards for t in c["tasks"]}
+    task_map = {t["task_id"]: t for c in all_cards for t in c.get("tasks", ())}
     reviewed_tasks = set()
     profile_keys = set()
     seen_ids = set()
@@ -207,11 +225,12 @@ def preview(db, args):
     response_items = []
 
     with closing(_ro_conn(db)) as conn:
-        full_suggestions = profile_advisor.directory_suggestions(db, conn=conn, cards=all_cards)
-        sugg_map = {s["suggestion_id"]: s for s in full_suggestions}
+        sugg_map = {}
+        if any("suggestion_id" in item for item in raw_items):
+            full_suggestions = profile_advisor.directory_suggestions(db, conn=conn, cards=all_cards)
+            sugg_map = {s["suggestion_id"]: s for s in full_suggestions}
+        profiles = {}
         for idx, raw in enumerate(raw_items):
-            if not isinstance(raw, dict):
-                raise ValueError("预览项格式不正确。")
             item_id = raw.get("item_id", f"i{idx + 1}")
             if not isinstance(item_id, str) or not 1 <= len(item_id) <= 64 or item_id in seen_ids:
                 raise ValueError("item_id 缺失、重复或格式不正确。")
@@ -244,7 +263,8 @@ def preview(db, args):
                                    (task_id,)).fetchone()
                 if not row or row["revision"] != revision:
                     raise ReviewError("STALE", "待办已变化，请重新预览。")
-                if action != "update" and row["status"] not in commitments.TRANSITIONS[action][0]:
+                derived = commitments.projected_transition(task,action)
+                if action != "update" and row["status"] not in commitments.TRANSITIONS[action][0] and not derived:
                     raise ReviewError("STALE", "当前待办状态不允许该操作。")
                 if action == "update" and row["status"] not in ("candidate", "open"):
                     raise ReviewError("STALE", "只能修改未完成的待办。")
@@ -254,6 +274,8 @@ def preview(db, args):
                 )
                 prev_prog = commitments.load_progress_map(conn).get(int(task_id), {})
                 new_actor, new_due, new_title = row["actor"], row["due"], row["title"]
+                if derived:
+                    new_actor = "unknown" if action=="reopen" else task["suggested_actor"]
                 if "actor" in raw:
                     if raw["actor"] not in ("me", "other", "unknown") or action not in ("confirm", "progress", "update"):
                         raise ValueError("责任人参数无效。")
@@ -294,8 +316,11 @@ def preview(db, args):
                                has_progress=("progress_status" in raw or "progress_note" in raw or action in ("progress", "complete", "ignore", "reopen")))
                 if hint:
                     t_entry["hint_ref"] = hint["hint_ref"]
+                if derived:
+                    t_entry["projected_status"]=task["status"]
+                    t_entry["projected_evidence"]=task.get("resolution_ref") or task["primary_message"]
                 token_items.append(t_entry)
-                before = dict(status=row["status"], actor=row["actor"], due=row["due"], title=row["title"],
+                before = dict(status=task["status"], actor=row["actor"], due=row["due"], title=row["title"],
                               progress_status=prev_prog.get("progress_status", ""),
                               progress_note=prev_prog.get("progress_note", ""))
                 after = dict(action=action,
@@ -313,7 +338,11 @@ def preview(db, args):
             name, card = _resolve_name(raw, ref_map, name_map)
             if card.get("identity_warning") or (card.get("alias_candidates") and ("candidate_ref" in raw or "suggestion_id" in raw)):
                 raise ReviewError("INVALID", "联系人姓名归属存在冲突，请先在对话中核对。")
-            _, version, _ = crm._load(conn, name)
+            if defaults is None:
+                defaults = crm._inheritance(conn)
+            if name not in profiles:
+                profiles[name] = crm._load(conn, name, defaults=defaults)
+            old_fields, version, _ = profiles[name]
             if "version" in raw and raw["version"] != version:
                 raise ReviewError("STALE", "档案版本已变化，请刷新后重新预览。")
 
@@ -326,7 +355,7 @@ def preview(db, args):
                 if not candidate:
                     raise ReviewError("STALE", "建档证据已变化，请重新查看。")
                 field = candidate["field"]
-                before = crm._load(conn, name)[0].get(field, "")
+                before = old_fields.get(field, "")
                 after = candidate["value"]
                 patch = {field: after}
                 crm._patch({}, patch)
@@ -357,11 +386,11 @@ def preview(db, args):
                 if "undo_event_id" in raw or raw.get("undo_latest") is True:
                     if set(raw) - {"item_id", "person_ref", "name", "version", "undo_event_id", "undo_latest"}:
                         raise ValueError("撤销预览项包含不支持的字段。")
-                    patch, ev_id = _latest_undo(conn, name, raw.get("undo_event_id"))
+                    patch, ev_id = _latest_undo(conn, name, raw.get("undo_event_id"), current=old_fields)
                     if not patch:
                         raise ReviewError("STALE", "没有可安全撤销的差异。")
                     field = "profile"
-                    before = {k: crm._load(conn, name)[0].get(k, "") for k in patch}
+                    before = {k: old_fields.get(k, "") for k in patch}
                     after = dict(patch)
                     reason = "undo_preview"
                     s_evv = f"undo:{ev_id}"
@@ -369,7 +398,6 @@ def preview(db, args):
                     if set(raw) - {"item_id", "person_ref", "name", "version", "changes"} or not isinstance(raw["changes"], dict):
                         raise ValueError("档案变更字段不正确。")
                     try:
-                        old_fields = crm._load(conn, name)[0]
                         computed = crm._patch(old_fields, raw["changes"])
                     except ValueError as exc:
                         raise ValueError(str(exc)) from exc
@@ -412,10 +440,10 @@ def _allowed_capture_ids(db):
     with closing(direct.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("pragma query_only=on")
-        return {r["cid"] for r in _eligible(conn, Path(db).resolve())}
+        return {r["cid"] for r in _eligible(conn, Path(db).resolve(), slim=True)}
 
 
-def _apply_task(conn, entry):
+def _apply_task(conn, entry, live):
     row = conn.execute("select * from commitments where id=?", (entry["task_id"],)).fetchone()
     if not row or row["revision"] != entry["revision"]:
         raise ReviewError("STALE", "待办已被修改，本次未写入。")
@@ -426,7 +454,7 @@ def _apply_task(conn, entry):
         new_state = row["status"]
     else:
         allowed_states = commitments.TRANSITIONS[action][0]
-        if row["status"] not in allowed_states:
+        if row["status"] not in allowed_states and not commitments.projected_transition(live,action):
             raise ReviewError("STALE", "待办状态已变化，本次未写入。")
         new_state = commitments.TRANSITIONS[action][1]
     new_actor = entry["actor"] or row["actor"]
@@ -472,9 +500,9 @@ def apply(db, args):
         raise ReviewError("INVALID", "所选变更项不在本次预览中。")
 
     digest = hashlib.sha256(json.dumps([preview_ref, sorted(selected)], ensure_ascii=False).encode()).hexdigest()
-    allowed_captures = _allowed_capture_ids(db)
-    cards, ref_map, _ = _contacts_and_maps(db)
-    name_to_card = {c["name"]: c for c in cards}
+    has_tasks = any(all_items[s]["kind"] == "task" for s in selected)
+    needs_evidence = has_tasks or any(
+        (all_items[s].get("evidence_version") or "").startswith("profile:") for s in selected)
 
     with connect(db) as conn:
         conn.execute("begin immediate")
@@ -491,10 +519,14 @@ def apply(db, args):
                 return dict(out, duplicate=True)
 
             # Re-read evidence under the write lock, including card changes since preview.
-            if any((all_items[sid].get("evidence_version") or "").startswith("profile:") for sid in selected):
-                name_to_card = {c["name"]: c for c in _contacts_and_maps(db)[0]}
-            if any(all_items[sid]["kind"]=="task" for sid in selected):
-                live_tasks = {t["task_id"]: t for c in _contacts_and_maps(db)[0] for t in c["tasks"]}
+            if needs_evidence:
+                cards, _, name_to_card = _contacts_and_maps(db)
+                defaults = crm._inheritance(conn) if any(all_items[s]["kind"] != "task" for s in selected) else {}
+                if has_tasks:
+                    allowed_captures = _allowed_capture_ids(db)
+                    live_tasks = {t["task_id"]: t for c in cards for t in c["tasks"]}
+            else:
+                (_, _, name_to_card), defaults = _profile_roster(db)
             # Preflight every selected item before writing anything.
             for sid in selected:
                 it = all_items[sid]
@@ -502,6 +534,9 @@ def apply(db, args):
                     live = live_tasks.get(it["task_id"])
                     if not live:
                         raise ReviewError("NOT_VISIBLE", "待办已不可见，未写入。")
+                    if it.get("projected_status") and (live["status"]!=it["projected_status"] or
+                            (live.get("resolution_ref") or live.get("primary_message"))!=it["projected_evidence"]):
+                        raise ReviewError("STALE", "承诺或后续回复已变化，请重新核对。")
                     if it.get("hint_ref") and it["hint_ref"] != (live.get("lifecycle_hint") or {}).get("hint_ref"):
                         raise ReviewError("STALE", "履约线索已变化，请重新核对。")
                     row = conn.execute("select revision,status from commitments where id=?",
@@ -522,7 +557,7 @@ def apply(db, args):
                             "profile:" + c["candidate_ref"] == ev and it["patch"] == {c["field"]: c["value"]}
                             for c in name_to_card[it["name"]]["profile_candidates"]):
                         raise ReviewError("STALE", "建档证据已变化，本次未写入。")
-                    _, live_version, _ = crm._load(conn, it["name"])
+                    _, live_version, _ = crm._load(conn, it["name"], defaults=defaults)
                     if live_version != it["version"]:
                         raise ReviewError("STALE", "档案版本已变化，本次未写入。")
 
@@ -532,7 +567,7 @@ def apply(db, args):
             for sid in selected:
                 it = all_items[sid]
                 if it["kind"] == "task":
-                    tid, state, rev = _apply_task(conn, it)
+                    tid, state, rev = _apply_task(conn, it, live_tasks[it["task_id"]])
                     touched_names.extend(
                         r[0] for r in conn.execute("""select p.name from commitment_sources s
                             join captures c on c.id=s.capture_id join people p on p.id=c.person_id
@@ -543,12 +578,12 @@ def apply(db, args):
 
                 name = it["name"]
                 if it["patch"]:
-                    res = crm.apply_profile_patch(conn, name, it["patch"])
+                    res = crm.apply_profile_patch(conn, name, it["patch"], defaults=defaults)
                     new_version = res["version"]
                     if res["changed"]:
                         written += 1
                 else:
-                    new_version = crm._load(conn, name)[1]
+                    new_version = crm._load(conn, name, defaults=defaults)[1]
                 touched_names.append(name)
                 owner_row = conn.execute("select id from people where name=?", (name,)).fetchone()
                 owner_id = int(owner_row[0]) if owner_row else None

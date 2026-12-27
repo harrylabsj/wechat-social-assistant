@@ -236,7 +236,7 @@ def header(rows):
     return resolve_header(rows)[0]
 
 
-def visible(conn):
+def visible(conn, *, delta=False):
     """Read only names and top-bar observations to classify legacy rows."""
     excluded = set()
     if conn.execute("select count(*) from main.sqlite_master where type='table' and name in "
@@ -249,13 +249,15 @@ def visible(conn):
                 where kind='group_exclude' group by capture_id
             )
         """)}
+    only = " and capture_id in (select cid from directory_delta)" if delta else ""
     titles = {}
     for cid, text, conf, x, y, w, h, origin in conn.execute("""
             select capture_id,text,confidence,bbox_x,bbox_y,bbox_width,bbox_height,source
-            from main.ocr_observations where (bbox_y>=.94 or source='vision-right-validated') and bbox_x is not null"""):
+            from main.ocr_observations where (bbox_y>=.94 or source='vision-right-validated') and bbox_x is not null""" + only):
         titles.setdefault(cid, []).append(OCRObservation(text,conf,x,y,w,h,origin))
+    subset = " where c.id in (select cid from directory_delta)" if delta else ""
     for cid, owner, name, source in conn.execute("""
-            select c.id,p.id,p.name,c.source from main.captures c join main.people p on p.id=c.person_id"""):
+            select c.id,p.id,p.name,c.source from main.captures c join main.people p on p.id=c.person_id""" + subset):
         if cid in excluded or source.startswith("pending:"):
             continue
         if group_header([r for r in titles.get(cid, []) if r.source != "vision-right-body"]) or (name not in UNASSIGNED and not acceptable(name)):
@@ -284,6 +286,8 @@ def connect(*args, **kwargs):
         from . import directory_index
         if directory_index.valid(conn):
             conn.execute("insert into allowed select cid,owner,title from main.directory_scope")
+            if conn.execute("select 1 from directory_delta").fetchone():
+                conn.executemany("insert into allowed values(?,?,?)", visible(conn, delta=True))
         else:
             conn.executemany("insert into allowed values(?,?,?)", visible(conn))
         # Freeze a positive list. Do not let older sidebar labels, corrected private

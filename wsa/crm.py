@@ -136,7 +136,12 @@ def safe_origin(value):
         _safe(value) and len(value)<=40 and not re.search(r"群|手机号|电话号码|微信号", value))
 
 
-def _inherited(conn, name):
+def _card_defaults_map(metadata):
+    return {n: f["_inherited"] for n, f in metadata.items() if f.get("_inherited")}
+
+
+def _inheritance(conn):
+    """Snapshot only card defaults. Never cache mutable profile fields across requests."""
     # Resolve against the same eligible private conversations as the dashboard.
     if not conn.execute("select 1 from sqlite_master where name='contact_friend_cards'").fetchone() or not conn.execute(
             "select 1 from contact_friend_cards limit 1").fetchone():
@@ -145,7 +150,7 @@ def _inherited(conn, name):
     path = Path(conn.execute("pragma database_list").fetchone()[2])
     def read(reader):
         metadata = _prepare(reader, path, slim=True)[1]
-        return metadata.get(name, {}).get("_inherited", {})
+        return _card_defaults_map(metadata)
     if conn.execute("select 1 from sqlite_temp_master where name='allowed'").fetchone() and conn.row_factory is sqlite3.Row:
         return read(conn)
     token = direct.ACTIVE.set(True)
@@ -158,13 +163,13 @@ def _inherited(conn, name):
         direct.ACTIVE.reset(token)
 
 
-def _load(conn,name,*,raw=False):
+def _load(conn,name,*,raw=False,defaults=None):
     row=conn.execute("select fields_json from contact_enrichments where person_name=?",(name,)).fetchone()
     fields=json.loads(row[0]) if row else {}
     if not isinstance(fields,dict):
         raise ValueError("原有档案异常，未更改。")
     if not raw:
-        inherited = _inherited(conn, name)
+        inherited = (_inheritance(conn) if defaults is None else defaults).get(name, {})
         if inherited:
             # A write transaction can already contain edits newer than the scoped reader.
             from .profile_advisor import cleared_fields
@@ -177,10 +182,12 @@ def _load(conn,name,*,raw=False):
     return fields, _version(name,fields,events[0][0] if events else 0), events
 
 
-def apply_profile_patch(conn, name, patch):
+def apply_profile_patch(conn, name, patch, *, defaults=None):
     """Shared-connection profile write. Caller owns transaction and version check."""
     patch = {k: v for k, v in patch.items() if k not in ("name", "version")}
-    old, _, _ = _load(conn, name)
+    if defaults is None:
+        defaults = _inheritance(conn)
+    old, _, _ = _load(conn, name, defaults=defaults)
     new = _patch(old, patch)
     changed = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
     if changed:
@@ -202,7 +209,7 @@ def apply_profile_patch(conn, name, patch):
             from .store import ensure_people_wechat_id_column
             ensure_people_wechat_id_column(conn)
             conn.execute("update people set wechat_id=? where name=?", (new.get("wechat_id") or None, name))
-    _, version, _ = _load(conn, name)
+    _, version, _ = _load(conn, name, defaults=defaults)
     return dict(version=version, changed=changed)
 
 
@@ -225,7 +232,8 @@ def update(db, data):
             with closing(direct.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
                 reader.row_factory=conn.row_factory
                 reader.execute("pragma query_only=on")
-                allowed={r["display_name"] for r in _eligible(reader,db)}
+                allowed={r["display_name"] for r in _eligible(reader,db,slim=True)}
+                defaults = _inheritance(reader)
         finally:
             direct.ACTIVE.reset(active_token)
         if not conn.execute("select 1 from sqlite_master where name='contact_profile_events'").fetchone():
@@ -240,10 +248,10 @@ def update(db, data):
             if name not in allowed or name in seen:
                 raise ValueError("联系人不在有效私聊名单中或重复出现。")
             seen.add(name)
-            _,version,_=_load(conn,name)
+            _,version,_=_load(conn,name,defaults=defaults)
             if patch.pop("version",None)!=version:
                 raise ValueError("档案已有变化，请重新核对。")
-            saved = apply_profile_patch(conn, name, patch)
+            saved = apply_profile_patch(conn, name, patch, defaults=defaults)
             results.append(dict(name=name,changed=saved["changed"],version=saved["version"]))
     return dict(items=results)
 
@@ -427,7 +435,7 @@ def query(db,data):
         raise ValueError("请核对待办编号。")
     if any(not isinstance(v,str) for k,v in data.items() if k not in ("page","incomplete","joint","task_id")):
         raise ValueError("筛选值须为文字。")
-    if data.get("actor","all") not in ("me","other","unknown","all") or data.get("status","all") not in ("candidate","open","scheduled","done","ignored","today","overdue","all"):
+    if data.get("actor","all") not in ("me","other","unknown","all") or data.get("status","all") not in ("candidate","open","scheduled","promised","waiting","done","ignored","today","overdue","all"):
         raise ValueError("待办筛选值无效。")
     assignee = data.get("assignee", "all")
     if assignee not in ("me", "other", "unknown", "all") or ("joint" in data and type(data["joint"]) is not bool):
@@ -617,7 +625,8 @@ def task_view(conn, groups, messages, today):
             else:
                 t.pop("agreement")
     fulfillment.disambiguate(result)
-    order = ["overdue", "today", "open", "scheduled", "candidate", "done", "ignored"]
+    fulfillment.evaluate(result,ordered_name_events)
+    order = ["overdue", "today", "open", "promised", "waiting", "scheduled", "candidate", "done", "ignored"]
     result.sort(key=lambda t: (order.index(t["stage"]), t["due"] or "9999-12-31", -t["task_id"]))
     return result
 

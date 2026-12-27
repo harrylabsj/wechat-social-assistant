@@ -92,3 +92,14 @@ class DeltaTests(unittest.TestCase):
             self.assertFalse(profile_delta.compatible(item,dict(state=dict(item["state"],**override))))
         self.assertTrue(profile_delta.compatible(item,version))
         self.assertEqual(ai_review.initialize(self.db)["initialized"],0)
+
+    def test_plan_digest_survives_phone_like_run_without_leaking_text(self):
+        from wsa.privacy import redact_payload
+        phone = '13800000000'
+        digest = ('a'+phone).ljust(64,'b')
+        for ref in ('p_'+digest[:16],'fc_'+digest[:24]):
+            row = redact_payload(dict(ref=ref,snapshot=digest,summary=digest))
+            self.assertEqual((row['ref'],row['snapshot']),(ref,digest))
+            self.assertNotIn(phone,row['summary'])
+        self.assertEqual(redact_payload(dict(ref=phone,snapshot=phone)),
+                         dict(ref='[PHONE]',snapshot='[PHONE]'))

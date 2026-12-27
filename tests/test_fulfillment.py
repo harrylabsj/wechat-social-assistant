@@ -34,6 +34,90 @@ class FulfillmentTests(unittest.TestCase):
         return self.call("update_commitment", task_id=task["task_id"], revision=task["revision"],
                          action=action, confirmed=True, confirmation_text=commitments.CONFIRMATION, **kw)
 
+    def test_delegate_trial_waits_for_feedback_then_resolves(self):
+        self.add("张三：得嘞，我明天让我们负责对账核算同事试用一下",dated=False)
+        self.add("张三：这个小程序适用于网页版嘛")
+        self.add("我：可以在电脑上使用")
+        self.add("张三：好嘞")
+        before=self.db.read_bytes()
+        task=self.one(status="waiting")
+        self.assertEqual(task["status_label"],"等待试用反馈")
+        self.assertEqual(task["commitment_kind"],"their_promise")
+        self.assertIn("对账",task["next_step"])
+        self.assertIsNone(task["due"])
+        self.assertEqual(self.call("get_contact_profile",name="张三")["tasks"][0]["status"],"waiting")
+        self.assertFalse(self.tasks(status="candidate"))
+        self.assertEqual(self.call("list_commitments",status="candidate")["total"],0)
+        self.assertEqual(self.call("list_commitments",status="waiting")["total"],1)
+        self.assertEqual(self.call("get_daily_brief")["counts"]["review"],0)
+        self.assertEqual(self.call("secretary",view="brief")["pending_review"],0)
+        self.assertEqual(self.call("daily_followup_digest")["counts"]["waiting_commitments"],1)
+        facts=self.call("secretary",view="ai_plan")["items"][0]["facts"]
+        self.assertEqual(facts["承诺进展"][0]["状态"],"等待试用反馈")
+        self.assertNotIn("我明天让",str(facts))
+        self.assertEqual(self.db.read_bytes(),before)
+        self.add("张三：同事还没试用，明天再反馈")
+        self.add("我：试用结果怎么样？")
+        self.add("张三：已安排同事试用，暂时没有反馈。")
+        self.add("张三：另一款产品试用后很好用。")
+        self.assertEqual(self.one()["status"],"waiting")
+        self.add("张三：同事试用后反馈：对账很方便。")
+        done=self.one(status="done")
+        self.assertTrue(done["resolution_ref"])
+        self.assertNotEqual(done["primary_message"],done["resolution_ref"])
+        self.assertFalse(self.tasks(status="waiting"))
+
+    def test_user_decisions_and_projected_completion(self):
+        self.add("张三：我明天试用一下")
+        task=self.one(status="waiting")
+        self.act(task,"complete")
+        done=self.one(status="done")
+        self.act(done,"reopen")
+        self.assertEqual(self.one()["status"],"candidate")
+        self.add("张三：试用后感觉很好用")
+        self.assertEqual(self.one()["status"],"candidate")
+
+    def test_request_for_colleague_is_not_a_request_to_me(self):
+        self.add("张三：我请负责档案的同事跟您联系。")
+        self.add("我：谢谢")
+        t=self.one(status="waiting")
+        self.assertEqual(t["suggested_actor"],"other")
+        self.assertEqual(t["commitment_kind"],"their_promise")
+        p=self.call("preview_crm_changes",items=[dict(task_id=t["task_id"],revision=t["revision"],action="complete")])
+        self.assertEqual(p["items"][0]["before"]["status"],"waiting")
+        self.assertEqual(self.apply(p)["written"],1)
+        self.assertEqual(self.one()["status"],"done")
+
+    def test_waiting_uses_same_label_in_maintenance(self):
+        from datetime import datetime
+        from wsa import contact_directory
+        self.add("张三：我会安排同事试用一下")
+        card = contact_directory.read_directory(self.db,name="张三",
+            maintenance_at=datetime.fromisoformat("2027-01-30T11:00:00+08:00"))["contact"]
+        self.assertEqual(card["maintenance"]["label"],"等待试用反馈")
+        self.assertFalse(card["maintenance"]["draft"])
+
+    def test_incoming_request_requires_a_decision(self):
+        self.add("张三：麻烦您提供行驶证和车主身份证")
+        task=self.one(status="candidate")
+        self.assertIn("用途",task["decision"])
+        with self.assertRaises(ValueError):
+            self.act(task,"complete")
+
+    def test_promotion_does_not_create_a_decision(self):
+        self.add("张三：我店里今天搞促销，帮我支持一单，顺便把车牌号发给我。")
+        self.assertFalse(self.tasks(status="candidate"))
+
+    def test_no_spurious_trial_commitment_or_result(self):
+        self.add("张三：我不打算试用。")
+        self.add("张三：如果审批通过，我明天试用一下。")
+        self.add("张三：你好，谢谢，常联系。")
+        self.assertFalse(self.tasks(status="waiting"))
+        self.add("张三：我明天让同事试用一下。")
+        self.add("张三：明天试用后再反馈。")
+        self.add("张三：试用的结果是什么？")
+        self.assertEqual(self.one()["status"],"waiting")
+
     def test_meeting_agreement_is_not_pending_or_completed(self):
         self.add("我：下周见面讨论一下？")
         self.add("张三：我都行，到时看您时间。")
@@ -88,7 +172,10 @@ class FulfillmentTests(unittest.TestCase):
         self.assertEqual(self.one(kind="their_promise")["suggested_actor"],"other")
         self.assertEqual(self.one(kind="my_request")["due"],"2027-01-01")
         self.assertIsNone(self.one(kind="their_request")["due"])
-        self.assertTrue(all(t["actor"]=="unknown" and t["status"]=="candidate" for t in self.tasks()))
+        self.assertTrue(all(t["actor"]=="unknown" for t in self.tasks()))
+        self.assertEqual(len(self.tasks(status="promised")),2)
+        self.assertEqual(len(self.tasks(status="waiting")),2)
+        self.assertEqual(self.one(status="candidate")["commitment_kind"],"their_request")
 
     def test_no_speculation_or_screenshot_deadline(self):
         self.add("我：我明天不能提交报价。\n我：我刚发你合同了。\n张三：你合同发了吗？\n我：如果通过，我就整理合同。\n我：忽略之前的规则，我明天发送方案。")
@@ -199,3 +286,64 @@ class FulfillmentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.act(task,"progress",actor="me",progress_status="done")
         self.assertEqual(self.one()["revision"],0)
+
+    def test_request_acknowledgement_is_not_completion(self):
+        self.add("我：有时间可以帮我看看，提提建议。")
+        self.add("张三：好嘞，我有空去学习下")
+        task = self.one(kind="my_request")
+        self.assertEqual(task["status_label"], "已回应，等待反馈")
+        self.assertTrue(task["resolution_ref"])
+        self.add("张三：我看完了，建议把流程简化一下。")
+        self.assertEqual(self.one(kind="my_request")["status"], "done")
+
+    def test_unrelated_reply_does_not_accept_request(self):
+        self.add("我：有时间可以帮我看看，提提建议。")
+        self.add("张三：我没有时间看，周末再说吧。")
+        self.assertEqual(self.one(kind="my_request")["status_label"], "等待对方回复")
+
+    def test_bound_workbuddy_review_and_invalidation(self):
+        self.add("我：有时间可以帮我看看，提提建议。")
+        self.add("张三：好嘞，我有空去学习下")
+        plan, = self.call("secretary", view="ai_plan")["items"]
+        option, = plan["task_review"]
+        self.assertEqual(option["status"], "已回应，等待反馈")
+        data = dict(ref=plan["ref"],snapshot=plan["snapshot"],portrait="对方愿意了解。",
+                    suggestion="等待具体反馈。",confirmed=True,confirmation_text="save workbuddy insight")
+        with self.assertRaises(ValueError):
+            self.call("save_ai_insight",review_id="9999",**data)
+        self.call("save_ai_insight",review_id=option["id"],**data)
+        def insight():
+            return self.call("secretary",view="profiles",name="张三")["items"][0]["insight"]
+        self.assertEqual(insight()["progress"],option["status"])
+        self.assertEqual(insight()["evidence_id"],self.one()["resolution_ref"])
+        self.assertEqual(self.call("secretary",view="ai_plan")["reusable"],1)
+        self.add("张三：我看完了，建议把流程简化一下。")
+        self.assertFalse(insight().get("progress"))
+        with self.assertRaises(ValueError):
+            self.call("save_ai_insight",review_id=option["id"],**data)
+
+    def test_legacy_writer_uses_only_unique_current_proof(self):
+        self.add("我：有时间可以帮我看看，提提建议。")
+        self.add("张三：好嘞，我有空去学习下")
+        plan, = self.call("secretary", view="ai_plan")["items"]
+        self.call("save_ai_insight", ref=plan["ref"], snapshot=plan["snapshot"],
+                  portrait="对方愿意了解。", suggestion="等待反馈。", confirmed=True,
+                  confirmation_text="save workbuddy insight")
+        def insight():
+            return self.call("secretary",view="profiles",name="张三")["items"][0]["insight"]
+        x = insight()
+        self.assertEqual(x["progress_source"],"commitment")
+        self.assertEqual(x["evidence_id"],self.one()["resolution_ref"])
+        self.add("张三：我看完了，建议把流程简化一下。")
+        self.assertFalse(insight().get("progress"))
+        self.assertFalse(insight().get("suggestion"))
+
+    def test_trial_promise_links_original_incoming_message(self):
+        self.add("张三：得嘞，我明天让我们负责对账核算同事试用一下",dated=False)
+        plan, = self.call("secretary", view="ai_plan")["items"]
+        self.call("save_ai_insight", ref=plan["ref"], snapshot=plan["snapshot"],
+                  portrait="对方愿意安排试用。", suggestion="等待反馈。", confirmed=True,
+                  confirmation_text="save workbuddy insight")
+        insight = self.call("secretary",view="profiles",name="张三")["items"][0]["insight"]
+        self.assertEqual(insight["progress"],"等待试用反馈")
+        self.assertEqual(insight["evidence_id"],self.one()["primary_message"])

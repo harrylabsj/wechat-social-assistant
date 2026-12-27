@@ -138,3 +138,15 @@ class StoredLayoutTests(unittest.TestCase):
         with closing(sqlite3.connect(copied)) as conn:
             self.assertEqual(conn.execute("select capture_id from capture_bubble_layouts").fetchone()[0],
                              result.capture_id)
+
+    def test_empty_geometry_is_cacheable_but_decode_error_is_not(self):
+        from wsa import frame_index
+        with patch.object(bubble_pixels,"_bmp_planes",return_value=None), \
+             patch.object(bubble_pixels,"_png_planes",return_value=None):
+            self.assertIsNone(bubble_pixels.detect_bubble_boxes(self.frame,transient=True))
+        with patch.object(bubble_pixels,"_bmp_planes",return_value=(1000,1000,self.planes)), \
+             patch.object(bubble_pixels,"_detect_from_planes",return_value=[]):
+            self.capture(self.frame)
+        self.assertTrue(frame_index.refresh(self.db)["complete"])
+        with patch.object(timeline,"bubbles",side_effect=AssertionError):
+            self.assertEqual(frame_index.refresh(self.db)["changed"],0)

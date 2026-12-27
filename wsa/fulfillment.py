@@ -206,3 +206,183 @@ def review_change(task, hint_ref):
     if change["action"] == "progress":
         change["progress_status"] = "blocked" if hint["action"]=="suggest_blocked" else "in_progress"
     return change
+
+
+# Projections are recalculated from surviving private evidence. Never manufacture
+# a user confirmation or rewrite a manual decision.
+_TRIAL = re.compile(r"试用|试一下|试一试|试试看|体验一下|试跑")
+_TRIAL_RESULT = re.compile(r"(?:试用|试过|试了|体验|试跑|实测|测试过).{0,19}(?:反馈[：:]|结果[：:]|好用|不好用|报错|有问题|没问题|不行|可用|成功|失败|建议|不方便|感觉|希望|不错|太慢|卡顿|能用|无法|不支持|效果|很方便|很快|节省|省时|满意|挺好)|(?:同事|团队).{0,6}反馈.{0,16}(?:好用|不行|报错|问题|建议|效果|希望|不支持)")
+_FUTURE = re.compile(r"明天|后天|下周|稍后|准备|打算|计划|等.+再|会反馈|再反馈|有反馈再|还没|尚未|没试|未试|没用过|是否|如果|假如|看看|想试用|希望试用|期待|[?？]")
+_SENSITIVE = re.compile(r"身份证|行驶证|行驶本|车牌|护照|银行卡|验证码|密码|转账|付款|收款|支付|汇款")
+_AD = re.compile(r"旗舰店|促销|特价|限时|支持一单|活动价|还剩.{0,3}单|最后.{0,3}单|销售比赛")
+_SMALLTALK = re.compile(r"^(?:有空|改天|回头|下次|以后)?(?:常联系|保持联系|再联系|多联系|再聊|聊聊|再聚|聚聚|请多关照|多多关照|谢谢|好的|辛苦了|好嘞)[呀啊哈吧啦了哦!！。]*$")
+
+
+def _later(events, origin):
+    start = origin.get("message_at")
+    for e in events:
+        if (e.get("group_name") or e.get("kind")!="text" or not e.get("extractable",True)
+                or e.get("direction") not in ("incoming","outgoing")
+                or extract.INJECTION.search(e["summary"]) or extract.THIRD_PARTY.search(e["summary"])
+                or extract.QUOTE_ONLY.fullmatch(e["summary"])):
+            continue
+        if start and e.get("message_at") and parse_datetime(e["message_at"])<parse_datetime(start):
+            continue
+        yield e
+
+
+def _project(task,status,label,*,reason="",proof=None):
+    task.update(status=status,stage=status,status_label=label,stored_status="candidate")
+    if reason:
+        task["next_step"]=reason
+    if proof:
+        task["resolution_ref"]=proof["evidence_id"]
+
+
+_FEEDBACK_REQUEST = re.compile(r"看看|提提建议|给.{0,4}建议|体验|试用|试试|反馈|了解一下")
+_REQUEST_ACCEPT = re.compile(r"^(?:好[嘞的啊呀哒]?|行|可以|没问题|收到)?[，,。！! ]*(?:我|我们)?(?:有空|有时间|回头|稍后|抽空|晚点|明天|这两天|等会儿?)?(?:会|就|再|先)?(?:去|来|帮你)?(?:学习|了解|研究|看看|看一下|体验|试试|试用|试一下)(?:一下|下|这个|这个产品|一会儿)?[。！!，,~～ ]*$")
+_FEEDBACK = re.compile(r"(?:用过了|试过了|试用了|体验了|看完了|已经看了).{0,24}(?:建议|感觉|觉得|不错|好用|不好用|卡顿|太慢|麻烦|不方便|有问题|可以改)")
+
+
+def request_reply(task, events):
+    """Only link direct answers in the same turn. Acknowledgement is not delivery."""
+    if not _FEEDBACK_REQUEST.search(task["title"]):
+        return None
+    for event in events[:4]:
+        body = event["summary"].strip()
+        if (event["direction"] != "incoming" or event.get("group_name")
+                or event.get("kind") != "text" or not event.get("extractable", True)
+                or extract.INJECTION.search(body) or extract.THIRD_PARTY.search(body)
+                or extract.QUOTE_ONLY.fullmatch(body) or _UNCERTAIN.search(body)
+                or re.search(r"不想|不去|不看|不试|不方便试|没空|还没|别的产品|其他产品|另外|取消|不用了|算了|没时间", body)):
+            return None
+        if _FEEDBACK.search(body) and not _FUTURE.search(body):
+            return event, "已反馈"
+        if _REQUEST_ACCEPT.search(body):
+            return event, "等待试用反馈" if re.search(r"试用|体验|试试|试一下",body) else "已回应，等待反馈"
+        if not re.fullmatch(r"(?:好的?|好嘞|收到|行|嗯嗯)[！!。]*",body):
+            return None
+    return None
+
+
+def evaluate(tasks,events_by_name):
+    resolutions = {}
+    def resolve(task,event,label):
+        resolutions.setdefault((task["name"],event["evidence_id"]),[]).append((task,event,label))
+    for t in tasks:
+        if t["status"]!="candidate":
+            continue
+        if t["revision"]:
+            t["decision"]="这项任务曾手动调整，请决定是否继续跟进。"
+            continue
+        if t.get("group_name") or t.get("historical_review") or t["joint"] or t.get("review_warning"):
+            t["decision"]="请核对约定是否仍有效及具体分工。" if t["joint"] else "请核对这项任务是否与你有关。"
+            continue
+        events=events_by_name[t["name"]]
+        pos=next((i for i,e in enumerate(events) if e["evidence_id"]==t["primary_message"]),None)
+        if pos is None or t["direction"]=="unknown":
+            t["decision"]="请核对原话和责任人。"
+            continue
+        e=events[pos]
+        text=e["summary"]
+        title=t["title"].strip()
+        if (e.get("group_name") or e.get("kind")!="text" or not e.get("extractable",True)
+                or extract.INJECTION.search(text) or extract.QUOTE_ONLY.fullmatch(text)
+                or extract.THIRD_PARTY.search(text) or _SMALLTALK.fullmatch(title)
+                or (_AD.search(text) and (extract.NOISE_REQUEST.search(text) or _SENSITIVE.search(text)))):
+            _project(t,"ignored","已过滤")
+            continue
+        if (e["direction"]!=t["direction"] or re.sub(r"\s","",title) not in re.sub(r"\s","",text)):
+            t["decision"]="请核对原话是否对应这项任务。"
+            continue
+        hint=t.get("lifecycle_hint")
+        if hint and hint["action"]=="suggest_complete" and hint["direction"]=="incoming" and t["commitment_kind"]=="my_promise" and _RECEIVED.search(hint["excerpt"]):
+            _project(t,"done","已完成",reason="对方已明确确认收到。",proof={"evidence_id":hint["evidence_ref"]})
+            continue
+        if hint:
+            t["decision"]="请判断是否按后续消息更新这项待办。"
+            continue
+        kind=t["commitment_kind"]
+        later=list(_later(events[pos+1:],e))
+        if kind=="their_request":
+            t["decision"]=("是否同意提供所需信息？请先核实用途和接收方。" if _SENSITIVE.search(title)
+                           else "是否接受对方的请求，列入我的待办？")
+            if "发票" in title and re.search("抬头|邮箱",title):
+                supplied=False
+                for follow in later[:5]:
+                    body=follow["summary"]
+                    if follow["direction"]=="outgoing" and re.search(r"\[EMAIL\]|抬头|个人|公司名称",body):
+                        supplied=True
+                    if (supplied and follow["direction"]=="incoming" and "发票" in body
+                            and _SENT.search(body) and not _UNCERTAIN.search(body) and not _RECHECK.search(body)):
+                        resolve(t,follow,"发票信息已提供，对方已发出发票。")
+                        break
+            elif re.search(r"介绍|资料",title) and re.search(r"同事|转发|转给",title):
+                forwarded=next((x for x in later[:3] if x["direction"]=="outgoing" and
+                                re.search(r"转过去|转发|转给",x["summary"]) and
+                                re.search(r"官网|\[URL\]|链接",x["summary"])),None)
+                if forwarded:
+                    t.pop("decision")
+                    t.update(followup_actor="other",suggested_actor="other")
+                    _project(t,"waiting","等待转发反馈",reason="已提供链接并请对方转发，等对方反馈。",proof=forwarded)
+            continue
+        if kind=="my_request":
+            reply = request_reply(t, events[pos+1:]) if later else None
+            if reply and reply[0] in later:
+                proof, label = reply
+                # Never let a past acknowledgement obscure a later result.
+                tail = events[events.index(proof, pos+1)+1:]
+                for follow in tail[:4]:
+                    if follow not in later or follow["direction"] != "incoming":
+                        break
+                    outcome = request_reply(t, [follow])
+                    if outcome and outcome[1] == "已反馈":
+                        proof, label = outcome
+                        break
+                    if not outcome:
+                        break
+                if label == "已反馈":
+                    resolve(t,proof,"对方已给出体验或阅读反馈。")
+                else:
+                    reason = ("对方愿意试用，等待实际反馈。" if label == "等待试用反馈"
+                              else "对方已表示愿意了解，暂未看到具体反馈。")
+                    _project(t,"waiting",label,reason=reason,proof=proof)
+            else:
+                _project(t,"waiting","等待对方回复",reason="你已提出请求，尚未核实对方是否接受。")
+            continue
+        if kind not in ("my_promise","their_promise") or any(p.search(title) for p in
+                (extract.CONDITION,extract.NEGATION,extract.OFFER_CAPABILITY,_UNCERTAIN)):
+            t["decision"]="是否需要跟进，具体由谁负责？"
+            continue
+        if kind=="my_promise":
+            _project(t,"promised","我的待办")
+        elif _TRIAL.search(title):
+            step=("对方已答应安排同事试用。可了解对账耗时、核算准确性和改进意见。"
+                  if re.search("对账|核算",title) and "同事" in title else
+                  "对方已答应试用。可了解实际体验和需要改进的地方。")
+            _project(t,"waiting","等待试用反馈",reason=step)
+            for follow in later:
+                body=follow["summary"]
+                if follow["direction"]!="incoming":
+                    continue
+                if _TRIAL.search(body) and re.search(r"取消|不试了|暂不试用|不再试用",body):
+                    t.update(status="candidate",stage="candidate",decision="对方可能已取消试用，是否停止跟进？")
+                    for k in ("status_label","next_step","stored_status"):
+                        t.pop(k,None)
+                    break
+                if (_TRIAL_RESULT.search(body) and not _FUTURE.search(body)
+                        and not re.search(r"另一款|其他产品|别家|还没反馈|未反馈|没有反馈|未给出|没有结果|等反馈",body)):
+                    resolve(t,follow,"对方已反馈试用结果。")
+                    break
+        else:
+            _project(t,"waiting","等待对方")
+    for matches in resolutions.values():
+        if len(matches)==1:
+            t,event,label=matches[0]
+            t.pop("decision",None)
+            _project(t,"done","已完成",reason=label,proof=event)
+        else:
+            for t,_,_ in matches:
+                t.update(status="candidate",stage="candidate",decision="同一回复可能对应多项任务，请核对具体事项。")
+                for k in ("status_label","next_step","stored_status"):
+                    t.pop(k,None)

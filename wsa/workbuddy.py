@@ -434,10 +434,16 @@ def _dispatch(db, operation, args):
             raise ValueError("请在 WorkBuddy 的定时任务中调整提醒，不修改菜单栏时间。")
         if operation=="update_handoff" and data.get("assignee")==WRITER:
             raise ValueError("本机撰稿请使用 review_draft。")
-        result=service.call(operation,data)
-        if operation == "list_commitments" and result.get("items"):
+        if operation == "list_commitments" and db.is_file():
+            from . import commitments
             from .contact_directory import read_directory
+            if set(data)-{"status","query","page"}:
+                raise ValueError("未知的待办筛选字段。")
             tasks = {t["task_id"]: t for t in read_directory(db)["crm"]["tasks"]}
+            result=commitments.list_tasks(db,projections=tasks,**data)
+        else:
+            result=service.call(operation,data)
+        if operation == "list_commitments" and result.get("items"):
             for item in result["items"]:
                 task = tasks.get(item["id"])
                 if task:
@@ -448,6 +454,11 @@ def _dispatch(db, operation, args):
                     if task.get("group_name") or task.get("review_warning") or (
                             task.get("lifecycle_hint") and task["lifecycle_hint"]["action"] != "suggest_complete"):
                         item["hint"] = None
+        if operation=="get_daily_brief" and db.is_file():
+            from .contact_directory import read_directory
+            visible=read_directory(db)["crm"]["tasks"]
+            result["counts"]["review"]=sum(t["status"]=="candidate" for t in visible if not t.get("group_name"))
+            result["counts"]["waiting"]+=sum(t["status"]=="waiting" for t in visible)
         if operation in watch_service.TOOLS:
             for key in ("database","captures_dir","pid","brief_at"):
                 result.pop(key,None)

@@ -23,12 +23,12 @@ def normalized(text):
     return "".join(unicodedata.normalize("NFKC", text).split()).casefold()
 
 
-_DAY = (r"(?P<relative>今天|昨天|前天|(?:星期|周)[一二三四五六日天])|"
-        r"(?:(?P<year>\d{4})[年./-])?(?P<month>\d{1,2})[月./-](?P<day>\d{1,2})日?(?:(?:星期|周)[一二三四五六日天])?")
+_DAY = (r"(?P<relative>今天|昨天|前天|(?:星期|礼拜|周)[一二三四五六日天])|"
+        r"(?:(?P<year>\d{4})[年./-])?(?P<month>\d{1,2})[月./-](?P<day>\d{1,2})日?(?:(?:星期|礼拜|周)[一二三四五六日天])?")
 _CLOCK = r"(?P<period>上午|下午|晚上|中午|凌晨)?(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?"
 # Accept standalone relative labels and unambiguous calendar formats.
 CLOCK = re.compile(r"(?:(?:" + _DAY + r")?" + _CLOCK + r")|"
-                   r"(?P<day_only>(?:今天|昨天|前天|(?:星期|周)[一二三四五六日天]|\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?|\d{1,2}月\d{1,2}日)(?:(?:星期|周)[一二三四五六日天])?)")
+                   r"(?P<day_only>(?:今天|昨天|前天|(?:星期|礼拜|周)[一二三四五六日天]|\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?|\d{1,2}月\d{1,2}日)(?:(?:星期|礼拜|周)[一二三四五六日天])?)")
 
 
 def separator(text, at):
@@ -55,7 +55,7 @@ def separator(text, at):
             # search older years merely to make a conflicting weekday fit.
             year = int(m["year"]) if m["year"] else at.year - int((month,day) > (at.month,at.day))
             t = t.replace(year=year, month=month, day=day)
-            weekday = re.search(r"(?:星期|周)([一二三四五六日天])",normalized(text))
+            weekday = re.search(r"(?:星期|礼拜|周)([一二三四五六日天])",normalized(text))
             if weekday and t.weekday() != "一二三四五六日".index(weekday[1].replace("天","日")):
                 return None
             kind = "dated" if m["year"] else "inferred_year"
@@ -447,17 +447,31 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
             # antialiasing. Preserve high-confidence text at a known edge.
             occupied = {i for hits in assigned.values() for i, _ in hits}
             bboxes = list(bboxes)
+            # A longer unboxed reply must align with an established incoming
+            # column and immediately follow a real WeChat time separator.
+            incoming_edges = [row.bbox_x for bi, hits in assigned.items()
+                              if bboxes[bi]["side"] == "incoming" for _, row in hits]
+            separators = [row.bbox_y for _, row in all_rows
+                          if _clock_row(row, geom, bboxes) and separator(row.text.strip(), at)]
             for i, r in text_rows:
+                size = len(r.text.strip())
+                short = r.bbox_width <= .065 and 1 <= size <= 6
+                anchored = (not short and 4 <= size <= 24 and r.bbox_width <= .24
+                            and (r.confidence or 0) >= .95
+                            and side_of(r.bbox_x, r.bbox_width) == "incoming"
+                            and any(abs(r.bbox_x - x) <= .009 for x in incoming_edges)
+                            and any(.018 <= y - r.bbox_y <= .085 for y in separators)
+                            and not re.search(r"[:：]|引用|撤回|小程序|公众号|通话时长", r.text))
                 if (i in occupied or i in file_consumed or i in img_consumed
                         or (r.confidence or 0) < .90 or r.bbox_height < .015
-                        or r.bbox_width > .065 or not 1 <= len(r.text.strip()) <= 6
+                        or not (short or anchored)
                         or not re.search(r"[一-鿿a-zA-Z]", r.text)
                         or FILE_BADGE.fullmatch(r.text.strip()) or r.text.strip() in ("发送", "表情", "语音输入")):
                     continue
                 x, y, width, height = r.bbox
                 side = side_of(x, width)
                 if side == "unknown" or any(bb["y0"] <= y + height and y <= bb["y1"]
-                                            for bb in bboxes if bb["x1"] > .42):
+                                            for bb in bboxes if anchored or bb["x1"] > .42):
                     continue
                 assigned[len(bboxes)] = [(i, r)]
                 bboxes.append(dict(x0=x, x1=x+width, y0=y, y1=y+height, side=side))

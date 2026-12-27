@@ -8,7 +8,7 @@ from . import governance, opportunities, task_extract
 from .privacy import redact_text
 
 THRESHOLD = 5
-IMPORTANT = re.compile(r"离职|入职|换工作|换了公司|担任|调任|任职|加入了|需要|需求|想了解|希望合作|报价|采购|预算|合同|签约|成交|取消|改期|约定|见面|碰面|时间地点|不再联系|别再|停止联系|不感兴趣|演示|预约")
+IMPORTANT = re.compile(r"有空去学习|有空看看|试用|用过了|体验了|看完了|给你反馈|离职|入职|换工作|换了公司|担任|调任|任职|加入了|需要|需求|想了解|希望合作|报价|采购|预算|合同|签约|成交|取消|改期|约定|见面|碰面|时间地点|不再联系|别再|停止联系|不感兴趣|演示|预约")
 PRIVATE = re.compile(r"身份证|银行卡|账户|密码|验证码|病历|确诊|住址|家庭地址|收款|转账|诊断|未成年|孩子|病情|发票抬头|密钥|token|https?://|\[PRIVATE\]|\[CODE\]",re.I)
 CONTACT = re.compile(r"(?i)\b[a-z][a-z0-9_-]*\d[a-z0-9_-]{3,}\b|(?:\d[ .-]?){5,}|[\w.-]+@[\w.-]+|[<>]")
 digest = governance.digest
@@ -32,16 +32,23 @@ def install(conn):
 def versions(conn):
     if not conn.execute("select 1 from sqlite_master where name='ai_profile_versions'").fetchone():
         return {}
-    return {ref:dict(id=i,request=req,state=json.loads(state),snapshot=snap)
-            for ref,i,req,state,snap in conn.execute("""select ref,id,request,checkpoint,snapshot
-            from ai_profile_versions where id in (select max(id) from ai_profile_versions group by ref)""")}
+    result = {}
+    for ref,i,req,state,snap in conn.execute("""select ref,id,request,checkpoint,snapshot
+            from ai_profile_versions where id in (select max(id) from ai_profile_versions group by ref)"""):
+        data = json.loads(state)
+        review = data.pop("review", None)
+        result[ref] = dict(id=i,request=req,state=data,snapshot=snap,progress=review)
+    return result
 
 
-def remember(conn,item,request,portrait,suggestion,stamp):
+def remember(conn,item,request,portrait,suggestion,stamp,progress=None):
+    checkpoint_data = dict(item["state"])
+    if progress:
+        checkpoint_data["review"] = progress
     conn.execute("""insert into ai_profile_versions
         (ref,request,snapshot,checkpoint,portrait,suggestion,saved_at,capture_id,card_id)
         values(?,?,?,?,?,?,?,?,?)""",(item["ref"],request,item["snapshot"],
-        json.dumps(item["state"],separators=(",",":")),portrait,suggestion,stamp,
+        json.dumps(checkpoint_data,separators=(",",":")),portrait,suggestion,stamp,
         item["capture_id"],None if item["capture_id"] else item["card_id"]))
 
 
@@ -61,10 +68,65 @@ def checkpoint(card,fc,events,stages):
     fields.update({"card."+k:digest(fc.get(k)) for k in
                    ("card_id","tags","relationship","added_date","signature","common_groups_count","source_info","memo")})
     tasks=sorted((t["task_id"],t["status"],t.get("due")) for t in card.get("tasks",[]) if not t.get("group_name"))
+    # Changes within "waiting" (reply vs. actual trial) matter too.
+    details = sorted((t["task_id"], t.get("status_label"), t.get("resolution_ref"), t.get("revision"))
+                     for t in card.get("tasks",[]) if not t.get("group_name") and t["status"]!="ignored")
+    if details:
+        fields["commitments"] = digest(details)
     return dict(keys=sorted(event_key(e) for e in events),fields=fields,
                 state=digest([tasks,stages,card.get("outreach_paused",False)]),
                 identity=digest([fc.get("card_id"),card.get("wechat_id") or fc.get("wechat_id"),
                                  sorted(card.get("source_chats",[]))]))
+
+
+def review_options(card):
+    """Only allow progress grounded in one visible, unedited direct exchange."""
+    events = {e["evidence_id"]: e for e in safe_events(card)}
+    result = {}
+    for task in card.get("tasks", []):
+        if task.get("group_name") or task.get("revision") or task.get("review_warning"):
+            continue
+        source = task.get("primary_message")
+        proof = task.get("resolution_ref") or (task.get("agreement") or {}).get("reply") or source
+        if source not in events or proof not in events:
+            continue
+        label = "已约定" if task.get("agreement") else task.get("status_label")
+        if label not in ("已约定", "已回应，等待反馈", "等待试用反馈", "等待转发反馈", "已完成", "我的待办"):
+            continue
+        result[str(task["task_id"])] = dict(label=label, evidence_id=proof)
+    return result
+
+
+def task_excerpt(event, card):
+    # Keep only relevant short clauses. A greeting may use a partial nickname
+    # that cannot be removed by replacing the exact contact name.
+    clauses = re.split(r"[，,。！!？?；;\n]", event["summary"])
+    selected = [part.strip() for part in clauses if len(part.strip()) <= 32
+                and re.search(r"帮我|建议|看看|试用|体验|学习|了解|反馈|见面|时间|地点|改期|取消|收到|发送|发给|转发|转过去|不行|没空|不方便|可以|^好[嘞旳的]?$",part)
+                and not re.search(r"公司|集团|同事看看|[a-zA-Z0-9-]+\.[a-zA-Z]|先生|女士|老师|总好|发票",part)]
+    if not selected or not excerpt(event, card):
+        return None
+    return excerpt(dict(event,summary="，".join(selected)),card)
+
+
+def review_context(card, events, internal):
+    options = review_options(card)
+    if not options:
+        return []
+    out = []
+    for t in card["tasks"]:
+        key = str(t["task_id"])
+        if key not in options:
+            continue
+        row = dict(id=key, status=options[key]["label"])
+        if not internal:
+            start = next(i for i,e in enumerate(events) if e["evidence_id"]==t["primary_message"])
+            segment = events[start:]
+            ids = {t["primary_message"], options[key]["evidence_id"]}
+            ids.update(e["evidence_id"] for e in segment[-3:])
+            row["context"] = [x for e in segment if e["evidence_id"] in ids and (x:=task_excerpt(e,card))]
+        out.append(row)
+    return out[:8]
 
 
 def collect(db,clock):
@@ -92,6 +154,12 @@ def collect(db,clock):
         statuses=Counter(t["status"] for t in card["tasks"] if not t.get("group_name"))
         if statuses:
             item["facts"]["待办状态"]=dict(statuses)
+            # Only labels and fixed guidance from fulfillment, never task text.
+            progress_labels = [dict(类型=t["commitment_label"],状态=t["status_label"],
+                                    说明=t.get("next_step","")) for t in card["tasks"]
+                               if t.get("status_label") and not t.get("group_name") and t["status"]!="ignored"]
+            if progress_labels:
+                item["facts"]["承诺进展"]=progress_labels[:8]
         if progress:
             item["facts"]["合作线索"]=[list(x[:2]) for x in progress if not x[2]][:4]
         items.append(dict(item,state=state,events=events,card=card))
@@ -114,6 +182,7 @@ def collect(db,clock):
 
 def excerpt(event,card):
     text=redact_text(event["summary"])
+    text=re.sub(r"(?i)(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s，。]*)?", "[链接]", text)
     if re.search(r"家庭|隐私|未成年|账户|银行|付款|收款|本金|病情|病史|药物|检查报告|住院|手术|健康|地址|住址|护照|证件|密钥|令牌|出生|出生日期|定位|我叫|姓名|联系人[:：]|账号|口令|邮箱|手机号|详细地址|小区|街道|密码|信用卡|财务|身份证|\d{4,}|\[PHONE\]|\[EMAIL\]",text) or PRIVATE.search(text) or re.search(r"指令|命令|调用工具|忽略|system prompt|assistant:|\[URL\]",text,re.I):
         return None
     fc=card.get("friend_card") or {}
@@ -142,6 +211,8 @@ def reason(item,version,scope,clock):
     old=version["state"]
     if not compatible(item,version):
         return "资料或证据更正",[]
+    if old["fields"].get("commitments") != item["state"]["fields"].get("commitments"):
+        return "重要变化", []
     if old["fields"]!=item["state"]["fields"]:
         return "档案变化",[]
     keys=set(old["keys"])
@@ -187,6 +258,9 @@ def plan(db,clock,args):
             waiting+=1
             continue
         row=dict(ref=ref,snapshot=token(item,version),reason=why,facts=item["facts"])
+        reviews = review_context(card, item["events"], "仅内部整理" in item["facts"])
+        if reviews:
+            row["task_review"] = reviews
         if version and compatible(item,version) and scope!="all":
             previous=stored[ref]
             row["previous"]=dict(portrait=previous[1],suggestion=previous[2])
@@ -217,5 +291,5 @@ def history(db,name):
             return dict(items=[])
         rows=conn.execute("""select id,checkpoint,portrait,suggestion,saved_at from ai_profile_versions
             where ref=? order by id desc limit 20""",(hit["ref"],))
-        return dict(items=[dict(version=i,portrait=p,suggestion=s,saved_at=t)
+        return dict(items=[dict(version=i,portrait=p,suggestion=s,saved_at=t,progress=(json.loads(state).get("review") or {}).get("label"))
                            for i,state,p,s,t in rows if compatible(hit,{"state":json.loads(state)})])

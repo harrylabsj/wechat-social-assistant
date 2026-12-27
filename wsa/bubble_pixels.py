@@ -71,7 +71,8 @@ def has_layouts(conn):
 
 def save_layout(conn, cid, boxes):
     """Persist geometry, direction and ink digests, never image pixels or text."""
-    if boxes:
+    # [] is verified OCR-only geometry. None means decoding must be retried.
+    if boxes is not None:
         conn.execute("insert or ignore into capture_bubble_layouts(capture_id, boxes) values (?,?)",
                      (cid, json.dumps(boxes, separators=(",", ":"))))
 
@@ -93,7 +94,7 @@ def backfill(conn, db_path):
                     and not image.is_symlink() and image.is_file() and image.suffix == ".png"):
                 image = find_image_for_timestamp(db_path, stamp)
             if image:
-                save_layout(conn, cid, detect_bubble_boxes(image))
+                save_layout(conn, cid, detect_bubble_boxes(image, transient=True))
 
 
 def _bmp_planes(png_path: Path):
@@ -204,12 +205,12 @@ def _png_planes(png_path: Path):
     return W, H, planes
 
 
-def detect_bubble_boxes(png_path: Path | str, *, transient=False, crop=None) -> list[dict]:
+def detect_bubble_boxes(png_path: Path | str, *, transient=False, crop=None) -> list[dict] | None:
     p = Path(png_path)
     try:
         st = p.stat()
     except OSError:
-        return []
+        return None if transient else []
     key = hashlib.sha256(f"4:{p.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()[:24]
     if not transient and key in _MEM_CACHE:
         return _MEM_CACHE[key]
@@ -229,7 +230,7 @@ def detect_bubble_boxes(png_path: Path | str, *, transient=False, crop=None) -> 
     except (OSError, ValueError, struct.error, zlib.error, subprocess.SubprocessError):
         info = None
     if info is None:
-        boxes: list[dict] = []
+        return None if transient else []
     else:
         boxes = _detect_from_planes(*info, cropped=crop is not None)
         if crop is not None:

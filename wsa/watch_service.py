@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from threading import Thread
+from threading import Event, Thread
 
 from . import proactive, retention, frame_archive
 from .watch_menu import WatchMenu
@@ -94,13 +94,25 @@ def _try_ingest_friend_card(db, session, policy, frame: Path) -> str | None:
 
 def _profile_overlay(db, session, policy, frame, text):
     """Route profile popups even when the conversation header behind them is valid."""
-    if not text or "微信号" not in text or not any(k in text for k in ("朋友资料","更多信息","详细资料")):
+    if not text or "微信号" not in text:
         return None
     from . import friend_card
     rows = getattr(text,"observations",())
     labels = {friend_card._norm_label(r.text) for r in rows}
-    if len(labels & friend_card.SECTION_LABEL_SET)<3:
-        return None
+    sections = labels & friend_card.SECTION_LABEL_SET
+    if not sections.intersection({"朋友资料", "更多信息", "详细资料"}):
+        # A clipped popup can lack its title. Require a dedicated account row
+        # and profile-specific controls, not a chat mentioning a WeChat ID.
+        if not any(re.fullmatch(r"微信号(?:[:：]?[a-zA-Z][a-zA-Z0-9_-]{4,})?", x) for x in labels):
+            return None
+        controls = labels & {"发消息", "语音聊天", "视频聊天", "朋友权限", "共同群聊",
+                             "添加时间", "添加日期", "朋友来源", "添加来源"}
+        if len(sections | controls) < 3:
+            return None
+        if not controls or len(sections) < 3:
+            return "filtered:profile_ambiguous"
+    elif len(sections) < 3:
+        return "filtered:profile_ambiguous"
     try:
         result = friend_card.parse_friend_profile_observations(rows)
     except ValueError:
@@ -830,11 +842,12 @@ def run(db, log):
         try:
             from . import directory_index
             with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
-                index_dirty = directory_index.large(reader) and not directory_index.valid(reader)
+                index_dirty = directory_index.large(reader) and directory_index.needs_rebuild(reader)
         except sqlite3.Error as exc:
             log("index_probe",type(exc).__name__)
     next_index = 0.0
     index_job = None
+    cancel_index = Event()
     index_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wsa-local-index")
     try:
         log("start", "managed foreground WeChat watch")
@@ -870,7 +883,7 @@ def run(db, log):
                     index_job = None
                 if index_dirty and not jobs and index_job is None and time.monotonic()>=next_index:
                     from .frame_index import refresh
-                    index_job = index_pool.submit(refresh,db)
+                    index_job = index_pool.submit(refresh, db, cancel=cancel_index)
                     next_index = time.monotonic()+30
                     index_dirty = False
                 cleanup.tick()
@@ -940,6 +953,7 @@ def run(db, log):
             delay = next_wake - time.monotonic()
             time.sleep(min(.5, delay) if delay > 0 else .5)
     finally:
+        cancel_index.set()
         pool.shutdown(wait=True, cancel_futures=True)
         index_pool.shutdown(wait=True, cancel_futures=True)
         if reminder is not None:

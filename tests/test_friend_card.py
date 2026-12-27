@@ -151,6 +151,19 @@ class ParserTests(unittest.TestCase):
             ingest.assert_called_once()
             self.assertIsNone(watch_service._profile_overlay(None,"s",{},None,"请告诉我微信号和朋友资料"))
 
+    def test_clipped_profile_does_not_become_chat(self):
+        from unittest.mock import patch
+        from wsa import watch_service, ocr
+        rows = [r for r in self.floating() if r.text not in ("朋友资料", "更多信息")]
+        text = ocr.OCRText("\n".join(r.text for r in rows), tuple(rows))
+        with patch.object(watch_service,"_try_ingest_friend_card",return_value="card_created") as ingest:
+            self.assertTrue(watch_service._profile_overlay(None,"s",{"capture_friend_cards":False},None,text))
+            ingest.assert_not_called()
+            self.assertIn(watch_service._profile_overlay(None,"s",{},None,text),
+                          ("card_created","filtered:profile_ambiguous"))
+            chat = ocr.OCRText("这是我的微信号",tuple([obs("这是我的微信号",.25,.3)] + rows[3:]))
+            self.assertIsNone(watch_service._profile_overlay(None,"s",{},None,chat))
+
     def test_invalid_non_profile_image_rejected(self):
         rows = [obs("普通聊天窗口", .05, .9), obs("你好呀", .3, .6)]
         with self.assertRaises(ValueError):
@@ -180,15 +193,70 @@ class ImportStorageTests(unittest.TestCase):
             self.db, image_file=str(self.img), confirmed=confirmed,
             confirmation_text=phrase, ocr_runner=runner or self.runner())
 
-    def test_auto_import_never_claims_an_unverified_namesake(self):
-        store.ingest_capture(self.db, raw_text="张三：已收到资料", contact_hint="张三", source="manual")
-        result = friend_card.import_friend_card(
+    def auto(self, **kw):
+        return friend_card.import_friend_card(
             self.db, image_file=str(self.img), confirmed=True,
-            confirmation_text=friend_card.IMPORT_CONFIRM, ocr_runner=self.runner(nickname="张三"),
+            confirmation_text=friend_card.IMPORT_CONFIRM, ocr_runner=self.runner(**kw),
             automatic=True, still_allowed=lambda: True)
-        self.assertTrue(result["conflict"])
+
+    def chat(self, name="张三"):
+        store.ingest_capture(self.db, raw_text=name+"：已收到资料", contact_hint=name, source="manual")
+
+    def test_auto_import_links_unique_private_name_and_replays(self):
+        self.chat()
+        result = self.auto(nickname="张三")
+        self.assertTrue(result["created"])
+        self.assertFalse(self.auto(nickname="张三")["updated"])
         with store.connect(self.db) as conn:
-            self.assertFalse(conn.execute("select wechat_id from people where name='张三'").fetchone()[0])
+            pid, wx = conn.execute("select id,wechat_id from people where name='张三'").fetchone()
+            self.assertEqual((result["card"]["person_id"], wx), (pid, "wx_demo_1024"))
+            self.assertEqual(conn.execute("select count(*) from contact_friend_card_events").fetchone()[0],1)
+
+    def test_auto_import_links_unique_remark_without_replacing_name(self):
+        self.chat()
+        card = self.auto(nickname="李四",remark_val="张三")["card"]
+        self.assertEqual(card["display_name"],"张三")
+        self.assertIsNotNone(card["person_id"])
+        self.assertEqual(read_directory(self.db,name="张三")["contact"]["wechat_id"],"wx_demo_1024")
+
+    def test_conflicting_names_accounts_and_group_only_are_not_claimed(self):
+        self.chat()
+        self.chat("李四")
+        with self.assertRaises(friend_card.CardConflict):
+            self.auto(nickname="李四",remark_val="张三")
+        with store.connect(self.db) as conn:
+            conn.execute("update people set wechat_id='other_wx' where name='张三'")
+        with self.assertRaises(friend_card.CardConflict):
+            self.auto(nickname="张三")
+        with self.assertRaises(friend_card.CardConflict):
+            self.auto(nickname="李四",wx="other_wx")
+        from wsa import group_friends
+        group_friends.ingest_group_friend_messages(self.db,[group_friends.GroupFriendMessage(
+            "王五","王五","收到通知","项目群")])
+        with self.assertRaises(friend_card.CardConflict):
+            self.auto(nickname="王五")
+
+    def test_auto_import_preserves_manual_clear_and_hidden(self):
+        from wsa import crm
+        self.chat()
+        with store.connect(self.db) as conn:
+            crm.apply_profile_patch(conn,"张三",{"wechat_id":"another_id"})
+            crm.apply_profile_patch(conn,"张三",{"wechat_id":""})
+        with self.assertRaises(friend_card.CardConflict):
+            self.auto(nickname="张三")
+        self.chat("李四")
+        workbuddy.call(self.db,"set_contact_visibility",dict(name="李四",visible=False,confirmed=True,
+            confirmation_text=crm.VISIBILITY_CONFIRM))
+        with self.assertRaises(friend_card.CardConflict):
+            self.auto(nickname="李四")
+
+    def test_independent_card_can_link_when_private_chat_arrives(self):
+        self.assertIsNone(self.auto(nickname="张三")["card"]["person_id"])
+        self.chat()
+        result = self.auto(nickname="张三")
+        self.assertTrue(result["updated"])
+        self.assertIn("person_id",result["changed_fields"])
+        self.assertIsNotNone(result["card"]["person_id"])
 
     def test_confirm_required_and_create_update_history(self):
         with self.assertRaises(ValueError):

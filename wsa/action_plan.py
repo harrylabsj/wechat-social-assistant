@@ -44,7 +44,7 @@ def _reply(name, quote):
 
 
 def _mine(task, today):
-    return (task.get("actor")=="me" and not task.get("group_name") and not task.get("historical_review")
+    return ((task.get("actor")=="me" or task.get("status")=="promised") and not task.get("group_name") and not task.get("historical_review")
             and task.get("progress_status") not in ("done","cancelled","waiting")
             and (not task.get("due") or task["due"]<=today))
 
@@ -99,10 +99,10 @@ def build(db, cards, opps, clock):
     excluded = set()
     for c in visible.values():
         for task in c["tasks"]:
-            if task.get("primary_message") and (task["status"] in ("done","ignored")
+            if task.get("primary_message") and (task["status"] in ("done","ignored","scheduled","waiting","promised")
                     or (task["status"]=="open" and not _mine(task,today))):
                 excluded.add((c["name"],task["primary_message"]))
-            if task["status"] not in ("open","candidate") or not _mine(task,today):
+            if task["status"] not in ("open","candidate","promised") or not _mine(task,today):
                 continue
             name=c["name"]
             title=_short(task["title"])
@@ -111,7 +111,7 @@ def build(db, cards, opps, clock):
                 add(name,"review","核实进展",f"核实与{name}约定的「{title}」",
                     hint["label"]+"，对照原话确认是否需要更新待办。",(0,"",0),
                     ref=hint.get("evidence_ref"),task_id=task["task_id"])
-            elif task["status"]=="open":
+            elif task["status"] in ("open","promised"):
                 due=task.get("due")
                 add(name,"task","我来办",f"完成与{name}的约定「{title}」",
                     "办完后在对话中标记完成。",

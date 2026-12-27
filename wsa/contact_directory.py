@@ -54,9 +54,19 @@ def _eligible(conn, path, *, slim=False):
         sql=sql.replace("join library_documents d on d.capture_id=c.id and d.zone='正文'", "")
         sql=sql.replace("trim(d.body)!=''", "exists(select 1 from main.library_documents d where d.capture_id=a.cid and d.zone='正文' and trim(d.body)!='')")
     from . import directory_index
+    delta_previews = {}
     if slim and directory_index.valid(conn):
-        sql = """select r.*, null as body from directory_roster r join allowed a on a.cid=r.cid
-                 order by julianday(r.captured_at) desc,r.cid desc"""
+        # Keep existing previews while evaluating only newly captured rows live.
+        roster = """select r.cid,r.title,r.captured_at,r.source,null as body,r.owner,r.person_id,
+                    r.display_name,r.resolved_person_id,r.link_member_id,r.link_primary_id,
+                    r.interaction_at,r.exact_message_at,r.preview from directory_roster r
+                    join allowed a on a.cid=r.cid"""
+        if conn.execute("select 1 from directory_delta").fetchone():
+            delta_previews = directory_index.delta_previews(conn)
+            delta = sql.rsplit("order by",1)[0].replace(
+                "as exact_message_at", "as exact_message_at, null as preview")
+            roster += " union all " + delta + " and a.cid in (select cid from directory_delta)"
+        sql = "select * from (" + roster + ") order by julianday(captured_at) desc,cid desc"
     checked={}
     for row in conn.execute(sql.format(body="null" if slim else "d.body")):
         title,display=row["title"],row["display_name"]
@@ -65,7 +75,10 @@ def _eligible(conn, path, *, slim=False):
         if display not in checked:
             checked[display]=not _crm_noise_name(display,extra=noise) and direct.acceptable(display)
         if checked[title] and checked[display]:
-            yield row
+            if row["cid"] in delta_previews:
+                yield dict(row, preview=delta_previews[row["cid"]])
+            else:
+                yield row
 
 
 _DRAWER_NOISE_RE = re.compile(
@@ -402,7 +415,7 @@ def _directory(conn, path, now, requested, *, maintenance_at=None, full=False, p
         cards.append(dict(name=name, kind="direct", is_valid_contact=True,
                           tag_list=[redact_text(t) for t in tag_list], tasks=linked_tasks,
                           missing_fields=[k for k in ("category","tags","notes") if not fields.get(k,"").strip()],
-                          open_count=sum(t["status"]=="open" for t in linked_tasks),
+                          open_count=sum(t["status"] in ("open","promised") for t in linked_tasks),
                           candidate_count=sum(t["status"]=="candidate" for t in linked_tasks),
                           contact_status="manual_entry" if manual else "direct_evidence",
                           interaction_known=last is not None,
@@ -514,7 +527,7 @@ class Catalog:
                         item[field]=redact_text(fields[field])
                 item["tag_list"]=[redact_text(t) for t in crm.tags(fields.get("tags",""))]
             if name in counts:
-                item.update(open_count=counts[name]["open"],candidate_count=counts[name]["candidate"])
+                item.update(open_count=counts[name]["open"]+counts[name]["promised"],candidate_count=counts[name]["candidate"])
             if "preview" in first.keys() and first["preview"]:
                 item["summary"]=first["preview"]
             if first["interaction_at"]:

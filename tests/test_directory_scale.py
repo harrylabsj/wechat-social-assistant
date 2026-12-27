@@ -51,10 +51,55 @@ class DirectoryScaleTests(unittest.TestCase):
         self.assertEqual(len(directory.detail("李四")["timeline"]),6)
         self.assertNotIn("张三",json.dumps(directory.listing,ensure_ascii=False))
 
-    def test_new_message_invalidates_generation(self):
+    def test_new_message_survives_index_refresh(self):
         directory_index.rebuild(self.db)
         store.ingest_capture(self.db,contact_hint="张三",source="manual",raw_text="张三：另一个话题",
                              message_at="2026-01-11T09:00:00+08:00",distinct=True)
         self.assertEqual(self.search("另一个话题")["total"],1)
         directory_index.rebuild(self.db)
         self.assertEqual(self.search("另一个话题")["total"],1)
+
+    def test_append_delta_merges_historical_messages_and_rechecks_visibility(self):
+        directory_index.rebuild(self.db)
+        for person, stamp in [("张三","11:05:30"),("李四","09:00:00"),("王五","12:00:00")]:
+            text = f"{person}：讨论报价方案补充{stamp}"
+            store.ingest_capture(self.db,contact_hint=person,source="manual",raw_text=text,
+                                 message_at=f"2026-01-10T{stamp}+08:00",distinct=True)
+        with store.connect(self.db) as c:
+            self.assertTrue(directory_index.valid(c))
+            self.assertEqual(c.execute("select count(*) from directory_delta").fetchone()[0],3)
+        catalog = Catalog(self.db,datetime.now().astimezone())
+        self.assertIsNotNone(catalog.detail("王五"))
+        previews = {r["name"]:r.get("summary") for r in catalog.listing["crm"]["contacts"]}
+        self.assertIn("补充",previews["王五"])
+        queries = [(text,page) for text in ("报价","张三","补充","王五","讨论报价方案") for page in (1,2,3,4,10)]
+        indexed = [self.search(*pair) for pair in queries]
+        with patch.object(directory_index,"valid",return_value=False):
+            self.assertEqual(indexed,[self.search(*pair) for pair in queries])
+        with patch.object(directory_index,"COMPACT_AFTER",1):
+            directory_index.rebuild(self.db)
+        with store.connect(self.db) as c:
+            self.assertEqual(c.execute("select count(*) from directory_delta").fetchone()[0],0)
+        self.assertEqual(indexed,[self.search(*pair) for pair in queries])
+        rebuilt = Catalog(self.db,datetime.now().astimezone())
+        self.assertEqual(previews,{r["name"]:r.get("summary") for r in rebuilt.listing["crm"]["contacts"]})
+        with store.connect(self.db) as c:
+            c.execute("update library_documents set body='已更正' where slot=1 and capture_id=1")
+            self.assertFalse(directory_index.valid(c))
+
+    def test_cancelled_compaction_keeps_published_generation(self):
+        from threading import Event
+        directory_index.rebuild(self.db)
+        store.ingest_capture(self.db,contact_hint="王五",source="manual",raw_text="王五：新报价",message_at="2026-01-11T09:00:00+08:00",distinct=True)
+        cancel = Event()
+        original = directory_index.timeline.filter_file_fragment_lines
+        def interrupt(body):
+            cancel.set()
+            return original(body)
+        with patch.object(directory_index, "COMPACT_AFTER", 1), patch.object(
+                directory_index.timeline, "filter_file_fragment_lines", side_effect=interrupt):
+            self.assertFalse(directory_index.rebuild(self.db,cancel=cancel))
+        self.assertTrue(cancel.is_set())
+        with store.connect(self.db) as c:
+            self.assertTrue(directory_index.valid(c))
+        self.assertEqual(self.search("报价")["total"],13)

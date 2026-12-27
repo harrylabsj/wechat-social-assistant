@@ -117,6 +117,19 @@ class CrmReviewTests(unittest.TestCase):
             self.assertEqual(resp["code"], "STALE")
             self.assertEqual(resp["written"], 0)
 
+    def test_multi_field_undo_loads_profile_once_per_preview(self):
+        ref = profile_ref("张三")
+        preview = self.call("preview_crm_changes", items=[dict(
+            item_id="edit",person_ref=ref,changes={"notes":"记录", "region":"北京", "company":"测试公司"})])
+        self.apply(preview["preview_ref"], ["edit"], "multi_undo")
+        with patch.object(crm, "_load", wraps=crm._load) as load:
+            undo = self.call("preview_crm_changes",items=[dict(item_id="undo",person_ref=ref,undo_latest=True)])
+            self.assertEqual(load.call_count,1)
+        self.assertEqual(undo["items"][0]["before"]["region"],"北京")
+        with patch.object(crm_review,"_profile_roster",wraps=crm_review._profile_roster) as snapshots:
+            self.apply(undo["preview_ref"],["undo"],"multi_restore")
+            self.assertEqual(snapshots.call_count,1)
+
     def test_reject_persists_suppression_and_undo_safe(self):
         s = next(s for s in self.suggestions() if s["field"] == "topic")
         pr = self.call("preview_crm_changes", items=[
@@ -228,7 +241,7 @@ class BridgeSubprocessCrm22Tests(unittest.TestCase):
                        contact_hint="张三", source="manual", message_at=REF)
 
         probe = req("probe")
-        self.assertEqual(probe["version"], "3.14.0")
+        self.assertEqual(probe["version"], "3.16.0")
         self.assertEqual(probe["schema"], 9)
         self.assertIn("crm22.preview", probe["capabilities"])
 

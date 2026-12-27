@@ -97,6 +97,12 @@ class IdentityReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"微信号冲突"):
             identity.link_contacts(self.db,self.args|dict(confirmed=True,confirmation_text=identity.LINK_CONFIRM))
 
+    def test_history_name_and_confirmed_alias_protection(self):
+        self.card("王五","wx_demo456",True)
+        self.card("张三","wx_demo456")
+        with self.assertRaises(friend_card.CardConflict):
+            self.card("王五","wx_demo789",True)
+
     def test_three_accounts_do_not_offer_a_pair(self):
         self.add("王五")
         for n in ("张三","李四","王五"):
@@ -162,9 +168,12 @@ class IdentityReviewTests(unittest.TestCase):
             change(args|dict(primary_name="李四"))
         self.assertTrue(change(args|dict(action="unbind_card"))["changed"])
         self.assertEqual(self.view()["counts"]["attached"],0)
+        self.add("王五")
+        with self.assertRaises(friend_card.CardConflict):
+            self.card("王五","wx_demo456",True)
         with store.connect(self.db) as c:
             self.assertIsNone(c.execute("select wechat_id from people where name='张三'").fetchone()[0])
-            self.assertEqual(c.execute("select count(*) from captures").fetchone()[0],2)
+            self.assertEqual(c.execute("select count(*) from captures").fetchone()[0],3)
 
     def test_card_cannot_be_bound_to_another_account(self):
         self.card("王五","wx_demo456",True)
