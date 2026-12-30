@@ -15,6 +15,7 @@ class Layout:
     body: tuple[OCRObservation, ...]
     sidebar: tuple[OCRObservation, ...] = ()
     history: bool = False
+    pane_left: float | None = None
 
     @property
     def transcript(self) -> str:
@@ -41,27 +42,41 @@ def split_window(rows: Sequence[OCRObservation]) -> Layout | None:
         return None
     right = [r for r, _ in boxes if r.source == "vision-right-validated"]
     if len(right) == 1 and clean_title(right[0].text):
-        return Layout(clean_title(right[0].text), tuple(r for r, _ in boxes if r.source=="vision-right-body"))
+        tx = right[0].bbox_x
+        p_left = 0.0 if tx < 0.03 else max(0.0, tx - 0.018)
+        return Layout(
+            clean_title(right[0].text),
+            tuple(r for r, _ in boxes if r.source == "vision-right-body"),
+            pane_left=p_left,
+        )
     history = next((r for r, (x, y, _, _) in boxes
                     if not _is_control(r) and x < .2 and y > .87 and r.text.endswith("聊天记录")), None)
     if history:
         return Layout(history.text, tuple(r for r, (_, y, _, _) in boxes
                                           if y < history.bbox_y - .018 and not _is_control(r)), history=True)
+    search_rows = [(x, x + w, y, r) for r, (x, y, w, _) in boxes
+                   if y > .91 and ("搜索" in r.text or r.text.casefold().endswith("search"))]
+    has_search = bool(search_rows)
+    min_header_x = max((xr for _, xr, _, _ in search_rows), default=0.0)
     headers = [(y, x, r) for r, (x, y, _, _) in boxes
-               if not _is_control(r) and .16 <= x <= .75 and y >= .94 and clean_title(r.text)]
-    has_search = any(x < .20 and y > .91 and ("搜索" in r.text or r.text.casefold().endswith("search")) for r, (x, y, _, _) in boxes)
+               if not _is_control(r) and max(0.0, min_header_x) <= x <= .82 and y >= .94
+               and not ("搜索" in r.text or r.text.casefold().endswith("search"))
+               and clean_title(r.text)]
     if not headers:
         return None
     # A small unread indicator sometimes sits left of the title on the same line.
-    top, left, header = min(headers, key=lambda h: (h[1] < .20 and len(h[2].text) == 1, h[1], -h[0]))
+    top, left, header = min(
+        headers,
+        key=lambda h: (h[1] < min_header_x + .06 and len(h[2].text) == 1, h[1], -h[0]),
+    )
     # Require the search control as a second anchor before assigning a window.
-    boundary = left - .012
+    boundary = max(0.0, left - .012)
     sidebar = tuple(r for r, (x, y, _, _) in boxes if x < boundary and y < .94 and not _is_control(r))
     if not has_search and header.source != "vision-direct-validated":
         return None
     body = tuple(r for r, (x, y, _, _) in boxes
                  if x >= boundary and y < top - .022 and not _is_control(r))
-    return Layout(clean_title(header.text) or "", body, sidebar)
+    return Layout(clean_title(header.text) or "", body, sidebar, pane_left=boundary)
 
 
 def sidebar_titles(layout: Layout) -> tuple[str, ...]:
@@ -87,13 +102,23 @@ UNASSIGNED = frozenset({PENDING, "微信会话列表", "会话列表", "聊天�
 def uncertain_window(rows: Sequence[OCRObservation]) -> bool:
     """A two-column screen without its anchors must not become a transcript."""
     boxes = [(r.text, r.bbox_x, r.bbox_y) for r in rows if r.bbox]
-    left = [(t, x, y) for t, x, y in boxes if x < .17]
-    right = [(t, x, y) for t, x, y in boxes if x >= .19]
-    search = any(y > .91 and ("搜索" in t or t.lower().endswith("search")) for t, x, y in left)
-    return bool(search or (left and right and (
-        any(y >= .93 for _, _, y in right) or
-        len(left) >= 3 and any(x >= .26 for _, x, y in right)
-    )))
+    if not boxes:
+        return False
+    search = any(y > .91 and ("搜索" in t or t.lower().endswith("search")) for t, x, y in boxes)
+    if search:
+        return True
+    xs = sorted(x for _, x, _ in boxes)
+    # Detect a clear two-column horizontal split at any left/right ratio.
+    split = None
+    for a, b in zip(xs, xs[1:]):
+        if a < 0.72 and b - a >= 0.08:
+            left_n = sum(1 for _, x, _ in boxes if x <= a)
+            right_rows = [(t, x, y) for t, x, y in boxes if x >= b]
+            if left_n >= 1 and right_rows:
+                split = (left_n, right_rows)
+                if left_n >= 3 or any(y >= .93 for _, _, y in right_rows):
+                    return True
+    return False
 
 
 def history_messages(layout: Layout, edits: dict[int, str] | None = None, speakers: dict[int, str] | None = None):

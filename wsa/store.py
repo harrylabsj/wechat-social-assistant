@@ -615,7 +615,9 @@ def ingest_capture(
     if layout and not layout.history and source in ("watch", "workbuddy-watch"):
         frame = layout_frame or (Path(image_path) if image_path else None)
         if frame is not None and frame.is_file() and not frame.is_symlink():
-            boxes = bubble_pixels.detect_bubble_boxes(frame, transient=True, crop=layout_crop)
+            boxes = bubble_pixels.detect_bubble_boxes(
+                frame, transient=True, crop=layout_crop, pane_left=layout.pane_left
+            )
     created_by_app = image_managed is True
     if image_managed is None:
         image_managed = _is_managed_capture_path(db_path, image_path)

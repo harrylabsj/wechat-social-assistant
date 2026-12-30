@@ -106,7 +106,7 @@ _ASCII_WORD = re.compile(r"[A-Za-z0-9]$")
 _ASCII_START = re.compile(r"^[A-Za-z0-9]")
 
 
-def _join_bubble_rows(rows) -> str:
+def _join_bubble_rows(rows, *, pane_w: float | None = None) -> str:
     """Join OCR lines inside one chat bubble, unwrapping soft wraps while keeping real newlines."""
     items = [r for r in rows if (r.text or "").strip()]
     if not items:
@@ -122,10 +122,9 @@ def _join_bubble_rows(rows) -> str:
             continue
         pw = prev.bbox_width if prev.bbox else 0.0
         prev_line_len = len(prev.text.strip())
-        # Only unwrap genuinely wide soft-wrapped lines (pw >= 0.22 and >= 18 chars);
-        # keep explicit breaks on narrow/short lines or list items.
+        # Only unwrap genuinely wide soft-wrapped lines; keep explicit breaks on narrow/short lines or list items.
         is_list = bool(_LIST_PREFIX.match(curr_text))
-        is_narrow = pw < 0.22 or prev_line_len < 18
+        is_narrow = (pw / pane_w < 0.28 if pane_w is not None else pw < 0.22) or prev_line_len < 18
         is_short_line = max_w > 0.0 and pw < max_w * 0.75
         ends_sentence = prev_text.endswith(("。", "！", "？", "!", "?", "：", ":"))
         is_paragraph_end = ends_sentence and max_w > 0.0 and pw < max_w * 0.90
@@ -247,10 +246,30 @@ def _panel_cluster_mode(vals, tol=.016):
     return statistics.median(best)
 
 
-def _clock_row(row, geom=None, boxes=None):
-    if not row.bbox or row.bbox_width >= .23 or not CLOCK.fullmatch(normalized(row.text)):
+def _pane_bounds(layout, geom=None, boxes=None) -> tuple[float | None, float | None]:
+    """Return (pane_left, pane_width) in normalized window coordinates when determinable."""
+    p_left = getattr(layout, "pane_left", None)
+    if isinstance(p_left, (int, float)) and 0.0 <= p_left <= 0.85:
+        return float(p_left), max(0.2, 1.0 - float(p_left))
+    if geom is not None and len(geom) > 2 and geom[2] is not None:
+        inferred = max(0.0, min(0.80, 2.0 * float(geom[2]) - 1.0))
+        return inferred, max(0.2, 1.0 - inferred)
+    if boxes:
+        inc = [b["x0"] for b in boxes if b.get("side") == "incoming" and "x0" in b]
+        if inc:
+            inferred = max(0.0, min(0.80, min(inc) - 0.06))
+            return inferred, max(0.2, 1.0 - inferred)
+    return None, None
+
+
+def _clock_row(row, geom=None, boxes=None, pane_left: float | None = None):
+    if not row.bbox or not CLOCK.fullmatch(normalized(row.text)):
         return False
     x, y, w, h = row.bbox
+    pane_w = max(0.2, 1.0 - pane_left) if pane_left is not None else None
+    max_clock_w = min(0.35, 0.35 * pane_w) if pane_w is not None else 0.23
+    if w >= max_clock_w:
+        return False
     cx, cy = x + w / 2, y + h / 2
     if any(b["x0"] <= cx <= b["x1"] and b["y0"] <= cy <= b["y1"] for b in boxes or ()):
         return False
@@ -261,14 +280,29 @@ def _clock_row(row, geom=None, boxes=None):
             return False
         if len(geom) > 2 and geom[2] is not None:
             return abs(cx - geom[2]) <= .065
+    if pane_left is not None and pane_w is not None:
+        rel_cx = (cx - pane_left) / pane_w
+        rel_x = (x - pane_left) / pane_w
+        rel_r = (x + w - pane_left) / pane_w
+        return 0.34 <= rel_cx <= 0.66 and rel_x > 0.20 and rel_r < 0.86
     return .46 <= cx <= .77 and x > .41 and x + w < .90
 
 
 def drawer_edge(layout):
     # A WeChat details drawer occludes the right edge. Its cut-off labels
     # and snippets must not turn into standalone messages with invented senders.
-    controls = {r.text.strip(): r.bbox_x for r in layout.body if r.bbox and r.bbox_x>.65
-                and r.text.strip() in {"查找聊天内容","消息免打扰","置顶聊天","清空聊天记录","折叠该聊天"}}
+    pane_left, pane_w = _pane_bounds(layout)
+    controls = {}
+    for r in layout.body:
+        if not r.bbox or r.text.strip() not in {"查找聊天内容", "消息免打扰", "置顶聊天", "清空聊天记录", "折叠该聊天"}:
+            continue
+        in_right_half = (
+            ((r.bbox_x - pane_left) / pane_w > 0.50)
+            if pane_left is not None and pane_w is not None
+            else r.bbox_x > .65
+        )
+        if in_right_half:
+            controls[r.text.strip()] = r.bbox_x
     return min(controls.values())-.02 if len(controls)>=3 else None
 
 
@@ -288,9 +322,27 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 if r.bbox and .115 < r.bbox_y < (1 if r.source == "vision-right-body" else .94)
                 and r.text.strip()]
     all_rows.sort(key=lambda v: -v[1].bbox_y)
+    pane_left, pane_w = _pane_bounds(layout, geom=geom, boxes=bboxes)
 
     def side_of(x, width):
         right = x + width
+        if pane_left is not None and pane_w is not None:
+            rel_x = (x - pane_left) / pane_w
+            rel_right = (right - pane_left) / pane_w
+            left = -0.01 <= rel_x <= 0.23
+            margin = 0.80 <= rel_right <= 0.99 and width / pane_w >= 0.015
+            if margin and not left:
+                return "outgoing"
+            if left and not margin:
+                return "incoming"
+            if left and margin:
+                left_dist = abs(rel_x)
+                right_dist = abs(1.0 - rel_right)
+                if right_dist + 0.03 < left_dist:
+                    return "outgoing"
+                if left_dist + 0.03 < right_dist:
+                    return "incoming"
+            return "unknown"
         left = .18 <= x <= .41
         margin = .90 <= right <= .965 and width >= .015
         return "outgoing" if margin and not left else "incoming" if left and not margin else "unknown"
@@ -308,7 +360,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 if ci not in file_consumed and ci != idx
                 and er.bbox_y - .075 <= cr.bbox_y <= er.bbox_y + .042
                 and (fx - .025 <= cr.bbox_x <= fx + .30)
-                and not (CLOCK.fullmatch(normalized(cr.text)) and .35 < cr.bbox_x + cr.bbox_width / 2 < .85)]
+                and not _clock_row(cr, geom, bboxes, pane_left=pane_left)]
         texts = [cr.text.strip() for _, cr in band]
         has_size = any(FILE_SIZE.fullmatch(t) for t in texts)
         has_badge = any(FILE_BADGE.fullmatch(t) for t in texts)
@@ -350,8 +402,13 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
         fname = "".join(name_parts).strip()[:120]
         body = f"[文件 {fname}]" if fname else "[文件]"
         slots = tuple(sorted(j for j, _ in win))
-        mean_x = sum(r.bbox_x for _, r in win) / len(win)
-        direction = "outgoing" if fx >= .58 else "incoming"
+        if pane_left is not None and pane_w is not None:
+            card_left = min(r.bbox_x for _, r in win)
+            card_right = max(r.bbox_x + r.bbox_width for _, r in win)
+            card_cx = (card_left + card_right) / 2.0
+            direction = "outgoing" if (card_cx - pane_left) / pane_w >= 0.50 else "incoming"
+        else:
+            direction = "outgoing" if fx >= .58 else "incoming"
         for j, _ in win:
             file_consumed.add(j)
         first = max((j for j, _ in win), key=lambda j: layout.body[j].bbox_y)
@@ -424,7 +481,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
         # Pixel-segmented bubble boxes: exact bubble region and color-based direction.
         text_rows = [(i, r) for i, r in all_rows
                      if i not in file_first and i not in img_consumed
-                     and not _clock_row(r, geom, bboxes)
+                     and not _clock_row(r, geom, bboxes, pane_left=pane_left)
                      and not CHROME_OCR.fullmatch(r.text.strip())
                      and r.bbox_height >= .012 and r.bbox_width >= .015]
         n_body_rows = sum(1 for _, r in text_rows if r.bbox_height >= .015)
@@ -452,7 +509,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
             incoming_edges = [row.bbox_x for bi, hits in assigned.items()
                               if bboxes[bi]["side"] == "incoming" for _, row in hits]
             separators = [row.bbox_y for _, row in all_rows
-                          if _clock_row(row, geom, bboxes) and separator(row.text.strip(), at)]
+                          if _clock_row(row, geom, bboxes, pane_left=pane_left) and separator(row.text.strip(), at)]
             for i, r in text_rows:
                 size = len(r.text.strip())
                 short = r.bbox_width <= .065 and 1 <= size <= 6
@@ -470,15 +527,16 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                     continue
                 x, y, width, height = r.bbox
                 side = side_of(x, width)
+                x1_floor = (pane_left + 0.25 * pane_w) if (pane_left is not None and pane_w is not None) else .42
                 if side == "unknown" or any(bb["y0"] <= y + height and y <= bb["y1"]
-                                            for bb in bboxes if anchored or bb["x1"] > .42):
+                                            for bb in bboxes if anchored or bb["x1"] > x1_floor):
                     continue
                 assigned[len(bboxes)] = [(i, r)]
                 bboxes.append(dict(x0=x, x1=x+width, y0=y, y1=y+height, side=side))
             from .timeline import filter_file_fragment_lines as _ffl
             from . import structuring as _st
             clocks = sorted([r for _, r in all_rows
-                             if _clock_row(r, geom, bboxes)], key=lambda r: -r.bbox_y)
+                             if _clock_row(r, geom, bboxes, pane_left=pane_left)], key=lambda r: -r.bbox_y)
             # Assign most recent clock separator above each bubble in top-down order.
             clock_assign = {}
             ci_idx = 0
@@ -507,7 +565,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 rows_assigned = sorted(assigned[bi], key=lambda ir: (-round(ir[1].bbox_y, 3), ir[1].bbox_x))
                 if not rows_assigned:
                     continue
-                raw_joined = _join_bubble_rows([r for _, r in rows_assigned])
+                raw_joined = _join_bubble_rows([r for _, r in rows_assigned], pane_w=pane_w)
                 cleaned = _ffl(raw_joined)
                 if not cleaned:
                     continue
@@ -527,7 +585,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
     # from this frame's clock center. When insufficient evidence exists, keep unknown.
     cand_rows = [(i, r) for i, r in all_rows
                  if i not in file_consumed and i not in img_consumed and r.bbox_height >= .013
-                 and r.bbox_width >= .02 and not _clock_row(r, geom, bboxes)
+                 and r.bbox_width >= .02 and not _clock_row(r, geom, bboxes, pane_left=pane_left)
                  and not CHROME_OCR.fullmatch(r.text.strip())]
     if geom is not None:
         L_in, R_out = geom[0], geom[1]
@@ -535,7 +593,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
     else:
         L_in = R_out = C = None
         _cc = [r.bbox_x + r.bbox_width / 2 for _, r in all_rows
-               if _clock_row(r, geom, bboxes)]
+               if _clock_row(r, geom, bboxes, pane_left=pane_left)]
         if _cc:
             C = statistics.median(_cc)
             est = _calib_pair_from_cand([r for _, r in cand_rows], C)
@@ -568,7 +626,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
         x, y, width, height = row.bbox
         right = x + width
         text = row.text.strip()
-        if _clock_row(row, geom, bboxes):
+        if _clock_row(row, geom, bboxes, pane_left=pane_left):
             mark = separator(text, at)
             mark_raw = row.text
             prev = None
@@ -584,12 +642,8 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
                 side = "outgoing"
             elif L_in is not None and abs(x - L_in) <= .024:
                 side = "incoming"
-            elif .92 <= right <= .965:
-                side = "outgoing"
-            elif .18 <= x <= .41:
-                side = "incoming"
             else:
-                side = "unknown"
+                side = side_of(x, width)
             out.append(Bubble(f"[语音 {dur}秒]", side, "", mark, (i,), mark_raw, "voice"))
             prev = None
             open_block_idx = None
@@ -611,7 +665,8 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
         if can_merge:
             out[open_block_idx].slots += (i,)
             out[open_block_idx].body = _join_bubble_rows(
-                [layout.body[sl] for sl in out[open_block_idx].slots if sl < len(layout.body)]
+                [layout.body[sl] for sl in out[open_block_idx].slots if sl < len(layout.body)],
+                pane_w=pane_w,
             )
             prev = row
             continue
@@ -650,10 +705,7 @@ def bubbles(layout, at, *, geom=None, bboxes=None):
             if xs0:
                 mx = statistics.median(v[0] for v in xs0)
                 mr = statistics.median(v[0] + v[2] for v in xs0)
-                if .18 <= mx <= .41 and not (.92 <= mr <= .965):
-                    b.direction = "incoming"
-                elif .92 <= mr <= .965 and not (.18 <= mx <= .41):
-                    b.direction = "outgoing"
+                b.direction = side_of(mx, max(0.0, mr - mx))
     out.sort(key=lambda b: -max(layout.body[s].bbox_y for s in b.slots if s < len(layout.body)))
     return _visible_bubbles(layout, out)
 
@@ -1097,7 +1149,7 @@ def frames(conn, since=None, until=None, watch_only=False, *, build=None, includ
                        and o.bbox and o.bbox_y > .92 and o.text.strip() == layout.title), None)
         tx = round(tx_row.bbox_x, 2) if tx_row is not None else None
         cc = [o.bbox_x + o.bbox_width / 2 for o in layout.body
-              if _clock_row(o)]
+              if _clock_row(o, pane_left=layout.pane_left)]
         prepared.append((cid, owner, name, at, layout, tx, statistics.median(cc) if cc else None, obs_list, stamp))
 
     by_tx = {}
@@ -1117,7 +1169,8 @@ def frames(conn, since=None, until=None, watch_only=False, *, build=None, includ
                     continue
                 cand.append(o)
         pair = _calib_pair_from_cand(cand, C) if len(cand) >= 20 else None
-        if pair is not None and pair[1] - pair[0] >= .25:
+        pane_w = max(0.2, 1.0 - max(0.0, tx - 0.018))
+        if pair is not None and pair[1] - pair[0] >= max(0.12, 0.35 * pane_w):
             calib[tx] = (pair[0], pair[1], C)
 
     for cid, owner, name, at, layout, tx, _, _, stamp_iso in prepared:
@@ -1146,7 +1199,11 @@ def frames(conn, since=None, until=None, watch_only=False, *, build=None, includ
             except sqlite3.OperationalError:
                 img_p = None
             img_path = Path(img_p) if img_p and Path(img_p).is_file() else _bp.find_image_for_timestamp(db_path, stamp_iso)
-            bboxes = _bp.detect_bubble_boxes(img_path) if img_path is not None else None
+            bboxes = (
+                _bp.detect_bubble_boxes(img_path, pane_left=layout.pane_left)
+                if img_path is not None
+                else None
+            )
         batch = bubbles(layout, at, geom=geom, bboxes=bboxes)
         for bubble in batch:
             if bubble.slots:

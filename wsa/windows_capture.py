@@ -218,38 +218,17 @@ def pad_and_zoom_rgba(
     return out_w, out_h, canvas, canvas_h
 
 
-def detect_chat_pane(width: int, height: int, rgba: bytes | bytearray) -> tuple[int, int, int, int] | None:
-    """Locate the right chat header rect (x, 0, w-x, header_h), matching macos_ocr.swift."""
-    if width < 600 or height < 350:
-        return None
-
-    def gray(x: int, y: int) -> int:
-        idx = (y * width + x) * 4
-        return (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8
-
-    y_step = max(1, height // 240)
-    ys = list(range(height // 50, height - height // 50, y_step))
-    if not ys:
-        return None
-    required = len(ys) * 3 // 4
-    edges = []
-    for x in range(width // 7, width * 6 // 10):
-        hits = 0
-        for y in ys:
-            if abs(gray(x, y) - gray(x - 1, y)) >= 3:
-                hits += 1
-        if hits >= required:
-            edges.append(x)
-    if not edges or edges[-1] - edges[0] > 8:
-        return None
-    left = edges[-1] + 1
-    x_step = max(1, width // 300)
-    xs = list(range(left + 8, width - width // 50, x_step))
+def _detect_header_bottom(width: int, height: int, gray, left: int) -> int:
+    pane_w = width - left
+    if pane_w < 200:
+        return 0
+    x_step = max(1, pane_w // 300)
+    xs = list(range(left + 8, width - max(8, width // 50), x_step))
     if not xs:
-        return None
+        return 0
     minimum = len(xs) * 3 // 4
     header = 0
-    for y in range(max(24, height // 50), min(height // 5, 200)):
+    for y in range(max(24, height // 50), min(height // 4, 220)):
         hits = 0
         for x in xs:
             if abs(gray(x, y) - gray(x, y - 1)) >= 4:
@@ -258,32 +237,24 @@ def detect_chat_pane(width: int, height: int, rgba: bytes | bytearray) -> tuple[
             if header != 0 and y - header > 5:
                 break
             header = y
-    if header <= 0:
+    return header
+
+
+def _detect_input_top_exact(width: int, height: int, gray, left: int, header: int) -> int | None:
+    pane_w = width - left
+    if pane_w < 200:
         return None
-    return left, 0, width - left, header
-
-
-def detect_input_top(width: int, height: int, rgba: bytes | bytearray, left: int, header: int) -> int:
-    """Locate the horizontal divider above WeChat's input box, excluding unsent drafts."""
-    fallback = int(math.floor(height * 0.885))
-    if width < 600 or height < 350:
-        return fallback
-
-    def gray(x: int, y: int) -> int:
-        idx = (y * width + x) * 4
-        return (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8
-
-    x_step = max(1, width // 300)
-    xs = list(range(left + 8, width - width // 50, x_step))
+    x_step = max(1, pane_w // 300)
+    xs = list(range(left + 8, width - max(8, width // 50), x_step))
     if not xs:
-        return fallback
+        return None
     minimum = len(xs) * 4 // 5
     # Restrict search strictly to the bottom input-box band (72%..92% of window height)
     # so horizontal lines inside chat content/images never truncate body OCR.
     lo = max(header + 40, height * 72 // 100)
     hi = min(height - 20, height * 92 // 100)
     if lo >= hi:
-        return fallback
+        return None
     cluster_start = 0
     last_hit = 0
     for y in range(lo, hi):
@@ -298,7 +269,77 @@ def detect_input_top(width: int, height: int, rgba: bytes | bytearray, left: int
             if last_hit == 0 or y - last_hit > 6:
                 cluster_start = y
             last_hit = y
-    return cluster_start if cluster_start > header + 40 else fallback
+    return cluster_start if cluster_start > header + 40 else None
+
+
+def detect_chat_pane(width: int, height: int, rgba: bytes | bytearray) -> tuple[int, int, int, int] | None:
+    """Locate the right chat header rect (x, 0, w-x, header_h), independent of left/right pane ratio."""
+    if width < 360 or height < 300:
+        return None
+
+    def gray(x: int, y: int) -> int:
+        idx = (y * width + x) * 4
+        return (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8
+
+    y_step = max(1, height // 240)
+    ys = list(range(height // 50, height - height // 50, y_step))
+    if not ys:
+        return None
+    required = len(ys) * 3 // 4
+    min_chat_w = max(220, width // 5)
+    scan_start = max(16, width // 50)
+    scan_end = width - min_chat_w
+    clusters: list[list[int]] = []
+    if scan_start < scan_end:
+        for x in range(scan_start, scan_end):
+            hits = 0
+            for y in ys:
+                if abs(gray(x, y) - gray(x - 1, y)) >= 3:
+                    hits += 1
+            if hits >= required:
+                if clusters and x - clusters[-1][1] <= 8:
+                    clusters[-1][1] = x
+                else:
+                    clusters.append([x, x])
+
+    if len(clusters) == 1:
+        left = clusters[0][1] + 1
+    elif len(clusters) == 2:
+        # Support WeChat's 3-column layout (narrow nav rail + session list + chat pane)
+        # regardless of sidebar width ratio, while rejecting unrelated multi-column windows.
+        nav_limit = max(180, width * 22 // 100)
+        if (clusters[0][1] > nav_limit
+                or clusters[1][0] - clusters[0][1] < 60
+                or width - (clusters[1][1] + 1) < min_chat_w):
+            return None
+        left = clusters[1][1] + 1
+    elif not clusters:
+        # Standalone popped-out WeChat chat window: require both real header and input dividers.
+        header = _detect_header_bottom(width, height, gray, 0)
+        if header <= 0 or _detect_input_top_exact(width, height, gray, 0, header) is None:
+            return None
+        return 0, 0, width, header
+    else:
+        return None
+
+    header = _detect_header_bottom(width, height, gray, left)
+    if header <= 0:
+        return None
+    return left, 0, width - left, header
+
+
+def detect_input_top(width: int, height: int, rgba: bytes | bytearray, left: int, header: int) -> int:
+    """Locate the horizontal divider above WeChat's input box, excluding unsent drafts."""
+    fallback = int(math.floor(height * 0.885))
+    if width < 360 or height < 300:
+        return fallback
+
+    def gray(x: int, y: int) -> int:
+        idx = (y * width + x) * 4
+        return (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8
+
+    detected = _detect_input_top_exact(width, height, gray, left, header)
+    return detected if detected is not None else fallback
 
 
 # ---------------------------------------------------------------------------
@@ -631,7 +672,8 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
                     by = 1.0 - (1.0 - r.bbox_y) * logical_canvas_h / height
                     bw = r.bbox_width * roi_w / width
                     bh = r.bbox_height * logical_canvas_h / height
-                    if r.bbox_x * roi_w < width * 0.07:
+                    title_margin = min(pane_w * 0.25, max(header_h * 2.2, 60.0))
+                    if r.bbox_x * roi_w < title_margin:
                         title_passes.add(label)
                     top_rows.append(
                         OCRObservation(
@@ -666,7 +708,7 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
             return None
 
         panel = title.source == "vision-right-validated"
-        x_norm = float(top_rows[0].source.split("@")[1]) if panel else max(0.16, title.bbox_x - 0.004)
+        x_norm = float(top_rows[0].source.split("@")[1]) if panel else max(0.0, title.bbox_x - 0.004)
         body_left = max(pane_x, int(math.floor(width * x_norm)))
         body_w = width - body_left
         body_bottom = detect_input_top(width, height, rgba, pane_x, header_h)
@@ -731,7 +773,7 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
             if on_skip:
                 on_skip("empty_body")
             return None
-        if body_looks_like_group(title.text, visible):
+        if body_looks_like_group(title.text, visible, pane_left=x_norm):
             if on_skip:
                 on_skip("group")
             return None

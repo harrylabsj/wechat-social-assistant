@@ -38,7 +38,7 @@ if (SOURCE_ROOT / "macos_ocr.swift").exists() and os.access(PROJECT_ROOT, os.W_O
     BINARY_ROOT = PROJECT_BINARY_ROOT
 else:
     BINARY_ROOT = Path.home() / "Library" / "Caches" / "wechat-social-assistant" / "bin"
-OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v330"
+OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v340"
 FRONTMOST_BINARY = BINARY_ROOT / "macos_frontmost_app"
 FRONTMOST_WINDOW_BINARY = BINARY_ROOT / "macos_frontmost_window"
 
@@ -429,13 +429,29 @@ def resolve_crop_region(
     elif crop_preset == "none":
         return None
     elif crop_preset == "wechat-chat":
-        width, height = image_size(image_path)
+        # Dynamically detect the chat pane divider and input-box divider instead of
+        # hardcoding a fixed window split ratio.
+        path = Path(image_path)
+        if not path.is_file():
+            return None
+        try:
+            from . import windows_capture
+            width, height, rgba = windows_capture.decode_png_rgba(path.read_bytes())
+        except (OSError, ValueError):
+            return None
+        pane = windows_capture.detect_chat_pane(width, height, rgba)
+        if not pane:
+            return None
+        pane_x, _, pane_w, header_h = pane
+        input_top = windows_capture.detect_input_top(width, height, rgba, pane_x, header_h)
         region = CropRegion(
-            x=round(width * 0.1786),
-            y=round(height * 0.0356),
-            width=round(width * 0.8135),
-            height=round(height * 0.9012),
+            x=pane_x,
+            y=0,
+            width=pane_w,
+            height=max(header_h + 1, min(height, input_top)),
         )
+        _validate_region_inside_image(region, (width, height))
+        return region
     else:
         raise ValueError(f"unknown crop preset: {crop_preset}")
     _validate_region_inside_image(region, image_size(image_path))
@@ -619,7 +635,7 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False, incre
             on_skip(reason)
         return None
     panel = title.source == "vision-right-validated"
-    x = float(top[0].source.split("@")[1]) if panel else max(.16, title.bbox_x - .004)
+    x = float(top[0].source.split("@")[1]) if panel else max(0.0, title.bbox_x - .004)
     search = next((r for r in top if search_anchor(r)), None)
     if crop_only:
         # Fail closed if an older helper ignores the crop-only argument.
@@ -695,7 +711,7 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False, incre
         if on_skip:
             on_skip("empty_body")
         return None
-    if body_looks_like_group(title.text, visible):
+    if body_looks_like_group(title.text, visible, pane_left=x):
         if on_skip:
             on_skip("group")
         return None
@@ -751,7 +767,7 @@ def recognize_crop(path, header):
         )
     if not body:
         return None
-    if body_looks_like_group(title.text, body):
+    if body_looks_like_group(title.text, body, pane_left=left):
         return None
     rows = ((search,) if search else ()) + (title,) + body
     return OCRText("\n".join(r.text for r in rows), rows)

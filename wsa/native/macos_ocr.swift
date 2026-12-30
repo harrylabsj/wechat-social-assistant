@@ -28,61 +28,15 @@ var area = CGRect(x: 0, y: 0, width: width, height: height)
 let args = CommandLine.arguments
 // Only inspect geometry across the whole window. Vision receives no pixels
 // from the navigation rail, conversation list, search field or add button.
-func chatPane(_ image: CGImage) -> CGRect? {
-    let w = image.width, h = image.height
-    guard w >= 600, h >= 350, let ctx = CGContext(data: nil, width: w, height: h,
-        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
-        bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
-    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-    guard let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
-    let step = ctx.bytesPerRow
-    let ys = stride(from: h/50, to: h-h/50, by: max(1,h/240))
-    let required = Array(ys).count * 3 / 4
-    var edges = [Int]()
-    for x in (w/7)..<(w*6/10) {
-        var hits = 0
-        for y in ys {
-            let p = y*step+x
-            if abs(Int(data[p]) - Int(data[p-1])) >= 3 { hits += 1 }
-        }
-        if hits >= required { edges.append(x) }
-    }
-    // A second distant divider could be a different window layout.
-    guard let first = edges.first, let last = edges.last, last-first <= 8 else { return nil }
-    let left = last+1
-    let xs = stride(from: left+8, to: w-w/50, by: max(1,w/300))
-    let minimum = Array(xs).count * 3/4
-    var header = 0
-    for y in max(24,h/50)..<min(h/5,200) {
-        var hits = 0
-        for x in xs {
-            let p = y*step+x
-            if abs(Int(data[p])-Int(data[p-step])) >= 4 { hits += 1 }
-        }
-        if hits >= minimum {
-            if header != 0 && y-header > 5 { break }
-            header = y
-        }
-    }
-    guard header > 0 else { return nil }
-    return CGRect(x: left,y: 0,width: w-left,height: header)
-}
-
-func chatInputTop(_ image: CGImage, left: Int, header: Int) -> Int {
-    let w = image.width, h = image.height
-    let fallback = Int(floor(Double(h) * 0.885))
-    guard w >= 600, h >= 350, let ctx = CGContext(data: nil, width: w, height: h,
-        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
-        bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return fallback }
-    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-    guard let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
-    let step = ctx.bytesPerRow
-    let xs = Array(stride(from: left + 8, to: w - w / 50, by: max(1, w / 300)))
-    guard !xs.isEmpty else { return fallback }
+func detectInputTop(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, left: Int, header: Int) -> Int? {
+    let paneW = w - left
+    guard paneW >= 200 else { return nil }
+    let xs = Array(stride(from: left + 8, to: w - max(8, w / 50), by: max(1, paneW / 300)))
+    guard !xs.isEmpty else { return nil }
     let minimum = xs.count * 4 / 5
     let lo = max(header + 40, h * 72 / 100)
     let hi = min(h - 20, h * 92 / 100)
-    guard lo < hi else { return fallback }
+    guard lo < hi else { return nil }
     var clusterStart = 0
     var lastHit = 0
     for y in lo..<hi {
@@ -107,7 +61,97 @@ func chatInputTop(_ image: CGImage, left: Int, header: Int) -> Int {
             lastHit = y
         }
     }
-    return clusterStart > header + 40 ? clusterStart : fallback
+    return clusterStart > header + 40 ? clusterStart : nil
+}
+
+func detectHeaderBottom(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, left: Int) -> Int {
+    let paneW = w - left
+    guard paneW >= 200 else { return 0 }
+    let xs = Array(stride(from: left + 8, to: w - max(8, w / 50), by: max(1, paneW / 300)))
+    guard !xs.isEmpty else { return 0 }
+    let minimum = xs.count * 3 / 4
+    var header = 0
+    for y in max(24, h / 50)..<min(h / 4, 220) {
+        var hits = 0
+        for x in xs {
+            let p = y * step + x
+            if abs(Int(data[p]) - Int(data[p - step])) >= 4 { hits += 1 }
+        }
+        if hits >= minimum {
+            if header != 0 && y - header > 5 { break }
+            header = y
+        }
+    }
+    return header
+}
+
+func chatPane(_ image: CGImage) -> CGRect? {
+    let w = image.width, h = image.height
+    guard w >= 360, h >= 300, let ctx = CGContext(data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    guard let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+    let step = ctx.bytesPerRow
+    let ys = Array(stride(from: h / 50, to: h - h / 50, by: max(1, h / 240)))
+    guard !ys.isEmpty else { return nil }
+    let required = ys.count * 3 / 4
+    let minChatW = max(220, w / 5)
+    let scanStart = max(16, w / 50)
+    let scanEnd = w - minChatW
+    var clusters: [(first: Int, last: Int)] = []
+    if scanStart < scanEnd {
+        for x in scanStart..<scanEnd {
+            var hits = 0
+            for y in ys {
+                let p = y * step + x
+                if abs(Int(data[p]) - Int(data[p - 1])) >= 3 { hits += 1 }
+            }
+            if hits >= required {
+                if let last = clusters.last, x - last.last <= 8 {
+                    clusters[clusters.count - 1].last = x
+                } else {
+                    clusters.append((x, x))
+                }
+            }
+        }
+    }
+    let left: Int
+    if clusters.count == 1 {
+        left = clusters[0].last + 1
+    } else if clusters.count == 2 {
+        // Allow WeChat's standard 3-column layout (narrow left nav rail + session list + chat pane)
+        // regardless of sidebar width ratio, while still rejecting unrelated multi-column windows.
+        let navLimit = max(180, w * 22 / 100)
+        guard clusters[0].last <= navLimit,
+              clusters[1].first - clusters[0].last >= 60,
+              w - (clusters[1].last + 1) >= minChatW else { return nil }
+        left = clusters[1].last + 1
+    } else if clusters.isEmpty {
+        // Standalone popped-out WeChat chat window: require both real header and input dividers.
+        let header = detectHeaderBottom(data: data, w: w, h: h, step: step, left: 0)
+        guard header > 0,
+              detectInputTop(data: data, w: w, h: h, step: step, left: 0, header: header) != nil else {
+            return nil
+        }
+        return CGRect(x: 0, y: 0, width: w, height: header)
+    } else {
+        return nil
+    }
+    let header = detectHeaderBottom(data: data, w: w, h: h, step: step, left: left)
+    guard header > 0 else { return nil }
+    return CGRect(x: left, y: 0, width: w - left, height: header)
+}
+
+func chatInputTop(_ image: CGImage, left: Int, header: Int) -> Int {
+    let w = image.width, h = image.height
+    let fallback = Int(floor(Double(h) * 0.885))
+    guard w >= 360, h >= 300, let ctx = CGContext(data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return fallback }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    guard let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
+    return detectInputTop(data: data, w: w, h: h, step: ctx.bytesPerRow, left: left, header: header) ?? fallback
 }
 
 let pane = args.count == 2 ? nil : chatPane(cgImage)
@@ -115,8 +159,9 @@ if args.count == 3 && args[2] == "header" {
     guard let panel = pane else { exit(0) }
     area = panel
 } else if args.count == 5 && args[2] == "body",
-          let x = Double(args[3]), x >= 0.14 && x <= 0.61, let panel = pane {
+          let x = Double(args[3]), x >= 0.0 && x <= 0.80, let panel = pane {
     let left = max(panel.minX, floor(width * CGFloat(x)))
+    guard width - left >= 160 else { exit(64) }
     let inputTop = CGFloat(chatInputTop(cgImage, left: Int(panel.minX), header: Int(panel.height)))
     area = CGRect(x: left, y: panel.height, width: width-left,
                   height: max(1, inputTop - panel.height))
@@ -177,7 +222,8 @@ if args.count == 3 && args[2] == "header" {
             let box = BoundingBox(x: Double((area.minX+b.minX*roi.width)/width),
                 y: Double(1-(1-b.minY)*CGFloat(canvasHeight)/height),
                 width: Double(b.width*roi.width/width),height: Double(b.height*CGFloat(canvasHeight)/height))
-            if b.minX*roi.width < width*0.07 { titlePasses.insert(label) }
+            let titleMargin = min(area.width * 0.25, max(area.height * 2.2, 60))
+            if b.minX * roi.width < titleMargin { titlePasses.insert(label) }
             let source = "right-" + label + "@" + String(Double(area.minX/width))
             let row = OCRObservation(text:text,confidence:r.confidence,bbox:box,source:source)
             print(String(decoding: try encoder.encode(row),as:UTF8.self))

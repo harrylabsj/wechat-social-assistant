@@ -26,7 +26,7 @@ def acceptable(name):
 def group_header(rows):
     # Vision can split "标题", "（", "１２", "）" into separate observations.
     text = "".join(r.text for r in sorted((r for r in rows if r.bbox), key=lambda r:r.bbox_x)
-                   if r.bbox and .16 <= r.bbox_x < .94 and r.bbox_y >= .94)
+                   if r.bbox and 0.0 <= r.bbox_x < .96 and r.bbox_y >= .94 and not search_anchor(r))
     text = "".join(unicodedata.normalize("NFKC", text).split())
     return bool(re.search(r"\(\d+\)|群聊|群公告|群成员", text))
 
@@ -35,9 +35,10 @@ _GROUP_AT = re.compile(r"(?:^|[\s，。！？、；：(\[（【])@(?![A-Za-z0-9.
 _TIME_LINE = re.compile(r"^(?:昨天|前天|今天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}[年/-]\d{1,2}[月/-]\d{1,2}|\d{1,2}[:：]\d{2}|上午|下午|凌晨|晚上)+$")
 
 
-def body_looks_like_group(title_text, rows):
+def body_looks_like_group(title_text, rows, *, pane_left: float | None = None):
     """Detect unmistakable group-chat cues in body OCR when header count was missed."""
     norm_title = "".join(unicodedata.normalize("NFKC", title_text or "").split()).casefold()
+    pane_w = max(0.2, 1.0 - pane_left) if pane_left is not None else None
     left_rows = []
     for r in rows:
         text = (r.text or "").strip()
@@ -45,8 +46,13 @@ def body_looks_like_group(title_text, rows):
             continue
         if _GROUP_AT.search(text):
             return True
-        if r.bbox and r.bbox_x <= .45:
-            left_rows.append(r)
+        if r.bbox:
+            if pane_left is not None and pane_w is not None:
+                rel_x = (r.bbox_x - pane_left) / pane_w
+                if -0.01 <= rel_x <= 0.35:
+                    left_rows.append(r)
+            elif r.bbox_x <= .45:
+                left_rows.append(r)
 
     # In 1-on-1 chats WeChat never renders sender nicknames above left bubbles.
     # Detect distinct short sender-label lines aligned just above left bubbles.
@@ -58,7 +64,8 @@ def body_looks_like_group(title_text, rows):
             continue
         if re.search(r"[。！？!?，,；;：:…]", text):
             continue
-        if r.bbox_height > .022 or r.bbox_width > .22:
+        max_nick_w = 0.35 * pane_w if pane_w is not None else 0.22
+        if r.bbox_height > .022 or r.bbox_width > max_nick_w:
             continue
         # Must sit directly above a following left-aligned bubble row.
         has_bubble_below = False
@@ -79,7 +86,7 @@ def body_looks_like_group(title_text, rows):
 
 
 def search_anchor(row):
-    return (row.bbox and row.bbox_x < .2 and row.bbox_y >= .94
+    return (row.bbox and row.bbox_x < .65 and row.bbox_y >= .94
             and ("搜索" in row.text or row.text.lower().endswith("search")))
 
 
@@ -93,7 +100,7 @@ def _right_header(rows):
             boundary = float(left)
         except ValueError:
             return None, "missing_divider"
-        if not row.bbox or not .14 <= boundary <= .61 or row.bbox_x < boundary-.001:
+        if not row.bbox or not 0.0 <= boundary <= .80 or row.bbox_x < boundary-.001:
             return None, "missing_divider"
         scans.setdefault(label, []).append(row)
     votes = {}
@@ -103,8 +110,10 @@ def _right_header(rows):
         if re.search(r"\(\d+\)|群聊|群公告|群成员", "".join(text.split())):
             return None, "group"
         left = float(lines[0].source.partition("@")[2])
+        pane_w = max(0.2, 1.0 - left)
         # Keep toolbar glyphs out of the name, while a count anywhere still vetoes it.
-        near = [r for r in lines if r.bbox_x < left + .07]
+        # Use right-pane relative margin so ultra-wide and narrow windows behave identically.
+        near = [r for r in lines if (r.bbox_x - left) / pane_w < .18]
         if not near:
             continue
         first = near[0]
@@ -116,7 +125,7 @@ def _right_header(rows):
         if not acceptable(name):
             return None, "system"
         if any(re.search(r"[()（）群]|\d+[人位]", r.text)
-               and r.bbox_x < first.bbox_x + first.bbox_width + .06 for r in lines[1:]):
+               and r.bbox_x < first.bbox_x + first.bbox_width + max(.04, .08 * pane_w) for r in lines[1:]):
             return None, "ambiguous_marker"
         if len(near) > 1 and any(clean_title(r.text) for r in near[1:]):
             continue
@@ -168,17 +177,19 @@ def resolve_header(rows):
     # The original full-width pass must see the title area. A narrow crop
     # alone cannot rule out a count suffix on a long group name.
     native = any(k.startswith(("vision-wide", "vision-title", "vision-focus", "vision-strip")) for k in scans if any(not search_anchor(r) for r in scans[k]))
+    search_rows = [r for r in top if search_anchor(r)]
+    min_title_x = max((r.bbox_x + r.bbox_width for r in search_rows), default=0.0)
     candidates = []
     uncertain = []
     for row in top:
-        if not .16 <= row.bbox_x < .94 or search_anchor(row):
+        if not 0.0 <= row.bbox_x < .96 or search_anchor(row):
             continue
         if re.search(r"[()（）群]|\d+[人位]|聊天记录", row.text):
             if not native or (row.confidence or 0) >= .5 or re.search(r"群|聊天记录|\d+[人位]", row.text):
                 return None, "ambiguous_marker"
             uncertain.append(row)
             continue
-        if not .19 <= row.bbox_x <= .46 or not clean_title(row.text):
+        if not min_title_x <= row.bbox_x <= .82 or not clean_title(row.text):
             continue
         if not acceptable(row.text):
             return None, "system"

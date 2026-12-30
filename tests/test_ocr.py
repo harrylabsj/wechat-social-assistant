@@ -193,13 +193,37 @@ class FrontmostAppTests(unittest.TestCase):
     def test_parse_crop_spec_accepts_x_y_width_height(self):
         self.assertEqual(CropRegion(x=540, y=70, width=2460, height=1770), parse_crop_spec("540,70,2460,1770"))
 
-    @patch("wsa.ocr.image_size")
-    def test_resolve_wechat_chat_crop_preset(self, image_size):
-        image_size.return_value = (3024, 1964)
+    def test_resolve_wechat_chat_crop_preset_adapts_to_window_ratio(self):
+        from wsa import windows_capture
 
-        region = resolve_crop_region(Path("/tmp/example.png"), crop_preset="wechat-chat")
+        def make_png(width: int, height: int, divider_x: int, header_y: int, input_y: int) -> bytes:
+            rgba = bytearray([245] * (width * height * 4))
+            for i in range(3, len(rgba), 4):
+                rgba[i] = 255
+            for y in range(height):
+                for x in range(divider_x):
+                    idx = (y * width + x) * 4
+                    rgba[idx] = rgba[idx + 1] = rgba[idx + 2] = 230
+                idx = (y * width + divider_x) * 4
+                rgba[idx] = rgba[idx + 1] = rgba[idx + 2] = 200
+            for x in range(divider_x + 1, width):
+                idx = (header_y * width + x) * 4
+                rgba[idx] = rgba[idx + 1] = rgba[idx + 2] = 210
+                idx2 = (input_y * width + x) * 4
+                rgba[idx2] = rgba[idx2 + 1] = rgba[idx2 + 2] = 210
+            return windows_capture.encode_png_rgba(width, height, rgba)
 
-        self.assertEqual(CropRegion(x=540, y=70, width=2460, height=1770), region)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for divider_x in (100, 300, 560):
+                p = Path(tmpdir) / f"wechat-{divider_x}.png"
+                p.write_bytes(make_png(1000, 700, divider_x, 60, 590))
+                region = resolve_crop_region(p, crop_preset="wechat-chat")
+                self.assertIsNotNone(region)
+                self.assertIn(region.x, (divider_x + 1, divider_x + 2))
+                self.assertEqual(region.width, 1000 - region.x)
+                self.assertIn(region.height, (590, 591))
+            missing = Path(tmpdir) / "missing.png"
+            self.assertIsNone(resolve_crop_region(missing, crop_preset="wechat-chat"))
 
 
     @patch("wsa.ocr.platform.system", return_value="Darwin")
