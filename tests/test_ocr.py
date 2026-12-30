@@ -223,7 +223,8 @@ class FrontmostAppTests(unittest.TestCase):
                 self.assertEqual(region.width, 1000 - region.x)
                 self.assertIn(region.height, (590, 591))
             missing = Path(tmpdir) / "missing.png"
-            self.assertIsNone(resolve_crop_region(missing, crop_preset="wechat-chat"))
+            with self.assertRaises(CaptureError):
+                resolve_crop_region(missing, crop_preset="wechat-chat")
 
 
     @patch("wsa.ocr.platform.system", return_value="Darwin")

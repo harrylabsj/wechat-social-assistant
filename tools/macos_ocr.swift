@@ -34,12 +34,13 @@ func detectInputTop(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, left:
     let xs = Array(stride(from: left + 8, to: w - max(8, w / 50), by: max(1, paneW / 300)))
     guard !xs.isEmpty else { return nil }
     let minimum = xs.count * 4 / 5
-    let lo = max(header + 40, h * 72 / 100)
-    let hi = min(h - 20, h * 92 / 100)
+    // Require a pane-spanning separator, even for a resized composer.
+    let lo = header + 41, hi = h - 20
     guard lo < hi else { return nil }
-    var clusterStart = 0
-    var lastHit = 0
     for y in lo..<hi {
+        let l = y * step + left + 3, r = y * step + w - 4
+        guard abs(Int(data[l]) - Int(data[l - step])) >= 4,
+              abs(Int(data[r]) - Int(data[r - step])) >= 4 else { continue }
         var rowGrays: [Int] = []
         rowGrays.reserveCapacity(xs.count)
         var hits = 0
@@ -55,13 +56,10 @@ func detectInputTop(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, left:
             var uniform = 0
             for g in rowGrays where abs(g - med) <= 6 { uniform += 1 }
             if uniform < minimum { continue }
-            if lastHit == 0 || y - lastHit > 6 {
-                clusterStart = y
-            }
-            lastHit = y
+            return y
         }
     }
-    return clusterStart > header + 40 ? clusterStart : nil
+    return nil
 }
 
 func detectHeaderBottom(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, left: Int) -> Int {
@@ -72,6 +70,8 @@ func detectHeaderBottom(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, l
     let minimum = xs.count * 3 / 4
     var header = 0
     for y in max(24, h / 50)..<min(h / 4, 220) {
+        let edge = y * step + left + 3
+        guard abs(Int(data[edge]) - Int(data[edge - step])) >= 4 else { continue }
         var hits = 0
         for x in xs {
             let p = y * step + x
@@ -85,7 +85,7 @@ func detectHeaderBottom(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, l
     return header
 }
 
-func chatPane(_ image: CGImage) -> CGRect? {
+func chatPane(_ image: CGImage) -> (header: CGRect, inputTop: CGFloat)? {
     let w = image.width, h = image.height
     guard w >= 360, h >= 300, let ctx = CGContext(data: nil, width: w, height: h,
         bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
@@ -105,7 +105,7 @@ func chatPane(_ image: CGImage) -> CGRect? {
             var hits = 0
             for y in ys {
                 let p = y * step + x
-                if abs(Int(data[p]) - Int(data[p - 1])) >= 3 { hits += 1 }
+                if abs(Int(data[p]) - Int(data[p - 1])) >= 2 { hits += 1 }
             }
             if hits >= required {
                 if let last = clusters.last, x - last.last <= 8 {
@@ -128,43 +128,28 @@ func chatPane(_ image: CGImage) -> CGRect? {
               w - (clusters[1].last + 1) >= minChatW else { return nil }
         left = clusters[1].last + 1
     } else if clusters.isEmpty {
-        // Standalone popped-out WeChat chat window: require both real header and input dividers.
-        let header = detectHeaderBottom(data: data, w: w, h: h, step: step, left: 0)
-        guard header > 0,
-              detectInputTop(data: data, w: w, h: h, step: step, left: 0, header: header) != nil else {
-            return nil
-        }
-        return CGRect(x: 0, y: 0, width: w, height: header)
+        // Independent windows must pass the same edge checks as split windows.
+        left = 0
     } else {
         return nil
     }
     let header = detectHeaderBottom(data: data, w: w, h: h, step: step, left: left)
-    guard header > 0 else { return nil }
-    return CGRect(x: left, y: 0, width: w - left, height: header)
-}
-
-func chatInputTop(_ image: CGImage, left: Int, header: Int) -> Int {
-    let w = image.width, h = image.height
-    let fallback = Int(floor(Double(h) * 0.885))
-    guard w >= 360, h >= 300, let ctx = CGContext(data: nil, width: w, height: h,
-        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
-        bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return fallback }
-    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-    guard let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
-    return detectInputTop(data: data, w: w, h: h, step: ctx.bytesPerRow, left: left, header: header) ?? fallback
+    guard header > 0,
+          let input = detectInputTop(data: data, w: w, h: h, step: step, left: left, header: header)
+          else { return nil }
+    return (CGRect(x: left, y: 0, width: w - left, height: header), CGFloat(input))
 }
 
 let pane = args.count == 2 ? nil : chatPane(cgImage)
 if args.count == 3 && args[2] == "header" {
     guard let panel = pane else { exit(0) }
-    area = panel
+    area = panel.header
 } else if args.count == 5 && args[2] == "body",
           let x = Double(args[3]), x >= 0.0 && x <= 0.80, let panel = pane {
-    let left = max(panel.minX, floor(width * CGFloat(x)))
+    let left = max(panel.header.minX, floor(width * CGFloat(x)))
     guard width - left >= 160 else { exit(64) }
-    let inputTop = CGFloat(chatInputTop(cgImage, left: Int(panel.minX), header: Int(panel.height)))
-    area = CGRect(x: left, y: panel.height, width: width-left,
-                  height: max(1, inputTop - panel.height))
+    area = CGRect(x: left, y: panel.header.height, width: width-left,
+                  height: panel.inputTop - panel.header.height)
     // Incremental requests can only shrink the independently validated chat pane.
     if args[4].hasPrefix("tail:") {
         guard let top = Int(args[4].dropFirst(5)), CGFloat(top) >= area.minY,

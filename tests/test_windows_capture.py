@@ -29,6 +29,8 @@ def _make_wechat_window_png(width: int = 800, height: int = 600, divider_x: int 
     for x in range(divider_x + 1, width):
         idx = (header_y * width + x) * 4
         rgba[idx] = rgba[idx + 1] = rgba[idx + 2] = 210
+        start = ((height - 70) * width + x) * 4
+        rgba[start:start + 3] = bytes([210] * 3)
     return windows_capture.encode_png_rgba(width, height, rgba)
 
 

@@ -115,7 +115,11 @@ class OcrUnwrapAndInputBoxTests(unittest.TestCase):
             for x in range(250, w - 10):
                 idx = (line_y * w + x) * 4
                 rgba[idx] = rgba[idx + 1] = rgba[idx + 2] = 180
-            self.assertEqual(windows_capture.detect_input_top(w, h, rgba, left=240, header=60), 531, line_y)
+            self.assertIsNone(windows_capture.detect_input_top(w, h, rgba, left=240, header=60))
+            for x in range(240, w):
+                offset = (510 * w + x) * 4
+                rgba[offset:offset+3] = bytes([180] * 3)
+            self.assertEqual(windows_capture.detect_input_top(w, h, rgba, left=240, header=60), 510)
         d = timeline.Bubble("转你500元吧", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
         e = timeline.Bubble("转你800元吧", "incoming", "", ("2026-12-23T10:36", "anchor"), (1,), "星期三 10:36")
         self.assertFalse(timeline.equivalent(d, e))

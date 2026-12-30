@@ -28,7 +28,7 @@ _MEM_CACHE: dict[str, list[dict]] = {}
 
 def _cache_dir() -> Path | None:
     try:
-        d = Path.home() / "Library/Caches/wechat-social-assistant" / "bubble-boxes-v5"
+        d = Path.home() / "Library/Caches/wechat-social-assistant" / "bubble-boxes-v6"
         secure_directory(d)
         return d
     except OSError:
@@ -214,88 +214,13 @@ def _detect_pane_from_planes(W: int, H: int, planes) -> tuple[int, int, int] | N
         rp, gp, bp = planes[y]
         return (rp[x] * 77 + gp[x] * 150 + bp[x] * 29) >> 8
 
-    def header_bottom(left: int) -> int:
-        pane_w = W - left
-        if pane_w < 200:
-            return 0
-        xs = list(range(left + 8, W - max(8, W // 50), max(1, pane_w // 300)))
-        if not xs:
-            return 0
-        minimum = len(xs) * 3 // 4
-        hdr = 0
-        for y in range(max(24, H // 50), min(H // 4, 220)):
-            hits = sum(1 for x in xs if abs(gray(x, y) - gray(x, y - 1)) >= 4)
-            if hits >= minimum:
-                if hdr != 0 and y - hdr > 5:
-                    break
-                hdr = y
-        return hdr
-
-    def input_top_exact(left: int, hdr: int) -> int | None:
-        pane_w = W - left
-        if pane_w < 200:
-            return None
-        xs = list(range(left + 8, W - max(8, W // 50), max(1, pane_w // 300)))
-        if not xs:
-            return None
-        minimum = len(xs) * 4 // 5
-        lo = max(hdr + 40, H * 72 // 100)
-        hi = min(H - 20, H * 92 // 100)
-        if lo >= hi:
-            return None
-        cluster_start = 0
-        last_hit = 0
-        for y in range(lo, hi):
-            row_grays = [gray(x, y) for x in xs]
-            hits = sum(1 for x, g in zip(xs, row_grays) if abs(g - gray(x, y - 1)) >= 4)
-            if hits >= minimum:
-                med = sorted(row_grays)[len(row_grays) // 2]
-                if sum(1 for g in row_grays if abs(g - med) <= 6) < minimum:
-                    continue
-                if last_hit == 0 or y - last_hit > 6:
-                    cluster_start = y
-                last_hit = y
-        return cluster_start if cluster_start > hdr + 40 else None
-
-    ys = list(range(H // 50, H - H // 50, max(1, H // 240)))
-    if not ys:
+    from .windows_capture import _chat_pane_gray, _detect_input_top_exact
+    pane = _chat_pane_gray(W, H, gray)
+    if not pane:
         return None
-    required = len(ys) * 3 // 4
-    min_chat_w = max(220, W // 5)
-    scan_start = max(16, W // 50)
-    scan_end = W - min_chat_w
-    clusters: list[list[int]] = []
-    if scan_start < scan_end:
-        for x in range(scan_start, scan_end):
-            hits = sum(1 for y in ys if abs(gray(x, y) - gray(x - 1, y)) >= 3)
-            if hits >= required:
-                if clusters and x - clusters[-1][1] <= 8:
-                    clusters[-1][1] = x
-                else:
-                    clusters.append([x, x])
-    if len(clusters) == 1:
-        left = clusters[0][1] + 1
-    elif len(clusters) == 2:
-        nav_limit = max(180, W * 22 // 100)
-        if (clusters[0][1] > nav_limit
-                or clusters[1][0] - clusters[0][1] < 60
-                or W - (clusters[1][1] + 1) < min_chat_w):
-            return None
-        left = clusters[1][1] + 1
-    elif not clusters:
-        hdr = header_bottom(0)
-        inp = input_top_exact(0, hdr) if hdr > 0 else None
-        if hdr <= 0 or inp is None:
-            return None
-        return 0, hdr, inp
-    else:
-        return None
-
-    hdr = header_bottom(left)
-    if hdr <= 0:
-        return None
-    inp = input_top_exact(left, hdr)
-    return left, hdr, inp if inp is not None else int(H * 0.885)
+    left, _, _, header = pane
+    bottom = _detect_input_top_exact(W, H, gray, left, header)
+    return (left, header, bottom) if bottom is not None else None
 
 
 def detect_bubble_boxes(
@@ -311,7 +236,7 @@ def detect_bubble_boxes(
     except OSError:
         return None if transient else []
     pane_key = "" if pane_left is None else f":{pane_left:.4f}"
-    key = hashlib.sha256(f"5:{p.resolve()}:{st.st_size}:{st.st_mtime_ns}{pane_key}".encode()).hexdigest()[:24]
+    key = hashlib.sha256(f"6:{p.resolve()}:{st.st_size}:{st.st_mtime_ns}{pane_key}".encode()).hexdigest()[:24]
     if not transient and key in _MEM_CACHE:
         return _MEM_CACHE[key]
     cdir = None if transient else _cache_dir()
@@ -369,15 +294,15 @@ def _detect_from_planes(
         gy0, gy1 = 0, H
     else:
         detected = _detect_pane_from_planes(W, H, planes)
-        if pane_left is not None and 0.0 <= pane_left <= 0.85:
-            pane_x = int(round(pane_left * W))
-            gy0 = detected[1] if detected is not None else int(.08 * H)
-            gy1 = detected[2] if detected is not None else int(.885 * H)
-        elif detected is not None:
-            pane_x, gy0, gy1 = detected
+        if detected is None:
+            # Geometry only for images without window chrome. This never
+            # selects text for OCR or changes the retained screenshot.
+            pane_x = int(round((pane_left or 0) * W))
+            gy0, gy1 = 0, H
         else:
-            pane_x = 0
-            gy0, gy1 = int(.09 * H), int(.88 * H)
+            pane_x, gy0, gy1 = detected
+            if pane_left is not None and 0.0 <= pane_left <= 0.85:
+                pane_x = max(pane_x, int(round(pane_left * W)))
     pane_w = max(1, W - pane_x)
     gx0 = pane_x + int(.035 * pane_w)
     gx1 = pane_x + int(.97 * pane_w)

@@ -9,7 +9,7 @@ lets callers fall back to Vision OCR when the tree is unavailable or empty.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -166,6 +166,10 @@ class MacOSScreenCaptureKitConnector:
     name = "macos-screencapturekit"
 
     def capture(self, request: CaptureRequest) -> Path:
+        if request.crop_preset == "wechat-chat" and not request.crop:
+            from .ocr import _capture_chat_only
+            return _capture_chat_only(request.output_path, lambda frame: self.capture(
+                replace(request, output_path=frame, crop_preset="none")))
         if platform.system() != "Darwin":
             raise RuntimeError("ScreenCaptureKit currently supports macOS only")
         try:
@@ -269,6 +273,10 @@ class WindowsWindowCaptureConnector:
     name = "windows-window-capture"
 
     def capture(self, request: CaptureRequest) -> Path:
+        if request.crop_preset == "wechat-chat" and not request.crop:
+            from .ocr import _capture_chat_only
+            return _capture_chat_only(request.output_path, lambda frame: self.capture(
+                replace(request, output_path=frame, crop_preset="none")))
         from . import windows_capture
         from .ocr import crop_image, frontmost_window_id, resolve_crop_region
 
@@ -292,6 +300,10 @@ class WindowsScreenCaptureConnector:
     name = "windows-screen-capture"
 
     def capture(self, request: CaptureRequest) -> Path:
+        if request.crop_preset == "wechat-chat" and not request.crop:
+            from .ocr import _capture_chat_only
+            return _capture_chat_only(request.output_path, lambda frame: self.capture(
+                replace(request, output_path=frame, crop_preset="none")))
         from . import windows_capture
         from .ocr import crop_image, resolve_crop_region
 

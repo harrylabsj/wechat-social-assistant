@@ -5,6 +5,7 @@ from pathlib import Path
 import platform
 import subprocess
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import unittest
 
 from wsa import bubble_pixels, direct, layout, ocr, timeline, windows_capture
@@ -57,6 +58,73 @@ def _make_wechat_png(
 
 
 class WindowRatioIndependenceTests(unittest.TestCase):
+    def test_chat_preset_never_returns_or_leaves_uncropped_capture(self):
+        raw = _make_wechat_png(1000, 700, dividers=(105, 340, 650), input_y=600)
+        def capture(args, **kwargs):
+            Path(args[-1]).write_bytes(raw)
+            return subprocess.CompletedProcess(args, 0)
+        with TemporaryDirectory() as tmp, patch.object(ocr, "_run", side_effect=capture):
+            target = Path(tmp) / "target.png"
+            target.write_bytes(b"previous")
+            with self.assertRaises(ocr.CaptureError):
+                ocr._capture_screenshot_legacy(target, mode="window", window_id=123, crop_preset="wechat-chat")
+            self.assertEqual(target.read_bytes(), b"previous")
+            self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+    def test_crop_keeps_only_the_chat_marker(self):
+        from wsa import connectors
+        raw = _make_wechat_png(1000, 700, dividers=(150,), input_y=460, bubbles=(
+            (4, 80, 130, 160, "green"), (500, 650, 530, 590, "green"),
+            (550, 600, 180, 212, "green"),
+        ))
+        def capture(path, *args):
+            path.write_bytes(raw)
+            return path
+
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp) / "chat.png"
+            request = connectors.CaptureRequest(target, window_id=123, crop_preset="wechat-chat")
+            for backend, func in [(connectors.WindowsWindowCaptureConnector(), "capture_window_png"),
+                                  (connectors.WindowsScreenCaptureConnector(), "capture_screen_png")]:
+                with patch("platform.system", return_value="Windows"), patch.object(windows_capture, func, capture):
+                    self.assertEqual(backend.capture(request), target)
+                    w, h, pixels = windows_capture.decode_png_rgba(target.read_bytes())
+                    self.assertEqual((w, h), (848, 460))
+                    self.assertEqual(pixels.count(bytes([176, 240, 167, 255])), 50 * 32)
+            if platform.system() == "Darwin":
+                ocr._capture_chat_only(target, capture)
+                w, h, pixels = windows_capture.decode_png_rgba(target.read_bytes())
+                self.assertEqual((w, h), (848, 460))
+                self.assertEqual(sum(pixels[i+1] > pixels[i]+30 for i in range(0, len(pixels), 4)), 50 * 32)
+
+    def test_weak_sidebar_and_resized_input_boundaries(self):
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "test.png"
+            for contrast, divider in [(2, 600), (0, 600), (18, 460), (18, None)]:
+                with self.subTest(contrast=contrast, divider=divider):
+                    w, h, rgba = windows_capture.decode_png_rgba(
+                        _make_wechat_png(1000, 700, dividers=(150,), input_y=divider))
+                    for y in range(h):
+                        start = y * w * 4
+                        rgba[start:start + 151 * 4] = bytes([250 - contrast] * 3 + [255]) * 151
+                    p.write_bytes(windows_capture.encode_png_rgba(w, h, rgba))
+                    if contrast == 0 or divider is None:
+                        with self.assertRaises(ocr.CaptureError):
+                            ocr.resolve_crop_region(p, crop_preset="wechat-chat")
+                    else:
+                        region = ocr.resolve_crop_region(p, crop_preset="wechat-chat")
+                        self.assertGreaterEqual(region.x, 151)
+                        self.assertEqual(region.height, divider)
+                    if platform.system() == "Darwin":
+                        result = subprocess.run([str(ocr.ensure_ocr_helper()), str(p), "body", "0", "crop"])
+                        if contrast == 0 or divider is None:
+                            self.assertNotEqual(result.returncode, 0)
+                        else:
+                            self.assertEqual(result.returncode, 0)
+                            cw, ch = windows_capture.png_image_size(p)
+                            self.assertLessEqual(cw, 849)
+                            self.assertEqual(ch, divider - 61)
+
     def test_detect_chat_pane_across_arbitrary_left_right_ratios(self):
         cases = [
             # (label, w, h, dividers, header_y, input_y, expected_left_range)

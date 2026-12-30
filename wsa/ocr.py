@@ -7,12 +7,14 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
+import zlib
 
 from .observations import OCRObservation, observation_from_mapping
-from .settings import secure_directory, secure_file
+from .settings import ensure_output_directory, secure_directory, secure_file
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +40,7 @@ if (SOURCE_ROOT / "macos_ocr.swift").exists() and os.access(PROJECT_ROOT, os.W_O
     BINARY_ROOT = PROJECT_BINARY_ROOT
 else:
     BINARY_ROOT = Path.home() / "Library" / "Caches" / "wechat-social-assistant" / "bin"
-OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v340"
+OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v341"
 FRONTMOST_BINARY = BINARY_ROOT / "macos_frontmost_app"
 FRONTMOST_WINDOW_BINARY = BINARY_ROOT / "macos_frontmost_window"
 
@@ -203,6 +205,23 @@ def accessibility_text_capture(*, stable_frames: int = 1, stable_interval: float
         raise CaptureError(str(exc)) from exc
 
 
+def _capture_chat_only(output_path, capture):
+    """Publish only a validated crop. Discard the private raw frame on any error."""
+    target = Path(output_path)
+    ensure_output_directory(target.parent)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        frame = Path(tmp) / "frame.png"
+        capture(frame)
+        region = resolve_crop_region(frame, crop_preset="wechat-chat")
+        if region is None:
+            raise CaptureError("无法确认聊天区域", stage="capture", code="missing_divider")
+        crop_image(frame, region)
+        if image_size(frame) != (region.width, region.height):
+            raise CaptureError("裁剪尺寸异常", stage="capture", code="crop_mismatch")
+        secure_file(frame).replace(target)
+    return target
+
+
 def _capture_screenshot_legacy(
     output_path: Path | str,
     *,
@@ -211,6 +230,9 @@ def _capture_screenshot_legacy(
     crop_preset: str = "none",
     window_id: int | None = None,
 ) -> Path:
+    if crop_preset == "wechat-chat" and not crop:
+        return _capture_chat_only(output_path, lambda frame: _capture_screenshot_legacy(
+            frame, mode=mode, window_id=window_id))
     path = Path(output_path)
     secure_directory(path.parent)
     args = ["screencapture", "-x", "-o"]
@@ -432,18 +454,18 @@ def resolve_crop_region(
         # Dynamically detect the chat pane divider and input-box divider instead of
         # hardcoding a fixed window split ratio.
         path = Path(image_path)
-        if not path.is_file():
-            return None
         try:
             from . import windows_capture
             width, height, rgba = windows_capture.decode_png_rgba(path.read_bytes())
-        except (OSError, ValueError):
-            return None
+        except (OSError, ValueError, struct.error, zlib.error) as exc:
+            raise CaptureError("无法读取窗口截图", stage="capture", code="invalid_image") from exc
         pane = windows_capture.detect_chat_pane(width, height, rgba)
         if not pane:
-            return None
+            raise CaptureError("无法确认聊天分栏", stage="capture", code="missing_divider")
         pane_x, _, pane_w, header_h = pane
         input_top = windows_capture.detect_input_top(width, height, rgba, pane_x, header_h)
+        if input_top is None:
+            raise CaptureError("无法确认输入框边界", stage="capture", code="missing_divider")
         region = CropRegion(
             x=pane_x,
             y=0,
@@ -639,7 +661,6 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False, incre
     search = next((r for r in top if search_anchor(r)), None)
     if crop_only:
         # Fail closed if an older helper ignores the crop-only argument.
-        import struct
         with Path(image_path).open("rb") as handle:
             old_width, old_height = struct.unpack(">II", handle.read(24)[16:])
         scan("body", str(x), "crop")
@@ -660,6 +681,8 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False, incre
             px, _, pw, ph = pane
             b_left = max(px, int(img_w * x))
             b_bottom = windows_capture.detect_input_top(img_w, img_h, img_rgba, px, ph)
+            if b_bottom is None:
+                return None
             if img_w - b_left > 200 and b_bottom - ph > 120:
                 cw, ch, crop_buf = windows_capture.crop_rgba(img_w, img_h, img_rgba, b_left, ph, img_w - b_left, b_bottom - ph)
                 detected_emojis, masked_crop = emoji_vision.detect_and_mask_emojis(
@@ -812,6 +835,8 @@ def ocr_group_window(image_path: Path | str) -> tuple[str, float, tuple[OCRObser
             px, _, _, ph = pane
             b_left = max(px, int(img_w * pane_left))
             b_bottom = windows_capture.detect_input_top(img_w, img_h, img_rgba, px, ph)
+            if b_bottom is None:
+                return None
             if img_w - b_left > 200 and b_bottom - ph > 120:
                 cw, ch, crop_buf = windows_capture.crop_rgba(img_w, img_h, img_rgba, b_left, ph, img_w - b_left, b_bottom - ph)
                 detected_emojis, masked_crop = emoji_vision.detect_and_mask_emojis(

@@ -229,6 +229,8 @@ def _detect_header_bottom(width: int, height: int, gray, left: int) -> int:
     minimum = len(xs) * 3 // 4
     header = 0
     for y in range(max(24, height // 50), min(height // 4, 220)):
+        if abs(gray(left + 3, y) - gray(left + 3, y - 1)) < 4:
+            continue
         hits = 0
         for x in xs:
             if abs(gray(x, y) - gray(x, y - 1)) >= 4:
@@ -249,15 +251,12 @@ def _detect_input_top_exact(width: int, height: int, gray, left: int, header: in
     if not xs:
         return None
     minimum = len(xs) * 4 // 5
-    # Restrict search strictly to the bottom input-box band (72%..92% of window height)
-    # so horizontal lines inside chat content/images never truncate body OCR.
-    lo = max(header + 40, height * 72 // 100)
-    hi = min(height - 20, height * 92 // 100)
-    if lo >= hi:
-        return None
-    cluster_start = 0
-    last_hit = 0
+    # A resized composer can extend well above the bottom third. Require
+    # both edges so inset rules in messages cannot serve as its divider.
+    lo, hi = header + 41, height - 20
     for y in range(lo, hi):
+        if any(abs(gray(x, y) - gray(x, y - 1)) < 4 for x in (left + 3, width - 4)):
+            continue
         row_grays = [gray(x, y) for x in xs]
         hits = sum(1 for x, g in zip(xs, row_grays) if abs(g - gray(x, y - 1)) >= 4)
         if hits >= minimum:
@@ -266,10 +265,8 @@ def _detect_input_top_exact(width: int, height: int, gray, left: int, header: in
             uniform = sum(1 for g in row_grays if abs(g - med) <= 6)
             if uniform < minimum:
                 continue
-            if last_hit == 0 or y - last_hit > 6:
-                cluster_start = y
-            last_hit = y
-    return cluster_start if cluster_start > header + 40 else None
+            return y  # Never extend into a draft to reach a later separator.
+    return None
 
 
 def detect_chat_pane(width: int, height: int, rgba: bytes | bytearray) -> tuple[int, int, int, int] | None:
@@ -281,6 +278,10 @@ def detect_chat_pane(width: int, height: int, rgba: bytes | bytearray) -> tuple[
         idx = (y * width + x) * 4
         return (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8
 
+    return _chat_pane_gray(width, height, gray)
+
+
+def _chat_pane_gray(width, height, gray):
     y_step = max(1, height // 240)
     ys = list(range(height // 50, height - height // 50, y_step))
     if not ys:
@@ -294,7 +295,7 @@ def detect_chat_pane(width: int, height: int, rgba: bytes | bytearray) -> tuple[
         for x in range(scan_start, scan_end):
             hits = 0
             for y in ys:
-                if abs(gray(x, y) - gray(x - 1, y)) >= 3:
+                if abs(gray(x, y) - gray(x - 1, y)) >= 2:
                     hits += 1
             if hits >= required:
                 if clusters and x - clusters[-1][1] <= 8:
@@ -328,18 +329,16 @@ def detect_chat_pane(width: int, height: int, rgba: bytes | bytearray) -> tuple[
     return left, 0, width - left, header
 
 
-def detect_input_top(width: int, height: int, rgba: bytes | bytearray, left: int, header: int) -> int:
+def detect_input_top(width: int, height: int, rgba: bytes | bytearray, left: int, header: int) -> int | None:
     """Locate the horizontal divider above WeChat's input box, excluding unsent drafts."""
-    fallback = int(math.floor(height * 0.885))
     if width < 360 or height < 300:
-        return fallback
+        return None
 
     def gray(x: int, y: int) -> int:
         idx = (y * width + x) * 4
         return (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8
 
-    detected = _detect_input_top_exact(width, height, gray, left, header)
-    return detected if detected is not None else fallback
+    return _detect_input_top_exact(width, height, gray, left, header)
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +711,10 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
         body_left = max(pane_x, int(math.floor(width * x_norm)))
         body_w = width - body_left
         body_bottom = detect_input_top(width, height, rgba, pane_x, header_h)
+        if body_bottom is None:
+            if on_skip:
+                on_skip("missing_divider")
+            return None
         body_h = body_bottom - header_h
         if body_w <= 4 or body_h <= 4:
             if on_skip:
@@ -824,6 +827,8 @@ def ocr_group_window_windows(image_path: Path | str) -> tuple[str, float, tuple[
             return None
 
         body_bottom = detect_input_top(width, height, rgba, pane_x, header_h)
+        if body_bottom is None:
+            return None
         body_h = body_bottom - header_h
         if pane_w <= 4 or body_h <= 4:
             return None
