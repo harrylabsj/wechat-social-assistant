@@ -146,6 +146,75 @@ class HainaTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.call("recent_captures", **args)
 
+    def test_onboarding_start_after_consent_only(self):
+        scripts = Path.home() / ".workbuddy/skills/wechat-watch/scripts"
+        for name in ("database", "checkout"):
+            (scripts / name).unlink()
+        self.login.return_value = None
+        with patch.object(sys, "platform", "darwin"), patch.object(watch_service, "_start") as start:
+            before = self.call("onboarding")
+            self.assertEqual(before["step"], "choose_setup")
+            consent = dict(confirmed=True, confirmation_text="initialize local storage")
+            self.assertTrue(self.call("initialize", **consent)["created"])
+            self.assertFalse(self.call("initialize", **consent)["created"])
+            after = self.call("onboarding")
+            self.assertEqual(after["step"], "offer_start")
+            self.assertEqual(before["policy"], {k: after["status"][k] for k in before["policy"]})
+            with self.assertRaises(ValueError):
+                self.call("watch_start", **consent)
+            start.assert_not_called()
+            self.call("watch_start", confirmed=True, confirmation_text="watch start")
+            start.assert_called_once()
+            # A successful command without a live process must not count as startup.
+            self.assertEqual(self.call("onboarding")["step"], "offer_start")
+
+    def test_onboarding_read_only_states(self):
+        self.seed()
+        with patch.object(sys, "platform", "darwin"):
+            with self.assertRaises(ValueError):
+                self.call("onboarding", confirmed=True)
+            with patch.object(watch_service, "_start") as start:
+                result = self.call("onboarding")
+                self.assertEqual(result["step"], "offer_start")
+                self.assertIsNone(result["status"]["last_stored_at"])
+                self.call("watch_pause", confirmed=True, confirmation_text="watch pause")
+                self.assertEqual(self.call("onboarding")["step"], "paused")
+                self.assertTrue(self.call("watch_status")["paused"])
+                start.assert_not_called()
+
+    def test_onboarding_requires_capture_evidence(self):
+        self.seed()
+        with patch.object(sys, "platform", "darwin"), patch.object(
+            watch_service, "_live", return_value={"session": "test", "saved_frames": 1, "ocr_pending": 1}
+        ):
+            self.assertEqual(self.call("onboarding")["step"], "verify_first_record")
+            ingest_capture(self.db, raw_text="张三：明天见", contact_hint="张三", source="workbuddy-watch")
+            self.assertEqual(self.call("onboarding")["step"], "verify_first_record")
+            from wsa.observations import OCRObservation
+            rows = [OCRObservation(text, 1, x, y, .08, .02) for text, x, y in
+                    [("搜索", .05, .96), ("张三", .25, .96), ("收到", .31, .6)]]
+            ingest_capture(self.db, raw_text="张三\n收到", observations=rows, source="workbuddy-watch")
+            guide = self.call("onboarding")
+            self.assertEqual(guide["step"], "has_records")
+            self.assertTrue(guide["status"]["last_stored_at"])
+            self.assertNotIn("明天见", str(guide))
+            self.assertNotIn("收到", str(guide))
+
+    def test_onboarding_exceptions(self):
+        self.seed()
+        for phase, code, expected in [
+            ("scheduled", "scheduled", "scheduled"), ("stopping", "stopping", "stopping"),
+            ("running", "error_unconfirmed", "check_service"),
+        ]:
+            with patch.object(sys, "platform", "darwin"), patch.object(workbuddy, "call", return_value={
+                "state": phase, "paused": False, "diagnosis": {"code": code}, "last_stored_at": "old",
+            }) as call:
+                self.assertEqual(self.call("onboarding")["step"], expected)
+                call.assert_called_once_with(self.db, "watch_status", {})
+        with patch.object(sys, "platform", "linux"):
+            self.assertEqual(bridge.onboarding("needs_init", self.db)["step"], "manual_setup")
+            self.assertEqual(bridge.onboarding("ready", self.db)["step"], "manual_only")
+
     def test_manifest(self):
         meta = json.loads((ROOT / ".codebuddy-plugin/plugin.json").read_text())
         self.assertEqual(meta["name"], ROOT.name)
@@ -195,12 +264,17 @@ class CleanInstallTests(unittest.TestCase):
     def test_fresh_zip(self):
         import zipfile
         self.assertEqual(self.request("probe")["install_state"], "needs_init")
+        guide = self.request("onboarding")
+        self.assertEqual(guide["step"], "choose_setup")
+        self.assertFalse(guide["policy"]["keep_images"])
         self.request("get_reminder")
         self.request("initialize", ok=False)
         self.request("watch_status", ok=False)
         self.assertFalse(self.app.exists())
         self.assertTrue(self.initialize()["created"])
         status = self.request("watch_status")
+        self.assertEqual(self.request("onboarding")["step"], "offer_start")
+        self.assertEqual(guide["policy"], {k: status[k] for k in guide["policy"]})
         self.assertEqual(status["interval_seconds"], 10)
         self.assertEqual((status["state"], status["login_enabled"], status["retention_days"]),
                          ("stopped", False, 7))
@@ -234,6 +308,7 @@ class CleanInstallTests(unittest.TestCase):
                 drop index library_month; delete from schema_migrations where version>=6;""")
         original = legacy.read_bytes()
         self.assertEqual(self.request("probe")["install_state"], "legacy")
+        self.assertEqual(self.request("onboarding")["step"], "review_upgrade")
         self.request("initialize", ok=False, confirmed=True, confirmation_text="initialize local storage")
         self.request("upgrade-copy", ok=False)
         self.assertFalse(self.db.exists())

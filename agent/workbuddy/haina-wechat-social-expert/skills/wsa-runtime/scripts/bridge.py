@@ -8,10 +8,10 @@ import re
 import sqlite3
 import sys
 
-VERSION = "3.19.0"
+VERSION = "3.19.1"
 READ = {
     "secretary", "preview_workspace", "preview_contact_link",
-    "open_workbench",
+    "open_workbench", "onboarding",
     "query_crm", "get_contact_profile", "list_hidden_contacts", "list_contact_links", "list_crm_suggestions", "preview_crm_changes",
     "daily_followup_digest", "maintenance_due",
     "preview_friend_card", "list_friend_cards", "get_friend_card",
@@ -144,6 +144,39 @@ def setup(name, data, state, db, legacy):
     return {"install_state": "ready", "created": True}
 
 
+def onboarding(state, db):
+    """Read only. Return the next conversation step, never a write authorization."""
+    from wsa import watch_service, workbuddy
+
+    supported = sys.platform in ("darwin", "win32")
+    result = {"install_state": state, "capture_supported": supported}
+    if state == "legacy":
+        return dict(result, step="review_upgrade")
+    if state == "needs_init":
+        # Preview the same defaults that watch_status will use after creation.
+        policy = watch_service._policy(db)
+        return dict(result, step="choose_setup" if supported else "manual_setup",
+                    policy={k: policy[k] for k in watch_service.OPTIONS if k != "brief_at"})
+
+    status = workbuddy.call(db, "watch_status", {})
+    phase = status["state"]
+    if status["paused"] or phase == "paused":
+        step = "paused"
+    elif not supported:
+        step = "manual_only"
+    elif phase == "stopped":
+        step = "offer_start"
+    elif phase in ("scheduled", "stopping"):
+        step = phase
+    elif phase != "running" or status["diagnosis"]["code"] == "error_unconfirmed":
+        step = "check_service"
+    elif status.get("last_stored_at"):
+        step = "has_records"
+    else:
+        step = "verify_first_record"
+    return dict(result, step=step, status=status)
+
+
 def handle(argv):
     from wsa import workbuddy
     if not 1 <= len(argv) <= 2:
@@ -179,6 +212,10 @@ def handle(argv):
     if name=="watch_config" and "brief_at" in data:
         raise ValueError("定时提醒由 WorkBuddy 管理。")
     state, db, legacy = locate()
+    if name == "onboarding":
+        if data:
+            raise ValueError("新手引导只检查当前绑定，不接受参数。")
+        return onboarding(state, db)
     if name in SETUP:
         return setup(name, data, state, db, legacy)
     if name=="probe":

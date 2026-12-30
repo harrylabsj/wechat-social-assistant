@@ -1309,13 +1309,13 @@ async function refresh(){
   if(data.crm.first){
    crm=data.crm;available={deferred:true};directoryRows=contactRows(crm.contacts,friendCards());
    people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-   $("stamp").textContent="V3.19.0 · "+time(data.generated_at)+" 更新";
+   $("stamp").textContent="V3.19.1 · "+time(data.generated_at)+" 更新";
    navModes();renderNav();renderList();
    data=await load("/directory")
   }
   photos.clear();crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="V3.19.0 · "+time(data.generated_at)+" 更新";
+  $("error").textContent="";$("stamp").textContent="V3.19.1 · "+time(data.generated_at)+" 更新";
   const snapshot=crm;
   if(crm.compact){
    available={deferred:true};
@@ -1328,7 +1328,7 @@ async function refresh(){
     if(old&&!old.contains(document.activeElement)&&!old.querySelector("input")){const holder=el("div");controls(holder,mode,params);old.replaceWith(holder.firstChild)}
    }
   }).catch(()=>{if(snapshot===crm){$("error").textContent="部分功能暂时不可用，请刷新重试。"}});
-  const compatMsg=!hasCap("crm22.task_meta")?"当前为旧版只读能力：部分新筛选暂不可用，可在对话中升级资料库。":(data.state==="no_data"?"尚无数据：暂未收录符合条件的私聊记录。":"");
+  const compatMsg=!hasCap("crm22.task_meta")?"当前为旧版只读能力：部分新筛选暂不可用，可在对话中升级资料库。":(data.state==="no_data"?"尚无数据。回到 WorkBuddy 说「新手引导」，检查采集或手动录入。打开工作台不会自动导入历史聊天。":"");
   $("compat").textContent=compatMsg;$("compat").hidden=!compatMsg;
   view=prevView==="friend_cards"?"contacts":prevView;taskBucket=prevTaskBucket;
   bucket=prevBucket!==null&&(view==="tags"||view==="categories")?(view==="tags"?tagGroups:crm[view]).find(r=>r.value===prevBucket)||null:null;
