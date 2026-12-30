@@ -28,7 +28,7 @@ _MEM_CACHE: dict[str, list[dict]] = {}
 
 def _cache_dir() -> Path | None:
     try:
-        d = Path.home() / "Library/Caches/wechat-social-assistant" / "bubble-boxes-v6"
+        d = Path.home() / "Library/Caches/wechat-social-assistant" / "bubble-boxes-v7"
         secure_directory(d)
         return d
     except OSError:
@@ -236,7 +236,7 @@ def detect_bubble_boxes(
     except OSError:
         return None if transient else []
     pane_key = "" if pane_left is None else f":{pane_left:.4f}"
-    key = hashlib.sha256(f"6:{p.resolve()}:{st.st_size}:{st.st_mtime_ns}{pane_key}".encode()).hexdigest()[:24]
+    key = hashlib.sha256(f"7:{p.resolve()}:{st.st_size}:{st.st_mtime_ns}{pane_key}".encode()).hexdigest()[:24]
     if not transient and key in _MEM_CACHE:
         return _MEM_CACHE[key]
     cdir = None if transient else _cache_dir()
@@ -377,14 +377,21 @@ def _detect_from_planes(
                 continue
             box = dict(x0=round(vx0, 4), x1=round(vx1, 4),
                        y0=round(vy0, 4), y1=round(vy1, 4), side=side)
-            digest = hashlib.sha256(struct.pack(">IIII", xl, xr, yt, yb))
+            # A scroll moves the same glyphs along Y. Hash only the ink
+            # rows, ignoring blank padding introduced by the 4px sampling grid.
+            digest = hashlib.sha256(struct.pack(">II", xl, xr))
+            first_ink = None
             count = 0
-            for row in planes[yt:yb]:
+            for offset, row in enumerate(planes[yt:yb]):
                 red = int.from_bytes(row[0][xl:xr].translate(dark_red), "little")
                 green = int.from_bytes(row[1][xl:xr].translate(dark_green), "little")
                 core = red & green
                 count += core.bit_count()
-                digest.update(core.to_bytes(xr - xl, "little"))
+                if core:
+                    if first_ink is None:
+                        first_ink = offset
+                    digest.update(struct.pack(">I", offset - first_ink))
+                    digest.update(core.to_bytes(xr - xl, "little"))
             if count >= 64:
                 box["ink"] = digest.hexdigest()
             out.append(box)

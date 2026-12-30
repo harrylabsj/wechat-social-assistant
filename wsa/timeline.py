@@ -903,7 +903,8 @@ def _stationary_subset(old, new):
             a = old[k]
             if a.anchor != b.anchor or not equivalent(a, b):
                 continue
-            same_ink = a.ink and a.ink == b.ink
+            same_ink = (a.ink and a.ink == b.ink and (not a.position or not b.position
+                        or abs(a.position[1] - b.position[1]) <= .014))
             if not same_ink and not (a.position and b.position
                     and abs(a.position[0] - b.position[0]) <= .02
                     and abs(a.position[1] - b.position[1]) <= .014):
@@ -974,12 +975,49 @@ def _continuation(left, right):
     return None
 
 
+def _ink_overlap(old, new):
+    """Match unique pixel runs only with corroborating text and clock evidence."""
+    from collections import Counter
+    before = Counter(m.ink for m in old if m.ink)
+    after = Counter(m.ink for m in new if m.ink)
+    locations = {m.ink: i for i, m in enumerate(old) if m.ink and before[m.ink] == 1}
+    matches = {}
+    for j, m in enumerate(new):
+        if m.ink not in locations or after[m.ink] != 1:
+            continue
+        i = locations[m.ink]
+        prior = old[i]
+        if (prior.direction != m.direction or prior.kind != m.kind or prior.speaker != m.speaker
+                or (prior.anchor and m.anchor and prior.anchor != m.anchor)):
+            continue
+        matches[j] = i
+    result = set()
+    for j, i in matches.items():
+        if matches.get(j+1) != i+1:
+            continue
+        pair = [(old[i], new[j]), (old[i+1], new[j+1])]
+        clock = any(a.anchor and a.anchor == b.anchor for a,b in pair)
+        # A separator may have scrolled offscreen. In its absence demand
+        # a third consecutive unique mask and at least one exact reading.
+        if not clock and matches.get(j-1) != i-1 and matches.get(j+2) != i+2:
+            continue
+        if not any(normalized(a.body) == normalized(b.body) and len(normalized(a.body)) >= 4
+                   for a,b in pair):
+            continue
+        for offset, (a,b) in enumerate(pair):
+            if _SEMANTIC_GUARD_RE.findall(a.body) == _SEMANTIC_GUARD_RE.findall(b.body):
+                result.add(j+offset)
+    return result
+
+
 class Stream:
     """Bounded per-conversation comparison. Retain raw evidence even for reused bubbles."""
     def __init__(self):
         self.previous = {}
         self.complete = {}
         self.penultimate = {}
+        self.recent_pairs = {}
+        self.ink_views = {}
 
     def delta(self, owner, at, batch):
         """Emit new bubbles; trim only a proven multi-line scroll boundary."""
@@ -987,6 +1025,43 @@ class Stream:
         older_at, older = self.penultimate.get(owner, (at, []))
         self.penultimate[owner] = previous_at, prior
         reused = self.add(owner, at, batch)
+        # Scrolling back can reveal the same clocked pair after several
+        # intervening viewports. Require two distinct adjacent messages with
+        # identical direction, speaker and clock, and preserve extra occurrences.
+        from collections import Counter
+        pairs = self.recent_pairs.setdefault(owner, {})
+        for key, (seen, _) in list(pairs.items()):
+            if seen.date() != at.date() or not 0 <= (at-seen).total_seconds() <= 900:
+                del pairs[key]
+        counts = Counter()
+        # Scroll-back evidence is valid only after the view changed. Never
+        # mask a correction between two visible, unchanged neighbours.
+        previous_text = {normalized(m.body) for m in prior}
+        redisplayed = set()
+        views = self.ink_views.get(owner, [])
+        if any(m.ink for m in batch):
+            for then, view in views:
+                if then.date() == at.date() and 0 <= (at-then).total_seconds() <= 1800:
+                    redisplayed.update(_ink_overlap(view, batch))
+            self.ink_views[owner] = (views + [(at, batch)])[-8:]
+        for j in range(1, len(batch)):
+            a, b = batch[j-1:j+1]
+            if not (a.anchor and b.anchor and a.kind == b.kind == "text"
+                    and a.direction != "unknown" and b.direction != "unknown"):
+                continue
+            pair = tuple((normalized(m.body), m.direction, m.speaker, m.anchor) for m in (a, b))
+            if pair[0][0] == pair[1][0] or len(pair[0][0]) + len(pair[1][0]) < 10:
+                continue
+            counts[pair] += 1
+            if (pair in pairs and counts[pair] <= pairs[pair][1]
+                    and (pair[0][0] not in previous_text or pair[1][0] not in previous_text)
+                    and not (len(prior) == len(batch) and len(batch) >= 3
+                             and equivalent(prior[0], batch[0]) and equivalent(prior[-1], batch[-1]))):
+                redisplayed.update((j-1, j))
+        for key, n in counts.items():
+            pairs[key] = at, max(n, pairs.get(key, (None, 0))[1])
+        while len(pairs) > 128:
+            del pairs[next(iter(pairs))]
         # One intervening frame may have a selection overlay or OCR drift.
         # Only reuse a full visual match, or an anchored turn between two
         # unchanged neighbours. Never treat the changed text as equivalent.
@@ -1012,8 +1087,19 @@ class Stream:
                     if (sum(equivalent(b, other) for other in batch) == 1
                             and any(b.anchor == other.anchor and equivalent(b, other) for other in older)):
                         reused[j] = j
+        # The first visible bubble can be clipped at the top after scrolling.
+        # Require a long exact multi-line suffix and two matching successors.
+        boundary = reused if 1 in reused and 2 in reused else (overlap(prior, batch[:3]) if len(batch) >= 3 else {})
+        if (len(batch) >= 3 and 1 in boundary and 2 in boundary and boundary[2] == boundary[1] + 1
+                and boundary[1] > 0 and not batch[0].anchor and previous_at.date() == at.date()
+                and 0 <= (at - previous_at).total_seconds() <= 7200):
+            former = prior[boundary[1]-1]
+            fragment = normalized(batch[0].body)
+            if (len(fragment) >= 40 and former.direction == batch[0].direction
+                    and normalized(former.body).endswith(fragment)):
+                redisplayed.add(0)
         for j, msg in enumerate(batch):
-            if j in reused:
+            if j in reused or j in redisplayed:
                 continue
             if (j == 0 and prior and msg.kind == prior[-1].kind == "text"
                     and msg.direction == prior[-1].direction

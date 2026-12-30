@@ -26,6 +26,28 @@ class IncrementalTests(unittest.TestCase):
         self.at += timedelta(seconds=5)
         return [b.body for b in self.stream.delta(1, self.at, batch)]
 
+    def test_scroll_masks_need_context_and_protect_numbers(self):
+        def message(body, mask):
+            return timeline.Bubble(body, "incoming", "", None, (0,), ink=mask)
+        a, b = message("请先确认材料", "a"), message("核对清单", "b")
+        old = [a, b, message("周末的计划", "c")]
+        new = [a, b, message("周末计划", "c")]
+        self.assertEqual(timeline._ink_overlap(old, new), {0, 1, 2})
+        self.assertFalse(timeline._ink_overlap(old[:2], new[:2]))
+        self.assertNotIn(2, timeline._ink_overlap(old, [a, b, message("周末不计划", "c")]))
+        self.assertNotIn(2, timeline._ink_overlap(old, [a, b, message("共1000", "c")]))
+        self.assertNotIn(3, timeline._ink_overlap(old, new + [a]))
+
+    def test_reverse_scroll_preserves_new_turns(self):
+        anchor = ("2026-06-01T09:30", "anchor")
+        batch = ("发给您了请查收", "好的我去核对")
+        self.assertEqual(self.delta(*batch, anchor=anchor), list(batch))
+        self.delta("别的内容")
+        self.delta("早先内容")
+        self.assertEqual(self.delta(*batch, anchor=anchor), [])
+        self.assertEqual(self.delta(*batch, batch[-1], anchor=anchor), [batch[-1]])
+        self.assertEqual(self.delta(*batch, anchor=("2026-06-01T09:50", "anchor")), list(batch))
+
     def test_static_and_appended_occurrences(self):
         self.assertEqual(self.delta("清单已发"), ["清单已发"])
         self.assertFalse(self.delta("清单已发"))

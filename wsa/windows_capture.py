@@ -787,7 +787,7 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
                 )
             )
         from .ocr import _chat_text_rows
-        visible = _chat_text_rows(visible, x_norm, width, height, header_h)
+        visible = _chat_text_rows(visible, x_norm, width, height, header_h, rgba=rgba)
         if not visible:
             if on_skip:
                 on_skip("empty_body")

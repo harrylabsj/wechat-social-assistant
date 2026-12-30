@@ -41,7 +41,7 @@ if (SOURCE_ROOT / "macos_ocr.swift").exists() and os.access(PROJECT_ROOT, os.W_O
     BINARY_ROOT = PROJECT_BINARY_ROOT
 else:
     BINARY_ROOT = Path.home() / "Library" / "Caches" / "wechat-social-assistant" / "bin"
-OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v343"
+OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v344"
 FRONTMOST_BINARY = BINARY_ROOT / "macos_frontmost_app"
 FRONTMOST_WINDOW_BINARY = BINARY_ROOT / "macos_frontmost_window"
 
@@ -636,7 +636,7 @@ def _changed_tail(state, key, pixels, width, height, left, scan):
     return body
 
 
-def _chat_text_rows(rows, left, width, height, header_height):
+def _chat_text_rows(rows, left, width, height, header_height, *, rgba=None):
     """Exclude dense thumbnail text and embedded app cards before indexing."""
     if not width or not height or not header_height:
         return tuple(rows)
@@ -673,6 +673,21 @@ def _chat_text_rows(rows, left, width, height, header_height):
                 last = py
             if len(block) >= 4 and any(rows[j].bbox_height*height < unit*.85 for j in block[1:]):
                 blocked.update(block)
+        # Small logos on white document thumbnails can be the only text
+        # recognized. Check nearby paper pixels, not the words in the logo.
+        if (rgba is not None and h <= unit * .72 and abs(x - pane/2) > .12 * pane
+                and row.text.strip().upper() not in {"PDF", "DOC", "DOCX", "XLS", "XLSX"}):
+            cx = int((row.bbox_x + row.bbox_width/2) * width)
+            cy = int(y)
+            paper = 0
+            for dy in range(-20, 21, 4):
+                for dx in range(-40, 41, 4):
+                    if not (width*left <= cx+dx < width and 0 <= cy+dy < height):
+                        continue
+                    pos = ((cy+dy)*width + cx+dx)*4
+                    paper += min(rgba[pos:pos+3]) >= 253
+            if paper >= 52:
+                blocked.add(i)
         if h > unit * .55 or not row.text.strip():
             continue
         if not runs or y - runs[-1][-1][1] > unit*3 or abs(x-runs[-1][-1][2]) > unit*13:
@@ -784,7 +799,7 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False, incre
             on_skip("empty_body")
         return None
     if pane:
-        visible = _chat_text_rows(visible, x, img_w, img_h, ph)
+        visible = _chat_text_rows(visible, x, img_w, img_h, ph, rgba=img_rgba)
         if not visible:
             if on_skip:
                 on_skip("empty_body")

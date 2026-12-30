@@ -293,16 +293,22 @@ func dateRows() -> [OCRObservation] {
 func refineShort(_ row: OCRObservation) -> OCRObservation {
     let b = row.bbox
     let bw = b.width * width, bh = b.height * height
-    guard row.confidence < 0.70, (1...3).contains(row.text.count), bh >= 16,
-          bw / bh > CGFloat(row.text.count) + 0.4, bw < 240, bh < 90,
-          row.text.range(of: #"^[\p{Han}]+$"#, options: .regularExpression) != nil else { return row }
+    let original = row.text.filter { !$0.isWhitespace }
+    guard row.confidence < 0.70, (1...8).contains(original.count), bh >= 16,
+          bw < 300, bh < 90,
+          original.range(of: #"^[\p{Han}]+$"#, options: .regularExpression) != nil else { return row }
+    let short = original.count <= 3
+    if short && bw / bh <= CGFloat(original.count) + 0.4 { return row }
+    var votes: [String: Int] = [:]
     let x = b.x * width - area.minX, y = (1 - b.y - b.height) * height - area.minY
-    let pad = (bh * 0.36).rounded()
-    let tight = CGRect(x: x.rounded(), y: y.rounded(), width: ceil(bw), height: bh.rounded())
+    let pad = (bh * (short ? 0.36 : 0.35)).rounded()
+    let tight = CGRect(x: x.rounded(), y: y.rounded(), width: short ? ceil(bw) : bw.rounded(), height: bh.rounded())
         .insetBy(dx: -pad, dy: -pad)
     let expanded = CGRect(x: x, y: y, width: bw, height: bh)
         .insetBy(dx: -bh * 0.36, dy: -bh * 0.38).integral
-    for rect in [tight, expanded] {
+    let compact = tight.insetBy(dx: 1, dy: 1)
+    let margins = short ? [tight, compact, expanded] : [tight, compact, tight.insetBy(dx: -2, dy: -2)]
+    for rect in margins {
         guard let part = cropped.cropping(to: rect),
               let ctx = CGContext(data: nil, width: part.width * 3, height: part.height * 3,
                   bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
@@ -316,10 +322,30 @@ func refineShort(_ row: OCRObservation) -> OCRObservation {
         scan.usesLanguageCorrection = false
         do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([scan]) }
         catch { continue }
-        guard let hits = scan.results, hits.count == 1, let candidate = hits[0].topCandidates(1).first,
-              candidate.confidence > row.confidence, candidate.string.count == row.text.count + 1,
-              candidate.string.contains(row.text),
-              candidate.string.range(of: #"^[\p{Han}]+$"#, options: .regularExpression) != nil else { continue }
+        guard let hits = scan.results, hits.count == 1,
+              let candidate = hits[0].topCandidates(1).first else { continue }
+        let token = candidate.string.filter { !$0.isWhitespace }
+        guard token != original,
+              token.range(of: #"^[\p{Han}]+$"#, options: .regularExpression) != nil else { continue }
+        if short {
+            guard candidate.confidence > row.confidence, token.count == original.count + 1,
+                  token.contains(original) else { continue }
+        } else {
+            // Require independent margins to agree on longer low-score lines.
+            let missing = token.difference(from: original)
+            let insertion = missing.count == 1 && token.count == original.count + 1
+                && (candidate.confidence > row.confidence || missing.allSatisfy { change in
+                    if case let .insert(_, character, _) = change { return "的了吗呢啊".contains(character) }
+                    return false
+                })
+            let stronger = candidate.confidence >= 0.95 && row.confidence <= 0.31
+                && abs(token.count - original.count) <= 1
+                && token.filter { "不没勿别无未零一二三四五六七八九十百千万".contains($0) }
+                   == original.filter { "不没勿别无未零一二三四五六七八九十百千万".contains($0) }
+            guard candidate.confidence >= max(0.5, row.confidence), insertion || stronger else { continue }
+            votes[token, default: 0] += 1
+            guard votes[token, default: 0] >= 2 else { continue }
+        }
         return OCRObservation(text: candidate.string, confidence: candidate.confidence, bbox: b, source: row.source)
     }
     return row
@@ -344,6 +370,9 @@ var observations = (request.results ?? [])
             return nil
         }
         let box = observation.boundingBox
+        // A glyph cut by the header is not a complete line. Incremental
+        // tail reads retain their own overlap verification.
+        if args.count == 5 && !args[4].hasPrefix("tail:") && box.maxY >= 0.9998 { return nil }
         return OCRObservation(
             text: text,
             confidence: observation.confidence,
@@ -370,7 +399,7 @@ if args.count == 5 || bodyCrop {
     var retries = 0
     for i in observations.indices where retries < 6 {
         let row = observations[i]
-        if row.confidence < 0.7 && row.text.count <= 3 && row.bbox.height * height >= 16 {
+        if row.confidence < 0.7 && row.text.count <= 10 && row.bbox.height * height >= 16 {
             observations[i] = refineShort(row)
             retries += 1
         }
@@ -383,16 +412,18 @@ if args.count == 5 || bodyCrop {
         }
         if sameLine.isEmpty { observations.append(mark); continue }
         guard sameLine.count == 1, let i = sameLine.first,
-              mark.confidence >= 0.7,
+              mark.confidence >= 0.5,
               mark.text.range(of: #"^(?:[01]?\d|2[0-3]):[0-5]\d$"#, options: .regularExpression) != nil else { continue }
         let old = observations[i], b = old.bbox
         // A rotated time can be returned as unrelated glyphs. Only
         // trust the clock pass on a tightly coincident, centered box.
-        let aligned = mark.confidence >= 0.95 && (3...6).contains(old.text.count)
-            && old.text.contains(where: { $0.isNumber })
-            && abs(b.x - mark.bbox.x) < mark.bbox.width * 0.12
+        let rotated = old.text.range(of: #"^[a-zA-Zぁ-ヿ0-9・·:：]+$"#, options: .regularExpression) != nil
+            && old.text.range(of: #"[ぁ-ヿ]"#, options: .regularExpression) != nil
+        let aligned = (mark.confidence >= 0.95 || rotated) && (3...6).contains(old.text.count)
+            && (rotated || old.text.contains(where: { $0.isNumber }))
+            && abs(b.x - mark.bbox.x) < mark.bbox.width * 0.16
             && abs(b.width - mark.bbox.width) < mark.bbox.width * 0.20
-            && abs(b.height - mark.bbox.height) < mark.bbox.height * 0.30
+            && abs(b.height - mark.bbox.height) < mark.bbox.height * 0.42
             && abs((b.x + b.width / 2) * width - area.midX) < area.width * 0.015
         guard abs(b.x + b.width/2 - mark.bbox.x - mark.bbox.width/2) < mark.bbox.width * 0.35,
               b.width < mark.bbox.width * 1.6,

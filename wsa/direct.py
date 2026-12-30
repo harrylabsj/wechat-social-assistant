@@ -73,11 +73,21 @@ def body_looks_like_group(title_text, rows, *, pane_left: float | None = None):
             dy = r.bbox_y - nxt.bbox_y
             if dy < .014:
                 continue
-            if dy > .13:
+            if dy > .13 or (pane_left is not None and dy > 2.7 * nxt.bbox_height):
                 break
-            if -.006 <= (nxt.bbox_x - r.bbox_x) <= .025 and nxt.bbox_height >= r.bbox_height:
+            # A name belongs to the very next line; do not search through
+            # other messages or cross a centered separator.
+            if pane_left is not None and any(
+                    a.bbox and nxt.bbox_y < a.bbox_y < r.bbox_y
+                    and _TIME_LINE.fullmatch(a.text.strip()) for a in rows):
+                break
+            # Require a smaller sender label or a visible indent. Ordinary
+            # consecutive lines in a private bubble share the same left edge.
+            dx = nxt.bbox_x - r.bbox_x
+            if (-.006 <= dx <= .025 and nxt.bbox_height >= r.bbox_height
+                    and (r.bbox_height <= .82 * nxt.bbox_height or dx >= .005)):
                 has_bubble_below = True
-                break
+            break
         if has_bubble_below:
             key = text.casefold()
             if key != norm_title:
