@@ -97,6 +97,34 @@ class WindowRatioIndependenceTests(unittest.TestCase):
                 self.assertEqual((w, h), (848, 460))
                 self.assertEqual(sum(pixels[i+1] > pixels[i]+30 for i in range(0, len(pixels), 4)), 50 * 32)
 
+    def test_inset_composer_needs_both_side_borders(self):
+        # Same offsets as the 3024x1898 Retina window, with a shorter body.
+        w, h, rgba = windows_capture.decode_png_rgba(
+            _make_wechat_png(1100, 760, dividers=(280,), header_y=104))
+        top = 500
+        def line(y, a, b):
+            rgba[(y*w+a)*4:(y*w+b)*4] = bytes([223, 223, 223, 255]) * (b-a)
+        line(top, 307, w-37)
+        line(top+1, 303, w-33)
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rounded.png"
+            for sides in (0, 1, 2):
+                for y in range(top+10, h-10):
+                    if sides >= 1:
+                        line(y, 294, 296)
+                    if sides == 2:
+                        line(y, w-22, w-20)
+                self.assertEqual(windows_capture.detect_input_top(w, h, rgba, 282, 105),
+                                 top if sides == 2 else None)
+                if platform.system() == "Darwin":
+                    p.write_bytes(windows_capture.encode_png_rgba(w, h, rgba))
+                    result = subprocess.run([str(ocr.ensure_ocr_helper()), str(p), "body", "0", "crop"])
+                    if sides == 2:
+                        self.assertEqual(result.returncode, 0)
+                        self.assertEqual(windows_capture.png_image_size(p), (818, top - 105))
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+
     def test_weak_sidebar_and_resized_input_boundaries(self):
         with TemporaryDirectory() as tmp:
             p = Path(tmp) / "test.png"

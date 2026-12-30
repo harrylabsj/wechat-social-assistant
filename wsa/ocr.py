@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -40,7 +41,7 @@ if (SOURCE_ROOT / "macos_ocr.swift").exists() and os.access(PROJECT_ROOT, os.W_O
     BINARY_ROOT = PROJECT_BINARY_ROOT
 else:
     BINARY_ROOT = Path.home() / "Library" / "Caches" / "wechat-social-assistant" / "bin"
-OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v341"
+OCR_BINARY = BINARY_ROOT / "macos_ocr_direct_v343"
 FRONTMOST_BINARY = BINARY_ROOT / "macos_frontmost_app"
 FRONTMOST_WINDOW_BINARY = BINARY_ROOT / "macos_frontmost_window"
 
@@ -264,7 +265,7 @@ def ocr_image(image_path: Path | str, *, build: bool = True) -> str:
     return OCRText("\n".join(observation.text for observation in observations), observations)
 
 
-def ocr_image_observations(image_path: Path | str, *, build: bool = True) -> tuple[OCRObservation, ...]:
+def ocr_image_observations(image_path: Path | str, *, build: bool = True, body_crop: bool = False) -> tuple[OCRObservation, ...]:
     system = platform.system()
     if system == "Windows":
         from . import windows_ocr
@@ -274,7 +275,7 @@ def ocr_image_observations(image_path: Path | str, *, build: bool = True) -> tup
     binary = ensure_ocr_helper() if build else OCR_BINARY
     if not binary.exists():
         raise CaptureError(f"OCR helper is not built. Run: swiftc {OCR_SOURCE} -o {OCR_BINARY}")
-    result = _run([str(binary), str(image_path)], timeout=OCR_TIMEOUT_SECONDS)
+    result = _run([str(binary), str(image_path)] + (["body-crop"] if body_crop else []), timeout=OCR_TIMEOUT_SECONDS)
     if result.returncode != 0:
         raise CaptureError(result.stderr.strip() or "OCR failed")
     return _parse_ocr_output(result.stdout)
@@ -635,6 +636,54 @@ def _changed_tail(state, key, pixels, width, height, left, scan):
     return body
 
 
+def _chat_text_rows(rows, left, width, height, header_height):
+    """Exclude dense thumbnail text and embedded app cards before indexing."""
+    if not width or not height or not header_height:
+        return tuple(rows)
+    rows = tuple(rows)
+    pane = width * (1 - left)
+    # Use the title bar as a font-size reference; group pins add a second line.
+    unit = min(header_height, width / 12) / 3
+    if unit <= 0:
+        return rows
+    blocked = set()
+    runs = []
+    for i, row in enumerate(rows):
+        if not row.bbox:
+            continue
+        x = (row.bbox_x - left) * width
+        y = (1 - row.bbox_y - row.bbox_height/2) * height
+        h = row.bbox_height * height
+        if row.text.strip() in ("小程序", "微信小程序") and i >= 3:
+            # Require a compact, same-side card above its footer. Stop at
+            # a clock, the other speaker, or a gap between separate bubbles.
+            block = [i]
+            last = y
+            for j in range(i-1, max(-1, i-14), -1):
+                prev = rows[j]
+                if not prev.bbox:
+                    break
+                py = (1 - prev.bbox_y - prev.bbox_height/2) * height
+                px = (prev.bbox_x - left) * width
+                if (last - py > unit*2.8 or y - py > unit*12 or abs(px-x) > unit*10
+                        or (x < pane/2) != (px < pane/2)
+                        or re.fullmatch(r"\d{1,2}[:：]\d{2}", prev.text)):
+                    break
+                block.append(j)
+                last = py
+            if len(block) >= 4 and any(rows[j].bbox_height*height < unit*.85 for j in block[1:]):
+                blocked.update(block)
+        if h > unit * .55 or not row.text.strip():
+            continue
+        if not runs or y - runs[-1][-1][1] > unit*3 or abs(x-runs[-1][-1][2]) > unit*13:
+            runs.append([])
+        runs[-1].append((i, y, x))
+    for run in runs:
+        if len(run) >= 4 and sum(len(rows[i].text) for i, _, _ in run) >= 25:
+            blocked.update(i for i, _, _ in run)
+    return tuple(r for i, r in enumerate(rows) if i not in blocked)
+
+
 def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False, incremental=None):
     """Inspect the same immutable snapshot twice. Only OCR the chat if the header passes."""
     if platform.system() == "Windows":
@@ -734,6 +783,12 @@ def direct_ocr(image_path, *, retain=False, on_skip=None, crop_only=False, incre
         if on_skip:
             on_skip("empty_body")
         return None
+    if pane:
+        visible = _chat_text_rows(visible, x, img_w, img_h, ph)
+        if not visible:
+            if on_skip:
+                on_skip("empty_body")
+            return None
     if body_looks_like_group(title.text, visible, pane_left=x):
         if on_skip:
             on_skip("group")
@@ -746,6 +801,7 @@ def recognize_crop(path, header):
     from dataclasses import replace
     from .direct import body_looks_like_group
     title, search, left, scale = header
+    cw = ch = 0
     crop_path = Path(path)
     detected_emojis = []
     masked_tmp = None
@@ -778,7 +834,7 @@ def recognize_crop(path, header):
         body = tuple(replace(r, bbox_x=left+r.bbox_x*(1-left), bbox_width=r.bbox_width*(1-left),
                              bbox_y=.115+r.bbox_y*scale, bbox_height=r.bbox_height*scale,
                              source="vision-right-body" if title.source=="vision-right-validated" else r.source)
-                     for r in ocr_image_observations(obs_src) if r.bbox and r.text.strip())
+                     for r in ocr_image_observations(obs_src, body_crop=True) if r.bbox and r.text.strip())
     finally:
         if masked_tmp is not None:
             masked_tmp.unlink(missing_ok=True)
@@ -790,6 +846,11 @@ def recognize_crop(path, header):
         )
     if not body:
         return None
+    if scale > 0 and title.bbox:
+        original_h = ch / scale
+        body = _chat_text_rows(body, left, cw / (1-left), original_h, title.bbox_height*original_h*3)
+        if not body:
+            return None
     if body_looks_like_group(title.text, body, pane_left=left):
         return None
     rows = ((search,) if search else ()) + (title,) + body

@@ -251,11 +251,21 @@ def _detect_input_top_exact(width: int, height: int, gray, left: int, header: in
     if not xs:
         return None
     minimum = len(xs) * 4 // 5
-    # A resized composer can extend well above the bottom third. Require
-    # both edges so inset rules in messages cannot serve as its divider.
+    # A rounded composer has an inset top rule and two persistent side
+    # borders below it. An inset message separator alone is insufficient.
+    inset = min(64, pane_w // 6)
+
+    def side_border(edge, direction, y):
+        for offset in range(2, inset):
+            x = edge + direction * offset
+            if all(abs(gray(x, y + dy) - gray(x - direction, y + dy)) >= 4
+                   for dy in (12, 24, 36)):
+                return True
+        return False
+
     lo, hi = header + 41, height - 20
     for y in range(lo, hi):
-        if any(abs(gray(x, y) - gray(x, y - 1)) < 4 for x in (left + 3, width - 4)):
+        if any(abs(gray(x, y) - gray(x, y - 1)) < 4 for x in (left + inset, width - 1 - inset)):
             continue
         row_grays = [gray(x, y) for x in xs]
         hits = sum(1 for x, g in zip(xs, row_grays) if abs(g - gray(x, y - 1)) >= 4)
@@ -264,6 +274,10 @@ def _detect_input_top_exact(width: int, height: int, gray, left: int, header: in
             med = sorted(row_grays)[len(row_grays) // 2]
             uniform = sum(1 for g in row_grays if abs(g - med) <= 6)
             if uniform < minimum:
+                continue
+            flush = all(abs(gray(x, y) - gray(x, y - 1)) >= 4 for x in (left + 3, width - 4))
+            if not flush and not (y + 36 < height and side_border(left, 1, y)
+                                  and side_border(width - 1, -1, y)):
                 continue
             return y  # Never extend into a draft to reach a later separator.
     return None
@@ -772,6 +786,8 @@ def direct_ocr_windows(image_path: Path | str, *, retain: bool = False, on_skip=
                     visible, detected_emojis, source="vision-right-body" if panel else "windows-ocr"
                 )
             )
+        from .ocr import _chat_text_rows
+        visible = _chat_text_rows(visible, x_norm, width, height, header_h)
         if not visible:
             if on_skip:
                 on_skip("empty_body")

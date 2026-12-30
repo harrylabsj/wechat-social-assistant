@@ -94,6 +94,10 @@ def extract_group_name(top_rows: list[OCRObservation] | tuple[OCRObservation, ..
 
     candidates: list[str] = []
     for label, lines in scans.items():
+        # A pinned announcement below the title can start farther left.
+        # Only combine fragments on the top line, never across header rows.
+        center = max(r.bbox_y + r.bbox_height / 2 for r in lines)
+        lines = [r for r in lines if r.bbox_y + r.bbox_height >= center]
         lines.sort(key=lambda r: r.bbox_x)
         joined = "".join(unicodedata.normalize("NFKC", r.text) for r in lines)
         if not _GROUP_MARKER_RE.search("".join(joined.split())):
@@ -411,22 +415,39 @@ def recent_group_duplicate(conn, person_id, msg, raw_text, stamp):
         now_dt = datetime.fromisoformat(stamp)
     except ValueError:
         now_dt = None
+    # Window resizing can change OCR spaces in the title or hide the last time separator.
+    key = normalized(msg.group_name)
     rows = conn.execute(
-        """select c.* from capture_group_sources g join captures c on c.id=g.capture_id
-           where c.person_id=? and g.group_name=? order by c.id desc limit 60""",
-        (person_id, msg.group_name),
+        """select c.*,g.group_name from capture_group_sources g join captures c on c.id=g.capture_id
+           where c.person_id=? and julianday(c.captured_at) between julianday(?)-1 and julianday(?)+1
+           order by c.id desc""",
+        (person_id, stamp, stamp),
     )
     seen = 0
     for row in rows:
         prev_raw, prev_at = row["raw_text"], row["captured_at"]
+        prior = normalized(row["group_name"])
+        if prior != key:
+            # Legacy OCR joined a truncated pinned notice before or after
+            # the title. Require a truncation marker and an exact title.
+            if not (prior.endswith("...>" + key)
+                    or re.fullmatch(re.escape(key) + r"\(\d+\).+\.\.\.>", prior)):
+                continue
+        limit = window_seconds
         if normalized(prev_raw or "") != target_norm:
-            continue
+            first, sep, rest = (prev_raw or "").partition("\n")
+            had_anchor = bool(sep and CLOCK.fullmatch(normalized(first)))
+            if had_anchor == bool(time_anchor_raw):
+                continue
+            if normalized(rest if had_anchor else prev_raw) != normalized(f"{msg.person_name}：{body}"):
+                continue
+            limit = 120 if len(body.strip()) < 8 else 1800
         if now_dt is not None and prev_at:
             try:
                 prev_dt = datetime.fromisoformat(prev_at)
                 if time_anchor_raw and now_dt.date() != prev_dt.date():
                     continue
-                if abs((now_dt - prev_dt).total_seconds()) > window_seconds:
+                if abs((now_dt - prev_dt).total_seconds()) > limit:
                     continue
             except (ValueError, TypeError):
                 continue

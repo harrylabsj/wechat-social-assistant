@@ -81,6 +81,31 @@ class GroupFriendsTests(unittest.TestCase):
         self.assertNotIn("隐身别名", known)
         self.assertEqual(known["张三"], "张三")
 
+    def test_group_header_does_not_absorb_pinned_message(self):
+        for suffix in ("wide", "title"):
+            source = f"right-{suffix}@0.25"
+            pinned = OCRObservation("置顶：讨论下周安排", .99, .26, .91, .24, .02, source=source)
+            title = OCRObservation("项目组(4)", .99, .27, .96, .12, .02, source=source)
+            self.assertEqual(group_friends.extract_group_name([pinned, title]), "项目组")
+            private = OCRObservation("小李", .99, .27, .96, .12, .02, source=source)
+            self.assertIsNone(group_friends.extract_group_name([private, OCRObservation(
+                "群公告", .99, .26, .91, .24, .02, source=source)]))
+
+    def test_repeated_view_after_resize(self):
+        def ingest(group, anchor, stamp, body="确认"):
+            msg = group_friends.GroupFriendMessage("张三", "张三", body, group, anchor)
+            return group_friends.ingest_group_friend_messages(
+                self.db, [msg], captured_at="2026-12-30T"+stamp+"+08:00")["inserted"]
+        self.assertEqual(ingest("置顶...>项目 讨论组", None, "10:01:00"), 1)
+        self.assertEqual(ingest("项目 讨论组", None, "10:01:01"), 0)
+        self.assertEqual(ingest("项目讨论组(4)公告...>", None, "10:01:00", "早"), 1)
+        self.assertEqual(ingest("项目讨论组", None, "10:01:05", "早"), 0)
+        self.assertEqual(ingest("项目讨论组", "10:00", "10:01:10"), 0)
+        self.assertEqual(ingest("另一组", "10:00", "10:01:15"), 1)
+        self.assertEqual(ingest("另一组", "10:01", "10:01:20"), 1)
+        self.assertEqual(ingest("项目讨论组", None, "10:05:00"), 1)
+        self.assertEqual(ingest("项目讨论组", None, "10:05:01", "不确认"), 1)
+
     def test_extract_group_name_from_header_passes(self):
         top = [
             OCRObservation("AI蓝军(128)", 0.99, 0.30, 0.96, 0.12, 0.02, source="right-wide@0.28"),

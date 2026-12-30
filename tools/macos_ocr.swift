@@ -34,11 +34,22 @@ func detectInputTop(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, left:
     let xs = Array(stride(from: left + 8, to: w - max(8, w / 50), by: max(1, paneW / 300)))
     guard !xs.isEmpty else { return nil }
     let minimum = xs.count * 4 / 5
-    // Require a pane-spanning separator, even for a resized composer.
+    // Inset rules need two persistent side borders below the rounded corners.
+    let inset = min(64, paneW / 6)
+    func sideBorder(_ edge: Int, _ direction: Int, _ y: Int) -> Bool {
+        for offset in 2..<inset {
+            let x = edge + direction * offset
+            if [12, 24, 36].allSatisfy({ dy in
+                let p = (y + dy) * step + x
+                return abs(Int(data[p]) - Int(data[p - direction])) >= 4
+            }) { return true }
+        }
+        return false
+    }
     let lo = header + 41, hi = h - 20
     guard lo < hi else { return nil }
     for y in lo..<hi {
-        let l = y * step + left + 3, r = y * step + w - 4
+        let l = y * step + left + inset, r = y * step + w - 1 - inset
         guard abs(Int(data[l]) - Int(data[l - step])) >= 4,
               abs(Int(data[r]) - Int(data[r - step])) >= 4 else { continue }
         var rowGrays: [Int] = []
@@ -56,6 +67,10 @@ func detectInputTop(data: UnsafePointer<UInt8>, w: Int, h: Int, step: Int, left:
             var uniform = 0
             for g in rowGrays where abs(g - med) <= 6 { uniform += 1 }
             if uniform < minimum { continue }
+            let a = y * step + left + 3, b = y * step + w - 4
+            let flush = abs(Int(data[a]) - Int(data[a - step])) >= 4 &&
+                        abs(Int(data[b]) - Int(data[b - step])) >= 4
+            guard flush || (y + 36 < h && sideBorder(left, 1, y) && sideBorder(w - 1, -1, y)) else { continue }
             return y
         }
     }
@@ -140,7 +155,8 @@ func chatPane(_ image: CGImage) -> (header: CGRect, inputTop: CGFloat)? {
     return (CGRect(x: left, y: 0, width: w - left, height: header), CGFloat(input))
 }
 
-let pane = args.count == 2 ? nil : chatPane(cgImage)
+let bodyCrop = args.count == 3 && args[2] == "body-crop"
+let pane = args.count == 2 || bodyCrop ? nil : chatPane(cgImage)
 if args.count == 3 && args[2] == "header" {
     guard let panel = pane else { exit(0) }
     area = panel.header
@@ -156,7 +172,7 @@ if args.count == 3 && args[2] == "header" {
               CGFloat(top) < area.maxY - 32 else { exit(64) }
         area = CGRect(x: area.minX, y: CGFloat(top), width: area.width, height: area.maxY - CGFloat(top))
     }
-} else if args.count != 2 {
+} else if args.count != 2 && !bodyCrop {
     exit(64)
 }
 guard let cropped = cgImage.cropping(to: area) else { exit(65) }
@@ -272,6 +288,43 @@ func dateRows() -> [OCRObservation] {
     }
 }
 
+// Re-read unusually wide, low-confidence short replies at a larger scale.
+// Keep the original unless the new reading extends it and fits the box.
+func refineShort(_ row: OCRObservation) -> OCRObservation {
+    let b = row.bbox
+    let bw = b.width * width, bh = b.height * height
+    guard row.confidence < 0.70, (1...3).contains(row.text.count), bh >= 16,
+          bw / bh > CGFloat(row.text.count) + 0.4, bw < 240, bh < 90,
+          row.text.range(of: #"^[\p{Han}]+$"#, options: .regularExpression) != nil else { return row }
+    let x = b.x * width - area.minX, y = (1 - b.y - b.height) * height - area.minY
+    let pad = (bh * 0.36).rounded()
+    let tight = CGRect(x: x.rounded(), y: y.rounded(), width: ceil(bw), height: bh.rounded())
+        .insetBy(dx: -pad, dy: -pad)
+    let expanded = CGRect(x: x, y: y, width: bw, height: bh)
+        .insetBy(dx: -bh * 0.36, dy: -bh * 0.38).integral
+    for rect in [tight, expanded] {
+        guard let part = cropped.cropping(to: rect),
+              let ctx = CGContext(data: nil, width: part.width * 3, height: part.height * 3,
+                  bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+        ctx.interpolationQuality = .high
+        ctx.draw(part, in: CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
+        guard let image = ctx.makeImage() else { continue }
+        let scan = VNRecognizeTextRequest()
+        scan.recognitionLevel = .accurate
+        scan.recognitionLanguages = ["zh-Hans", "zh-Hant"]
+        scan.usesLanguageCorrection = false
+        do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([scan]) }
+        catch { continue }
+        guard let hits = scan.results, hits.count == 1, let candidate = hits[0].topCandidates(1).first,
+              candidate.confidence > row.confidence, candidate.string.count == row.text.count + 1,
+              candidate.string.contains(row.text),
+              candidate.string.range(of: #"^[\p{Han}]+$"#, options: .regularExpression) != nil else { continue }
+        return OCRObservation(text: candidate.string, confidence: candidate.confidence, bbox: b, source: row.source)
+    }
+    return row
+}
+
 let datesOnly = args.count == 5 && args[4] == "dates"
 let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
 do {
@@ -313,13 +366,39 @@ var observations = (request.results ?? [])
         return left.bbox.x < right.bbox.x
     }
 
-if args.count == 5 {
+if args.count == 5 || bodyCrop {
+    var retries = 0
+    for i in observations.indices where retries < 6 {
+        let row = observations[i]
+        if row.confidence < 0.7 && row.text.count <= 3 && row.bbox.height * height >= 16 {
+            observations[i] = refineShort(row)
+            retries += 1
+        }
+    }
     for mark in dateRows() {
         let center = mark.bbox.y + mark.bbox.height / 2
-        // A detected message on this line must never be replaced by a clock.
-        if !observations.contains(where: {
-            abs($0.bbox.y + $0.bbox.height / 2 - center) < max($0.bbox.height, mark.bbox.height) * 0.75
-        }) { observations.append(mark) }
+        let sameLine = observations.indices.filter { i in
+            let b = observations[i].bbox
+            return abs(b.y + b.height / 2 - center) < max(b.height, mark.bbox.height) * 0.75
+        }
+        if sameLine.isEmpty { observations.append(mark); continue }
+        guard sameLine.count == 1, let i = sameLine.first,
+              mark.confidence >= 0.7,
+              mark.text.range(of: #"^(?:[01]?\d|2[0-3]):[0-5]\d$"#, options: .regularExpression) != nil else { continue }
+        let old = observations[i], b = old.bbox
+        // A rotated time can be returned as unrelated glyphs. Only
+        // trust the clock pass on a tightly coincident, centered box.
+        let aligned = mark.confidence >= 0.95 && (3...6).contains(old.text.count)
+            && old.text.contains(where: { $0.isNumber })
+            && abs(b.x - mark.bbox.x) < mark.bbox.width * 0.12
+            && abs(b.width - mark.bbox.width) < mark.bbox.width * 0.20
+            && abs(b.height - mark.bbox.height) < mark.bbox.height * 0.30
+            && abs((b.x + b.width / 2) * width - area.midX) < area.width * 0.015
+        guard abs(b.x + b.width/2 - mark.bbox.x - mark.bbox.width/2) < mark.bbox.width * 0.35,
+              b.width < mark.bbox.width * 1.6,
+              aligned || old.text.range(of: #"^[0-9a-zA-Z]{1,2}[:：·・.][0-9a-zA-Z]{2}$"#, options: .regularExpression) != nil,
+              old.text.range(of: #"^(?:[01]?\d|2[0-3]):[0-5]\d$"#, options: .regularExpression) == nil else { continue }
+        observations[i] = mark
     }
     observations.sort {
         let dy = ($0.bbox.y + $0.bbox.height/2) - ($1.bbox.y + $1.bbox.height/2)
