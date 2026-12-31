@@ -21,10 +21,10 @@ HERE = Path(__file__).resolve().parent
 IDLE = 3600
 
 
-class Desk(ThreadingHTTPServer):
-    daemon_threads = True
+class DeskData:
+    """Read-only workspace state shared by HTTP and the embedded MCP panel."""
 
-    def __init__(self, db, port=0):
+    def __init__(self, db):
         self.db = db
         self.key = secrets.token_urlsafe(24)
         self.last = time.monotonic()
@@ -41,19 +41,12 @@ class Desk(ThreadingHTTPServer):
         self.person_cache = {}
         self.identifier = secrets.token_hex(16)
         self.html = (HERE / "desk.html").read_text(encoding="utf-8")
-        try:
-            super().__init__(("127.0.0.1", port), Handler)
-        except OSError:
-            if not port:
-                raise
-            super().__init__(("127.0.0.1", 0), Handler)
 
-    def server_close(self):
+    def close(self):
         with self.lock:
             if self.monitor is not None:
                 self.monitor.close()
                 self.monitor = None
-        super().server_close()
 
     def revision(self):
         # SQLite data_version catches WAL commits even on coarse timestamp filesystems.
@@ -72,6 +65,23 @@ class Desk(ThreadingHTTPServer):
         if self.snapshot is None:
             self.snapshot = read_directory(self.db, maintenance_at=clock, full=True)
         return self.snapshot
+
+
+class Desk(DeskData, ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, db, port=0):
+        DeskData.__init__(self, db)
+        try:
+            ThreadingHTTPServer.__init__(self, ("127.0.0.1", port), Handler)
+        except OSError:
+            if not port:
+                raise
+            ThreadingHTTPServer.__init__(self, ("127.0.0.1", 0), Handler)
+
+    def server_close(self):
+        self.close()
+        super().server_close()
 
     @property
     def url(self):
@@ -151,8 +161,21 @@ class Handler(BaseHTTPRequestHandler):
                 or not secrets.compare_digest(self.headers.get("X-WSA-Desk","").encode(),srv.key.encode())):
             return self.send(403, {})
         # Serialize snapshot construction and invalidation across concurrent GETs.
+        self.send(*DeskQuery(self.path, self.headers.get("X-WSA-Query", "")).read(srv))
+
+
+class DeskQuery:
+    def __init__(self, path, encoded_query=""):
+        self.path = path
+        self.encoded_query = encoded_query
+
+    @staticmethod
+    def send(status, data):
+        return status, data
+
+    def read(self, srv):
         with srv.lock:
-            self._read(srv)
+            return self._read(srv)
 
     def _read(self, srv):
         from wsa import care, profile_advisor
@@ -185,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
                 from urllib.parse import unquote
                 from wsa import secretary
                 from wsa.privacy import redact_payload
-                raw = self.headers.get("X-WSA-Query", "")
+                raw = self.encoded_query
                 if len(raw)>4096:
                     return self.send(400,{"error":"查询条件太长。"})
                 try:
@@ -208,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/care-page":
                 from urllib.parse import unquote
                 try:
-                    query=json.loads(unquote(self.headers.get("X-WSA-Query","")))
+                    query=json.loads(unquote(self.encoded_query))
                     refs=query["refs"]
                     if not isinstance(refs,list) or len(refs)>50 or any(not isinstance(x,str) or x not in srv.names for x in refs):
                         raise ValueError
@@ -270,10 +293,10 @@ class Handler(BaseHTTPRequestHandler):
                             result = json.dumps(result,ensure_ascii=False,separators=(",",":")).encode()
                         srv.dir_cache = (db_sig, result)
                         srv.person_cache.clear()
-                if srv.catalog and self.headers.get("X-WSA-Query"):
+                if srv.catalog and self.encoded_query:
                     from urllib.parse import unquote
                     try:
-                        options=json.loads(unquote(self.headers["X-WSA-Query"]))
+                        options=json.loads(unquote(self.encoded_query))
                         if options!={"first":True}:
                             raise ValueError
                     except (TypeError,ValueError):
@@ -333,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                             srv.person_cache.clear()
                         srv.person_cache[person_name] = (db_sig, result)
                 try:
-                    result = timeline_page(result,self.headers.get("X-WSA-Query",""))
+                    result = timeline_page(result,self.encoded_query)
                 except (TypeError,ValueError):
                     return self.send(400,{"error":"消息位置已变化，请刷新联系人。"})
             else:
@@ -342,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
                 srv.generation = None
                 return self.send(409, {"code":"changed","error":"数据已更新，请刷新。"})
             srv.last = time.monotonic()
-            self.send(200,result)
+            return self.send(200,result)
         except PermissionError:
             return self.send(403, {"code": "forbidden", "error": "系统拒绝读取资料库，请检查文件权限。"})
         except (ValueError, OSError, sqlite3.Error, RuntimeError):

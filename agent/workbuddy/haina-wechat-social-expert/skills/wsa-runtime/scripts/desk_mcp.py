@@ -1,0 +1,156 @@
+"""WorkBuddy MCP Apps transport for the read-only contact workspace."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import time
+from urllib.parse import quote
+
+HERE = Path(__file__).resolve().parent
+if __name__ == "__main__":
+    os.environ.update(WSA_INTERACTION_MODE="workbuddy", WSA_EXTRACT_PROVIDER="rules")
+    sys.path[:0] = [str(HERE / "runtime"), str(HERE)]
+
+import bridge
+import desk
+
+URI = "ui://haina-social/workspace.html"
+MIME = "text/html;profile=mcp-app"
+OPEN = "social_open_workspace"
+READ = "social_workspace_read"
+ROUTE = r"/(?:directory|care-page|insights|avatar/[0-9]+|person/[a-f0-9]{24})"
+RESOURCE = {"uri": URI, "name": "人脉工作台", "mimeType": MIME}
+ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+TOOLS = [
+    {"name": OPEN, "title": "打开人脉工作台",
+     "description": "在当前对话内嵌显示只读人脉工作台。仅在用户要求打开工作台时调用，不启用采集。",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+     "annotations": ANNOTATIONS, "_meta": {"ui": {"resourceUri": URI}}},
+    {"name": READ, "description": "仅供人脉工作台面板读取当前视图。",
+     "inputSchema": {"type": "object", "required": ["session", "path"], "additionalProperties": False,
+                     "properties": {"session": {"type": "string"}, "path": {"type": "string", "pattern": "^"+ROUTE+"$"},
+                                    "query": {"type": "object"}}},
+     "annotations": ANNOTATIONS, "_meta": {"ui": {"visibility": ["app"]}}},
+]
+
+
+def resource():
+    # The resource is cacheable: neither the database nor the session is serialized into HTML.
+    html = (HERE / "desk.html").read_text(encoding="utf-8")
+    js = (HERE / "panel.js").read_text(encoding="utf-8")
+    html = html.replace("/* WORKBUDDY_PANEL */", js.replace("__APP_VERSION__", bridge.VERSION)).replace("__NONCE__", secrets.token_urlsafe(18))
+    return {**RESOURCE, "text": html, "_meta": {"ui": {"csp": {"connectDomains": [], "resourceDomains": []}}}}
+
+
+def reply(message, error=False, **meta):
+    return {"content": [{"type": "text", "text": message}], "isError": error, "_meta": meta}
+
+
+class Workspace:
+    def __init__(self):
+        self.data = None
+        self.sessions = {}
+
+    def close(self):
+        if self.data:
+            self.data.close()
+        self.data = None
+        self.sessions.clear()
+
+    def tool(self, name, args):
+        if name not in (OPEN, READ) or not isinstance(args, dict):
+            raise ValueError
+        now = time.monotonic()
+        self.sessions = {k: v for k, v in self.sessions.items() if now - v < desk.IDLE}
+        if not self.sessions:
+            self.close()
+        if name == READ:
+            token = args.get("session")
+            if not isinstance(token, str) or token not in self.sessions:
+                return reply("面板已失效，请在对话中重新打开人脉工作台。", True)
+        elif args:
+            raise ValueError
+        state, db, _ = bridge.locate()
+        if self.data and self.data.db != db:
+            self.close()
+        if state != "ready":
+            self.close()
+            return reply("请先在对话中完成资料库检查或初始化。", True, install_state=state)
+        if name == OPEN:
+            if not self.data:
+                self.data = desk.DeskData(db)
+            token = secrets.token_urlsafe(32)
+            if len(self.sessions) >= 12:
+                del self.sessions[min(self.sessions, key=self.sessions.get)]
+            self.sessions[token] = now
+            return reply("已准备内嵌人脉工作台。若面板未显示，可在对话中请求备用入口。", session=token)
+        if not self.data:
+            return reply("本机绑定有变化，请重新打开工作台。", True)
+        path, query = args.get("path"), args.get("query")
+        if (set(args) - {"session", "path", "query"} or not isinstance(path, str)
+                or not re.fullmatch(ROUTE, path) or ("query" in args and not isinstance(query, dict))):
+            raise ValueError
+        encoded = "" if query is None else quote(json.dumps(query, ensure_ascii=False, separators=(",", ":")), safe="")
+        status, data = desk.DeskQuery(path, encoded).read(self.data)
+        if isinstance(data, bytes):
+            data = json.loads(data)
+        self.sessions[token] = time.monotonic()
+        return reply("工作台只读查询完成。", status=status, data=data)
+
+    def handle(self, method, params):
+        if method == "initialize":
+            version = params.get("protocolVersion")
+            if version not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
+                version = "2025-11-25"
+            return {"protocolVersion": version, "capabilities": {"tools": {}, "resources": {}},
+                    "serverInfo": {"name": "haina-social-workspace", "version": bridge.VERSION}}
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": TOOLS}
+        if method == "resources/list":
+            return {"resources": [RESOURCE]}
+        if method == "resources/templates/list":
+            return {"resourceTemplates": []}
+        if method == "resources/read":
+            if params.get("uri") != URI:
+                raise ValueError
+            return {"contents": [resource()]}
+        if method == "tools/call":
+            try:
+                return self.tool(params.get("name"), params.get("arguments", {}))
+            except Exception:
+                return reply("无法读取，请检查工作台参数和本机资料绑定。", True)
+        raise NotImplementedError
+
+
+def serve():
+    app = Workspace()
+    try:
+        for line in sys.stdin:
+            response = {"jsonrpc": "2.0", "id": None}
+            try:
+                msg = json.loads(line)
+                if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+                    raise ValueError
+                if "id" not in msg:
+                    continue
+                response["id"] = msg["id"]
+                response["result"] = app.handle(msg["method"], msg.get("params", {}))
+            except json.JSONDecodeError:
+                response["error"] = {"code": -32700, "message": "Parse error"}
+            except NotImplementedError:
+                response["error"] = {"code": -32601, "message": "Method not found"}
+            except Exception:
+                response["error"] = {"code": -32602, "message": "Invalid request parameters"}
+            print(json.dumps(response, ensure_ascii=False, separators=(",", ":")), flush=True)
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    serve()

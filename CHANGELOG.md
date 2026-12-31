@@ -2,6 +2,11 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## v3.20.0 - WorkBuddy 内嵌人脉工作台
+
+- 在对话中打开工作台，直接搜索、筛选、查阅资料和刷新，内嵌模式无需启动本机网页服务。
+- 数据按需读取，修改仍由用户在对话中确认。保留原本机网页作为兼容入口。
+
 ## v3.19.4 - WorkBuddy 社交人脉助手
 
 - 改进私聊与群聊判断，减少普通短句和业务清单被误判为群成员昵称的情况。

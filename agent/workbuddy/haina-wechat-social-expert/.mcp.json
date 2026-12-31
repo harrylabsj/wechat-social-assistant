@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "haina-social-workspace": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["./workspace.mjs"],
+      "x-workbuddy": {
+        "displayName": {"zh": "人脉工作台", "en": "Contact workspace"},
+        "description": {"zh": "在对话中只读查看本机联系人、消息和待办。", "en": "Read local contacts, conversations and tasks in chat."},
+        "icon": "./avatars/wechat-social-assistant.png"
+      }
+    }
+  }
+}

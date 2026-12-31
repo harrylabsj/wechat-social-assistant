@@ -135,7 +135,7 @@ main:not(.focus) #results .entry .copy{min-width:0}
 @media(max-width:520px){.trend-bars{gap:3px}.trend-col small{font-size:10px}#insights .trend-block button{font-size:12px;padding:5px 6px}}
 </style></head>
 <body><main id="app">
-<header><div><h1>人脉工作台</h1><small id="stamp">正在读取社交人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="health" type="button">数据健康</button><button id="clear-filters" type="button">清空筛选</button><button id="refresh" type="button">刷新</button></div></header>
+<header><div><h1>人脉工作台</h1><small id="stamp">正在读取社交人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="ask-workbuddy" type="button" hidden>在对话中问今日跟进</button><button id="health" type="button">数据健康</button><button id="clear-filters" type="button">清空筛选</button><button id="refresh" type="button">刷新</button></div></header>
 <div class="subbar" hidden><span id="scope"></span><span id="active-line"></span><span id="fc-count"></span></div>
 <p id="error" role="alert"></p>
 <p id="compat" hidden></p>
@@ -185,7 +185,9 @@ function button(s,fn,pressed){const b=el("button",s);b.type="button";b.onclick=f
 function time(s){return s?new Date(s).toLocaleString("zh-CN",{hour12:false}):"—"}
 function empty(s){return el("p",s,"empty")}
 function hasCap(c){return capabilities.includes(c)}
+/* WORKBUDDY_PANEL */
 async function load(path,args){
+ if(window.wsaPanel)return window.wsaPanel.read(path,args);
  let r;
  try{r=await fetch(path,{headers:{"X-WSA-Desk":nonce,...(args?{"X-WSA-Query":encodeURIComponent(JSON.stringify(args))}:{})},cache:"no-store"})}
  catch(e){const err=Error("读取失败：无法连接本机工作台服务，请刷新或重新打开。");err.code="read_failed";throw err}
@@ -1309,13 +1311,13 @@ async function refresh(){
   if(data.crm.first){
    crm=data.crm;available={deferred:true};directoryRows=contactRows(crm.contacts,friendCards());
    people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-   $("stamp").textContent="V3.19.4 · "+time(data.generated_at)+" 更新";
+   $("stamp").textContent="V3.20.0 · "+time(data.generated_at)+" 更新";
    navModes();renderNav();renderList();
    data=await load("/directory")
   }
   photos.clear();crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="V3.19.4 · "+time(data.generated_at)+" 更新";
+  $("error").textContent="";$("stamp").textContent="V3.20.0 · "+time(data.generated_at)+" 更新";
   const snapshot=crm;
   if(crm.compact){
    available={deferred:true};
@@ -1342,6 +1344,15 @@ async function refresh(){
   $("error").textContent=(e.code==="unbound"?"未绑定：":e.code==="version_too_old"?"版本过旧：":e.code==="forbidden"?"权限不足：":"读取失败：")+(e.message||"请在对话中重新打开工作台。");
   if(!crm)$("metrics").replaceChildren();
  }finally{$("refresh").disabled=false}
+}
+if(window.wsaPanel){
+ document.querySelector("header .pill").textContent="内嵌 · 只读";
+ $("ask-workbuddy").onclick=async e=>{
+  const b=e.currentTarget;b.disabled=true;
+  try{await window.wsaPanel.ask();b.textContent="已发到对话"}
+  catch{b.textContent="请在对话中询问今日跟进"}
+  finally{b.disabled=false}
+ };
 }
 const initialHash=location.hash;
 if(initialHash==="#friend_cards"){view="contacts";if(history.replaceState)history.replaceState(null,"","#contacts");}
