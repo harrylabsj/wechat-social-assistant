@@ -2,6 +2,10 @@
 
 All notable changes to WeChat Social Assistant are documented here.
 
+## v3.20.1 - 内嵌工作台头像修复
+
+- 修复联系人列表和详情页无法显示资料卡头像的问题。仅按需读取当前可见联系人的照片，隐藏联系人后不再提供头像。
+
 ## v3.20.0 - WorkBuddy 内嵌人脉工作台
 
 - 在对话中打开工作台，直接搜索、筛选、查阅资料和刷新，内嵌模式无需启动本机网页服务。
