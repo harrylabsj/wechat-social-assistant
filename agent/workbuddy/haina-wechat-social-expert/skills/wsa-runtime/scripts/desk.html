@@ -1311,13 +1311,13 @@ async function refresh(){
   if(data.crm.first){
    crm=data.crm;available={deferred:true};directoryRows=contactRows(crm.contacts,friendCards());
    people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-   $("stamp").textContent="V3.20.1 · "+time(data.generated_at)+" 更新";
+   $("stamp").textContent="V3.20.2 · "+time(data.generated_at)+" 更新";
    navModes();renderNav();renderList();
    data=await load("/directory")
   }
   photos.clear();crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="V3.20.1 · "+time(data.generated_at)+" 更新";
+  $("error").textContent="";$("stamp").textContent="V3.20.2 · "+time(data.generated_at)+" 更新";
   const snapshot=crm;
   if(crm.compact){
    available={deferred:true};

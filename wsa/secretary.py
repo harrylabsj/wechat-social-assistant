@@ -124,7 +124,7 @@ def query(db,args,*,now=None,directory=None,opportunity_cache=None,catalog=None)
             directory=read_directory(db,maintenance_at=clock,full=True)
         cards,_,_ = snapshot(db,clock,directory=directory)
         results=people_search.search(cards, spec, clock.date())
-        if not (spec["days"] or spec["stage"] or spec["relation"]) and spec["intent"]=="any":
+        if not (spec["days"] or spec["stage"] or spec["relation"]) and spec["intent"] in ("any","unknown"):
             results.extend(people_search.standalone(directory["crm"],spec,clock.date()))
         return output(results, filters=spec,limited=limited)
     cards,history,events=snapshot(db,clock,directory=directory)

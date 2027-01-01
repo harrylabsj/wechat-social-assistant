@@ -20,7 +20,7 @@ from wsa import crm, friend_card, windows_capture, workbuddy
 class EmbeddedWorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        root = self.home / "WorkBuddy expert/plugins/cache/my-experts/haina-wechat-social-expert/3.20.1"
+        root = self.home / "WorkBuddy expert/plugins/cache/my-experts/haina-wechat-social-expert/3.20.2"
         build(self.home / "expert.zip")
         with zipfile.ZipFile(self.home / "expert.zip") as z:
             z.extractall(root)

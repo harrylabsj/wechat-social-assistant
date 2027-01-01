@@ -58,7 +58,7 @@ def parse(args):
     if days is not None and (type(days) is not int or not 1<=days<=3650):
         raise ValueError("检索天数应为 1 至 3650。")
     intent=args.get("intent","any")
-    if intent not in ("any","supply","need","topic"):
+    if intent not in ("any","unknown","supply","need","topic"):
         raise ValueError("请选择检索范围。")
     if intent=="any" and re.search("聊过|谈过|讨论过",raw):
         intent="topic"
@@ -147,7 +147,7 @@ def search(cards, spec, today, routes=None):
         fields["tags"]=" ".join(tags)
         fields["name"]=norm(name)
         for term in spec["terms"]:
-            if term==product and journey and (spec["intent"]=="any" or spec["stage"]):
+            if term==product and journey and (spec["intent"] in ("any","unknown") or spec["stage"]):
                 reasons.append(journey["product"])
                 score+=4
                 continue

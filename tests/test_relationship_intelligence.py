@@ -111,6 +111,14 @@ class IntelligenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.ask("people_search",**args)
 
+    def test_unknown_intent_does_not_assume_a_need(self):
+        self.add("酒店行业上周开会了。")
+        result = self.ask("people_search", query="需要酒店", intent="unknown")
+        self.assertEqual(result["filters"]["intent"], "unknown")
+        self.assertEqual(result["total"], 1)
+        self.assertNotIn("明确需求", result["items"][0]["reason"])
+        self.assertEqual(self.ask("people_search", query="酒店", intent="need")["total"], 0)
+
     def test_topic_distinguishes_my_words_and_direct_offer(self):
         self.add("我想找酒店资源。",me=True)
         self.add("我负责酒店运营。","李四")

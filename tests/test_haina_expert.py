@@ -261,6 +261,30 @@ class CleanInstallTests(unittest.TestCase):
     def initialize(self):
         return self.request("initialize", confirmed=True, confirmation_text="initialize local storage")
 
+    def test_missing_source_does_not_block_other_checks_or_invent_counts(self):
+        self.assertIn("不能自动使用示例", self.request("probe")["read_guidance"])
+        for op, args in [
+            ("query_crm", {"view": "tasks"}), ("list_commitments", {}),
+            ("maintenance_due", {}), ("daily_followup_digest", {}),
+            ("get_daily_brief", {}), ("secretary", {"view": "profiles"}),
+            ("secretary", {"view": "archive_summary"}),
+            ("secretary", {"view": "people_search", "query": "需要酒店", "intent": "unknown"}),
+        ]:
+            with self.subTest(op=op, args=args):
+                result = self.request(op, **args)
+                self.assertFalse(result["available"])
+                self.assertIsNone(result["total"])
+                self.assertEqual(result["items"], [])
+                self.assertIn("无法核实", result["reason"])
+                if args.get("intent"):
+                    self.assertEqual(result["filters"]["intent"], "unknown")
+        self.request("initialize", ok=False)
+        self.request("watch_start", ok=False)
+        self.assertFalse(self.app.exists())
+        self.assertTrue(self.initialize()["created"])
+        self.assertEqual(self.request("secretary", view="people_search", query="酒店",
+                                      intent="unknown")["total"], 0)
+
     def test_fresh_zip(self):
         import zipfile
         self.assertEqual(self.request("probe")["install_state"], "needs_init")

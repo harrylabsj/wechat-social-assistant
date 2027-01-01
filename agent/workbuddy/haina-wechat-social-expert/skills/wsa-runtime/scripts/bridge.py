@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 
-VERSION = "3.20.1"
+VERSION = "3.20.2"
 READ = {
     "secretary", "preview_workspace", "preview_contact_link",
     "open_workbench", "onboarding",
@@ -177,6 +177,36 @@ def onboarding(state, db):
     return dict(result, step=step, status=status)
 
 
+# A missing store is not an empty query result. No DB handles, sample
+# records or inferred totals are created while reporting source availability.
+MISSING_SOURCE = "本机尚未建立资料库，无法核实本机记录。请继续核对本次提供的材料；未提供的姓名、日期、原话和数量不能推测，不能自动使用示例。"
+
+
+def unavailable_view(name, data):
+    sections = {
+        "get_daily_brief": "今日简报", "list_commitments": "承诺",
+        "daily_followup_digest": "跟进事项", "maintenance_due": "关系维护",
+    }
+    if name == "secretary":
+        sections = {"people_search": "候选联系人", "archive_summary": "存量建档统计",
+                    "profiles": "联系人画像", "profile_summary": "画像统计",
+                    "morning": "今日安排", "brief": "关系简报", "resources": "资源线索"}
+        view = data.get("view")
+    elif name == "query_crm":
+        sections = {"tasks": "待办", "contacts": "联系人"}
+        view = data.get("view")
+    else:
+        view = name
+    if view not in sections:
+        raise BindingError("尚未初始化，无法读取该项资料。")
+    result = dict(install_state="needs_init", available=False, view=view,
+                  section=sections[view], total=None, items=[], reason=MISSING_SOURCE)
+    if view == "people_search":
+        from wsa import people_search
+        result["filters"] = people_search.parse(data)
+    return result
+
+
 def handle(argv):
     from wsa import workbuddy
     if not 1 <= len(argv) <= 2:
@@ -230,10 +260,13 @@ def handle(argv):
             from wsa import crm22 as _crm22
             with closing(_sq.connect(db.as_uri()+"?mode=ro", uri=True, timeout=3)) as c:
                 caps = _crm22.capabilities(c)
-        return {"install_state":state,"version":VERSION,"schema":schema,"upgrade_required":schema == 8,
+        return {**({"read_guidance": MISSING_SOURCE} if state == "needs_init" else {}),
+                "install_state":state,"version":VERSION,"schema":schema,"upgrade_required":schema == 8,
                 "capabilities":caps,"channel":"workbuddy","shared_database":state=="ready" and db.parent.name!="workbuddy",
                 "capture_supported":sys.platform in ("darwin", "win32"),
                 "policy_supported":True, "platform":sys.platform}
+    if state == "needs_init" and name in READ:
+        return unavailable_view(name, data)
     if state != "ready":
         raise BindingError("尚未初始化，请先检查资料状态。")
     if name == "open_workbench":
