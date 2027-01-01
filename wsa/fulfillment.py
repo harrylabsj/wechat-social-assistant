@@ -30,6 +30,16 @@ _CANCEL = re.compile(r"不用|无需|不必|取消|作废|先不发|不再需要
 _SENT = re.compile(r"已(?:经)?(?:发|寄|提交|处理|完成|签署|交付|付款|支付|安排|办好|开好)|发给[你您]了|发过去了|发好了|寄出了|已付|搞定了|处理好了|签好了|交付了")
 _RECEIVED = re.compile(r"已(?:经)?(?:签收|收到|收)|收到了|收到.{0,10}了")
 _OBJECT = re.compile(commitments.OBJECTS.pattern + r"|样册|说明书|演示|款项|会议|账单|邮件|名单|样本|表格|地址|照片|排期|订单|设计图|快递|合同书")
+_LINK_ASK = re.compile(r"链接|网址|资料")
+_URL = re.compile(
+    r"https?://[^\s<>()]+|www\.[^\s<>()]+|\[URL\]"
+    r"|(?<![\w@])(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+"
+    r"(?:com|cn|net|org|io|me|cc|co|ai|app|dev|link|site|online|vip|top|xyz|shop|tech|info|work|cloud|hk|us|uk|jp)"
+    r"(?:/[A-Za-z0-9_\-./?%&=+#~]*)?",
+    re.IGNORECASE,
+)
+_LINK_FAIL = re.compile(r"没收到|未收到|打不开|进不去|失效|链接.{0,6}(?:不对|有误|错误|无效)|重发|重新发")
+_URL_NEG = re.compile(r"还没|尚未|没有发|没发|未发|不发|不用发|别发|先不|取消")
 _UNCERTAIN = re.compile(r"[?？]|是否|可能|也许|假如|如果|据说|听说|他说|她说|[“”「」]|还未确定|不确定|吗[。！!]*$")
 
 
@@ -218,6 +228,13 @@ _AD = re.compile(r"旗舰店|促销|特价|限时|支持一单|活动价|还剩.
 _SMALLTALK = re.compile(r"^(?:有空|改天|回头|下次|以后)?(?:常联系|保持联系|再联系|多联系|再聊|聊聊|再聚|聚聚|请多关照|多多关照|谢谢|好的|辛苦了|好嘞)[呀啊哈吧啦了哦!！。]*$")
 
 
+def _is_link_delivery(text):
+    t = text or ""
+    if not _URL.search(t) or _UNCERTAIN.search(t) or _URL_NEG.search(t):
+        return False
+    return not (extract.INJECTION.search(t) or extract.THIRD_PARTY.search(t))
+
+
 def _later(events, origin):
     start = origin.get("message_at")
     for e in events:
@@ -305,6 +322,21 @@ def evaluate(tasks,events_by_name):
         kind=t["commitment_kind"]
         later=list(_later(events[pos+1:],e))
         if kind=="their_request":
+            if _LINK_ASK.search(title) or _LINK_ASK.search(t.get("evidence") or ""):
+                delivery, delivery_pos = None, -1
+                for i_follow, follow in enumerate(later[:5]):
+                    if follow["direction"] == "outgoing" and _is_link_delivery(follow["summary"]):
+                        delivery, delivery_pos = follow, i_follow
+                        break
+                if delivery is not None:
+                    recheck = next((x for x in later[delivery_pos + 1:delivery_pos + 6]
+                                    if x["direction"] == "incoming" and _LINK_FAIL.search(x["summary"])
+                                    and not _UNCERTAIN.search(x["summary"])), None)
+                    if recheck is None:
+                        resolve(t, delivery, "对方索要链接或资料后，我方已发送网址，视为已交付。")
+                    else:
+                        t["decision"] = "对方反馈链接未收到或无法打开，请核实后重发。"
+                    continue
             t["decision"]=("是否同意提供所需信息？请先核实用途和接收方。" if _SENSITIVE.search(title)
                            else "是否接受对方的请求，列入我的待办？")
             if "发票" in title and re.search("抬头|邮箱",title):

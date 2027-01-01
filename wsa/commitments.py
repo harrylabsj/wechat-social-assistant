@@ -198,6 +198,10 @@ def _norm_text(value):
     return re.sub(r"\s+", "", value or "")
 
 
+def _match_clause_key(value):
+    return _norm_text(value).replace("＠", "@")
+
+
 def sync(conn, capture_id, *, add_only=False, model_items=None):
     """Reconcile evidence in the ingest/review transaction. Keep unchanged decisions.
 
@@ -362,20 +366,56 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
                         where t.owner_id=? and t.status='candidate' and t.due is ?
                             and abs(julianday(c2.captured_at)-julianday(?))<=2.0""",
                         (owner, due_val, captured)).fetchall()
-                    nc_clause = _norm_text(clause)
+                    nc_clause = _match_clause_key(clause)
                     for dup_id, dup_title, dup_cid in cand_dups:
                         if has_meta:
                             actor_row = conn.execute("select followup_actor from crm22_task_meta where task_id=?",
                                                      (dup_id,)).fetchone()
                             if actor_row and actor_row[0] != meta["followup_actor"]:
                                 continue
-                        if _norm_text(dup_title) != nc_clause:
+                        if _match_clause_key(dup_title) != nc_clause:
                             continue
                         other = conn.execute("select group_name from capture_group_sources where capture_id=?",
                                              (dup_cid,)).fetchone() if has_groups else None
                         if (other[0] if other else None) == channel:
                             tid = dup_id
                             break
+
+            if tid is None:
+                nc_clause = _match_clause_key(clause)
+                if len(nc_clause) >= 12:
+                    from . import group_friends
+                    group_map = group_friends.group_source_map(conn)
+                    prior = conn.execute("""select t.id,t.title,s2.capture_id,c2.captured_at,d.stamp,d.message_at
+                        from commitments t
+                        join commitment_sources s2 on s2.task_id=t.id
+                        join captures c2 on c2.id=s2.capture_id
+                        left join library_documents d on d.capture_id=s2.capture_id and d.slot=s2.slot
+                        where t.owner_id=? order by t.id asc, s2.capture_id asc""", (owner,)).fetchall()
+                    seen_prior = set()
+                    for ptid, ptitle, pcid, pcap_time, pstamp, pwhen in prior:
+                        if ptid in seen_prior:
+                            continue
+                        seen_prior.add(ptid)
+                        if _match_clause_key(ptitle or "") != nc_clause:
+                            continue
+                        if group_map.get(pcid) != channel:
+                            continue
+                        pstamp, pwhen = (pstamp or "").strip(), (pwhen or "").strip()
+                        cstamp, cwhen = (stamp or "").strip(), (when or "").strip()
+                        if pstamp and cstamp:
+                            same_msg = (pstamp == cstamp)
+                        elif pwhen and cwhen:
+                            same_msg = (pwhen == cwhen)
+                        else:
+                            same_msg = None
+                        within = conn.execute(
+                            "select abs(julianday(?)-julianday(?))<=30.0", (pcap_time, captured)
+                        ).fetchone()[0]
+                        if same_msg is False or not within:
+                            continue
+                        tid = ptid
+                        break
 
             if tid is None:
                 conn.execute("""insert or ignore into commitments

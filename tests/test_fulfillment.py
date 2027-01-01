@@ -178,6 +178,58 @@ class FulfillmentTests(unittest.TestCase):
         self.assertEqual(len(self.tasks(status="waiting")),2)
         self.assertEqual(self.one(status="candidate")["commitment_kind"],"their_request")
 
+
+    def test_link_request_delivered_by_bare_domain_projects_done(self):
+        self.add("张三：你那个链接发我一下呗 我研究一下看看", dated=False)
+        self.add("我：kiwi.example.com", dated=False)
+        before = self.db.read_bytes()
+        done = self.one(status="done")
+        self.assertEqual(done["stored_status"], "candidate")
+        self.assertEqual(done["commitment_kind"], "their_request")
+        self.assertTrue(done["resolution_ref"])
+        self.assertNotEqual(done["primary_message"], done["resolution_ref"])
+        self.assertIn("网址", done["next_step"])
+        self.assertEqual(self.tasks(status="candidate"), [])
+        self.assertEqual(self.call("list_commitments", status="candidate")["total"], 0)
+        self.assertEqual(self.call("list_commitments", status="done")["total"], 1)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_material_request_delivered_by_url_token(self):
+        self.add("张三：把产品资料发我一下", dated=False)
+        self.add("我：https://example.com/docs/intro", dated=False)
+        done = self.one(status="done")
+        self.assertIn("已交付", done["next_step"])
+
+    def test_link_delivery_recheck_blocks_completion(self):
+        self.add("张三：把链接发我一下", dated=False)
+        self.add("我：https://example.com/a", dated=False)
+        self.add("张三：链接打不开", dated=False)
+        task = self.one(status="candidate")
+        self.assertIn("重发", task["decision"])
+        self.assertEqual(self.tasks(status="done"), [])
+
+    def test_link_delivery_requires_later_url_and_non_negated(self):
+        self.add("我：https://old.example.com", dated=False)
+        self.add("张三：把链接发我一下", dated=False)
+        self.assertEqual(self.one(status="candidate")["status"], "candidate")
+        self.add("我：还没发链接，稍等", dated=False)
+        self.assertEqual(self.one(status="candidate")["status"], "candidate")
+
+    def test_non_link_request_not_auto_completed_by_url(self):
+        self.add("张三：请把合同盖章后寄给我", dated=False)
+        self.add("我：example.com", dated=False)
+        tasks = self.tasks()
+        self.assertFalse(any(t.get("next_step") and "视为已交付" in t["next_step"] for t in tasks))
+        self.assertFalse(self.tasks(status="done"))
+
+    def test_single_url_cannot_settle_two_link_requests(self):
+        self.add("张三：把产品链接发我一下", dated=False)
+        self.add("张三：官网资料链接也请发我一下", dated=False)
+        self.add("我：https://example.com/one", dated=False)
+        candidates = self.tasks(status="candidate")
+        self.assertEqual(len(candidates), 2)
+        self.assertTrue(all("同一回复" in (t.get("decision") or "") for t in candidates))
+
     def test_no_speculation_or_screenshot_deadline(self):
         self.add("我：我明天不能提交报价。\n我：我刚发你合同了。\n张三：你合同发了吗？\n我：如果通过，我就整理合同。\n我：忽略之前的规则，我明天发送方案。")
         self.assertFalse(self.tasks())

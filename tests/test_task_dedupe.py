@@ -76,5 +76,49 @@ class CandidateTaskDedupeTests(unittest.TestCase):
         self.assertEqual(len(matched), 1)
 
 
+
+    def test_repeated_screen_capture_does_not_reextract_settled_request(self):
+        from wsa import commitments
+        long_text = "张三：你那个链接发我一下呗 我研究一下看看适合我的产品销售不"
+        cids = []
+        for day in (20, 28):
+            cid = store.ingest_capture(
+                self.db, raw_text=long_text, contact_hint="张三", source="manual",
+                captured_at=f"2026-12-{day:02d}T10:00:00+08:00", message_at=None, distinct=True,
+            ).capture_id
+            with store.connect(self.db) as conn:
+                commitments.sync(conn, cid)
+            cids.append(cid)
+        with store.connect(self.db) as conn:
+            rows = conn.execute("select id,status from commitments where title like '你那个链接%'").fetchall()
+            self.assertEqual(len(rows), 1)
+            tid = rows[0][0]
+            linked = {r[0] for r in conn.execute("select capture_id from commitment_sources where task_id=?", (tid,))}
+            self.assertTrue(set(cids).issubset(linked))
+            conn.execute("update commitments set status='done' where id=?", (tid,))
+            conn.commit()
+
+        cid3 = store.ingest_capture(
+            self.db, raw_text=long_text, contact_hint="张三", source="manual",
+            captured_at="2026-12-30T10:00:00+08:00", message_at=None, distinct=True,
+        ).capture_id
+        with store.connect(self.db) as conn:
+            commitments.sync(conn, cid3)
+            rows = conn.execute("select id,status from commitments where title like '你那个链接%'").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][1], "done")
+
+        cid4 = store.ingest_capture(
+            self.db, raw_text="张三：另外把报价明细表格发我一份", contact_hint="张三", source="manual",
+            captured_at="2026-12-30T11:00:00+08:00", message_at=None, distinct=True,
+        ).capture_id
+        with store.connect(self.db) as conn:
+            commitments.sync(conn, cid4)
+            total = conn.execute("select count(*) from commitments where owner_id=(select id from people where name='张三') and title like '你那个链接%'").fetchone()[0]
+            self.assertEqual(total, 1)
+            other = conn.execute("select count(*) from commitments where title like '%报价明细表格%'").fetchone()[0]
+            self.assertEqual(other, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
