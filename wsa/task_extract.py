@@ -54,6 +54,15 @@ OFFER_CAPABILITY = re.compile(r"^我(?:可以|能|能够)(?:先)?")  # "我可�
 NOISE_REQUEST = re.compile(r"支持一单|帮我支持|帮我关注|关注一下|品牌推广|业绩|拉票|求助力|拼单|砍价|助力|投票")
 INVITE_TASK = re.compile(r"邀请.{0,10}(?:参加|出席|莅临)|参会邀请|活动邀请")
 
+
+_MENTION = re.compile(r"@([^\s@，,。；;：:、！!？?]+)")
+_MENTION_ALL = {"所有人", "全体成员", "全体"}
+_BROADCAST_CUE = re.compile(
+    r"各位家长|各位群友|各位家人|全体家长|请在本群接龙|本群接龙|群内接龙|群接龙|"
+    r"请大家接龙|请接龙|接龙报名|群公告"
+)
+_SELF_ASSIGN = re.compile(r"(?:麻烦|请)(?:你|您)|请你|请您|你(?:来负责|负责|帮忙|确认一下)")
+
 ORAL_REVIEW = re.compile(r"(?:你)?(?:看看|看下|看一下|看一看)[^，,。？?]{1,24}(?:可行|行不行|是否可行|有没有问题|合不合适)")
 ORAL_HELP = re.compile(r"(?:帮我|帮忙|麻烦|请)(?:你|您)?(?:帮)?(?:看|审|评审|评估|校对|核对|检查|看看|看一下|看下)")
 
@@ -244,6 +253,65 @@ def _request_from_segment(seg: str, is_q: bool, direction: str, reference_at) ->
     return dict(outcome="candidate", executor=executor, joint=False, due=due,
                 due_basis=_due_basis(seg, due), title=title,
                 reason="oral_review" if oral else ("question_request" if is_q else "request"))
+
+
+def group_self_names(conn) -> tuple[str, ...]:
+    """Optional owner group nicknames from settings.json next to the DB (read-only)."""
+    try:
+        import json
+        from pathlib import Path
+        row = conn.execute("pragma database_list").fetchone()
+        db_file = row[2] if row else ""
+        if not db_file:
+            return ()
+        cfg = json.loads((Path(db_file).parent / "settings.json").read_text(encoding="utf-8"))
+        vals = cfg.get("self_names") or []
+        if not isinstance(vals, list):
+            return ()
+        return tuple(v.strip() for v in vals if isinstance(v, str) and v.strip())
+    except Exception:
+        return ()
+
+
+def strip_mentions(text: str) -> str:
+    s = _MENTION.sub(" ", (text or "").replace("＠", "@"))
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s.lstrip("，,、：: ")
+
+
+def group_task_scope(text: str, self_names=()) -> str:
+    """Classify a group-authored clause into to_user / self_pledge / skip."""
+    norm = (text or "").replace("＠", "@").strip()
+    if not norm or INJECTION.search(norm):
+        return "skip"
+    mentions = list(dict.fromkeys(_MENTION.findall(norm)))
+    specific = [m for m in mentions if m not in _MENTION_ALL]
+    has_all = len(specific) != len(mentions)
+    self_keys = {str(s).replace(" ", "").casefold() for s in self_names if str(s or "").strip()} | {"我"}
+    self_hit = any(m.replace(" ", "").casefold() in self_keys for m in specific)
+
+    if specific and not self_hit:
+        return "skip"
+    if has_all and not self_hit:
+        return "skip"
+
+    cleaned = strip_mentions(norm)
+    if not cleaned:
+        return "skip"
+    if _SELF_ASSIGN.search(cleaned):
+        if specific and not self_hit:
+            return "skip"
+        if self_hit and len(specific) > 1 and not re.search(r"你|您", cleaned):
+            return "skip"
+        return "to_user"
+    if self_hit and not _speaker_pledge(cleaned):
+        return "to_user"
+    if _BROADCAST_CUE.search(norm):
+        return "skip"
+    if _speaker_pledge(cleaned) or SELF_INNER.search(cleaned) or (
+            SELF_SUBJ.search(cleaned) and PROMISE_CORE.search(cleaned)):
+        return "self_pledge"
+    return "skip"
 
 
 def analyze_turn(text: str, direction: str = "unknown", reference_at=None, *,

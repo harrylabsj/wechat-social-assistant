@@ -485,7 +485,7 @@ def query(db,data):
 
 
 def _norm(value):
-    return re.sub(r"\s+", "", value or "")
+    return re.sub(r"\s+", "", value or "").replace("＠", "@")
 
 
 def _match_task_events(events, evidence, title):
@@ -630,7 +630,8 @@ def task_view(conn, groups, messages, today):
             else:
                 t.pop("agreement")
     fulfillment.disambiguate(result)
-    fulfillment.evaluate(result,ordered_name_events)
+    from . import task_extract
+    fulfillment.evaluate(result,ordered_name_events,self_names=task_extract.group_self_names(conn))
     order = ["overdue", "today", "open", "promised", "waiting", "scheduled", "candidate", "done", "ignored"]
     result.sort(key=lambda t: (order.index(t["stage"]), t["due"] or "9999-12-31", -t["task_id"]))
     return result

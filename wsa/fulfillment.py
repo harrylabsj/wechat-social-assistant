@@ -282,7 +282,7 @@ def request_reply(task, events):
     return None
 
 
-def evaluate(tasks,events_by_name):
+def evaluate(tasks,events_by_name,self_names=()):
     resolutions = {}
     def resolve(task,event,label):
         resolutions.setdefault((task["name"],event["evidence_id"]),[]).append((task,event,label))
@@ -292,7 +292,15 @@ def evaluate(tasks,events_by_name):
         if t["revision"]:
             t["decision"]="这项任务曾手动调整，请决定是否继续跟进。"
             continue
-        if t.get("group_name") or t.get("historical_review") or t["joint"] or t.get("review_warning"):
+        if t.get("group_name"):
+            ev0 = next((e for e in events_by_name.get(t["name"],[]) if e["evidence_id"]==t.get("primary_message")),None)
+            scope_text = (ev0.get("summary") if ev0 else None) or t.get("title") or t.get("evidence") or ""
+            if extract.group_task_scope(scope_text, self_names) == "skip":
+                _project(t,"ignored","已过滤",reason="群消息未指向你本人或属于群公告，已按规则不提醒。")
+                continue
+            t["decision"]="请核对这项任务是否与你有关。"
+            continue
+        if t.get("historical_review") or t["joint"] or t.get("review_warning"):
             t["decision"]="请核对约定是否仍有效及具体分工。" if t["joint"] else "请核对这项任务是否与你有关。"
             continue
         events=events_by_name[t["name"]]

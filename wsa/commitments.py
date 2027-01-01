@@ -291,7 +291,7 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
         seen_norm = []
 
         def _add_entry(clause, meta, *, overwrite=False):
-            nc = _norm_text(clause)
+            nc = _match_clause_key(clause)
             if not nc:
                 return
             for idx_n, prev in enumerate(seen_norm):
@@ -315,9 +315,18 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
                         due_basis=basis, due=due)
 
         # Split independent sentences without splitting conditional clauses or quoted text.
+        self_names = task_extract.group_self_names(conn) if channel else ()
         for text, u_dir, anchor_day in units:
             if task_extract.INJECTION.search(text) or task_extract.THIRD_PARTY.search(text):
                 continue
+            if channel:
+                scope = task_extract.group_task_scope(text, self_names)
+                if scope == "skip":
+                    continue
+                text = task_extract.strip_mentions(text)
+                if not text:
+                    continue
+                u_dir = "incoming"
             for u_text in task_extract.action_sentences(text):
                 m = task_extract.analyze_turn(u_text, u_dir, event, anchor_day=anchor_day, review_day=today_iso)
                 if m["outcome"] in ("candidate", "historical_review") and m["title"]:
@@ -340,6 +349,11 @@ def sync(conn, capture_id, *, add_only=False, model_items=None):
         for ev_item, m_res in model_by_capture:
             if m_res.get("outcome") in ("candidate", "historical_review") and m_res.get("title"):
                 title = m_res["title"].strip()[:180]
+                if channel:
+                    scope = task_extract.group_task_scope(title, self_names)
+                    if scope == "skip":
+                        continue
+                    title = task_extract.strip_mentions(title) or title
                 due = m_res.get("due")
                 meta = dict(joint=int(bool(m_res.get("joint"))),
                             historical=int(m_res.get("outcome") == "historical_review"),
