@@ -19,8 +19,18 @@ for (const name of ['haina-wechat-social-expert', 'haina-social-local']) {
     options.push(path.join(root, 'marketplaces', market, 'plugins', name));
   }
 }
-options.sort((a,b) => b.localeCompare(a, 'en', {numeric:true}));
-const entry = options.map(dir => path.join(dir,'workspace.mjs')).find(file =>
+// A marketplace directory can contain an older release than the local cache.
+function versionOf(dir) {
+  try {
+    const manifest = path.join(dir, '.codebuddy-plugin', 'plugin.json');
+    if (!fs.realpathSync(manifest).startsWith(fs.realpathSync(root) + path.sep)) return '';
+    const { version } = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    return typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? version : '';
+  } catch { return ''; }
+}
+const versions = new Map(options.map(dir => [dir, versionOf(dir)]));
+options.sort((a,b) => versions.get(b).localeCompare(versions.get(a), 'en', {numeric:true}));
+const entry = options.filter(dir => versions.get(dir)).map(dir => path.join(dir,'workspace.mjs')).find(file =>
   fs.existsSync(file) && fs.lstatSync(file).isFile() &&
   fs.realpathSync(file).startsWith(fs.realpathSync(root) + path.sep) &&
   createHash('sha256').update(fs.readFileSync(file)).digest('hex') === '__ENTRY_HASH__'

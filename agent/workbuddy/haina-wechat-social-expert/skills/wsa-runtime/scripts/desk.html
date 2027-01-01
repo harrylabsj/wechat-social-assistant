@@ -1399,13 +1399,13 @@ async function refresh(){
   if(data.crm.first){
    crm=data.crm;available={deferred:true};directoryRows=contactRows(crm.contacts,friendCards());
    people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-   $("stamp").textContent="V3.20.2 · "+time(data.generated_at)+" 更新";
+   $("stamp").textContent="V3.20.3 · "+time(data.generated_at)+" 更新";
    navModes();renderNav();renderList();
    data=await load("/directory")
   }
   photos.clear();crm=data.crm;directoryRows=contactRows(crm.contacts,friendCards());tagGroups=buildTagGroups();capabilities=data.capabilities||[];
   people.clear();crm.contacts.forEach(c=>people.set(c.name,c));
-  $("error").textContent="";$("stamp").textContent="V3.20.2 · "+time(data.generated_at)+" 更新";
+  $("error").textContent="";$("stamp").textContent="V3.20.3 · "+time(data.generated_at)+" 更新";
   const snapshot=crm;
   if(crm.compact){
    available={deferred:true};
@@ -1435,7 +1435,8 @@ async function refresh(){
  }finally{$("refresh").disabled=false;$("refresh").textContent=failed?"重试":"刷新"}
 }
 if(window.wsaPanel){
- document.querySelector("header .pill").textContent="内嵌 · 只读";
+ document.querySelector("header .pill").textContent="内嵌工作台";
+ document.querySelector("footer").textContent="隐藏联系人需确认 · 其他修改请返回对话";
  $("ask-workbuddy").onclick=async e=>{
   const b=e.currentTarget;b.disabled=true;
   try{await window.wsaPanel.ask();b.textContent="已发到对话"}

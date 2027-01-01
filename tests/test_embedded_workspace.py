@@ -20,11 +20,16 @@ from wsa import crm, friend_card, windows_capture, workbuddy
 class EmbeddedWorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        root = self.home / "WorkBuddy expert/plugins/cache/my-experts/haina-wechat-social-expert/3.20.2"
+        root = self.home / "WorkBuddy expert/plugins/cache/my-experts/haina-wechat-social-expert/3.20.3"
         build(self.home / "expert.zip")
         with zipfile.ZipFile(self.home / "expert.zip") as z:
             z.extractall(root)
         manifest = json.loads((root / ".codebuddy-plugin/plugin.json").read_text())
+        # An old marketplace copy with the same launcher must not win over the new ZIP.
+        old = self.home / "WorkBuddy expert/plugins/marketplaces/experts/plugins/haina-wechat-social-expert"
+        (old / ".codebuddy-plugin").mkdir(parents=True)
+        (old / ".codebuddy-plugin/plugin.json").write_text(json.dumps(dict(manifest, version="3.19.9")))
+        shutil.copy2(root / "workspace.mjs", old / "workspace.mjs")
         config = json.loads((root / manifest["dependencies"]["mcpServers"]).read_text())
         server, = config["mcpServers"].values()
         env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
