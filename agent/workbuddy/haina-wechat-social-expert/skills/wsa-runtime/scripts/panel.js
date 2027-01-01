@@ -69,6 +69,17 @@ window.wsaPanel = (() => {
       await ready;
       const body = typeof text === 'string' && text.trim() ? text.trim() : '今天有哪些人值得跟进？请先列出建议，不修改资料。';
       await request('ui/message', {role:'user', content:[{type:'text',text:body}]});
+    },
+    async setVisibility(name, visible) {
+      await ready;
+      if (!session) throw Error('面板会话未就绪，请重新打开工作台。');
+      const response = await request('tools/call', {
+        name:'social_set_visibility',
+        arguments:{session, name, visible:!!visible, confirmed:true}
+      });
+      const {status, data} = response?._meta || {};
+      if (status !== 200) throw Error(data?.error || response?.content?.[0]?.text || '操作未完成');
+      return data;
     }
   };
 })();

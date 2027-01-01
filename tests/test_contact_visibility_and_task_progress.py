@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from wsa import commitments, crm, crm_review, direct, identity, workbuddy
+from wsa import commitments, crm, crm_review, direct, identity, memory_cards, workbuddy
 from wsa.observations import OCRObservation
 from wsa.store import connect, init_db
 
@@ -68,6 +68,15 @@ class ContactVisibilityAndTaskProgressTests(unittest.TestCase):
         self.assertEqual(hidden["items"][0]["reason"], "不再需要跟进")
         with connect(self.db) as conn:
             self.assertGreater(conn.execute("select count(*) from captures").fetchone()[0], 0)
+        with connect(self.db) as conn:
+            memory_cards.install(conn)
+        with self.assertRaises(ValueError):
+            workbuddy.call(self.db, "get_memory_card", {"name": "张三"})
+        with self.assertRaises(ValueError):
+            workbuddy.call(self.db, "update_memory_card", {
+                "name": "张三", "action": "add", "category": "other", "content": "不应写入",
+                "confirmed": True, "confirmation_text": memory_cards.CONFIRM,
+            })
 
         # Restore visibility.
         restored = workbuddy.call(self.db, "set_contact_visibility", {
@@ -81,6 +90,7 @@ class ContactVisibilityAndTaskProgressTests(unittest.TestCase):
         contacts_after = workbuddy.call(self.db, "query_crm", {"view": "contacts"})
         self.assertEqual({c["name"] for c in contacts_after["items"]}, {"张三", "李四"})
         self.assertEqual(workbuddy.call(self.db, "list_hidden_contacts", {})["total"], 0)
+        self.assertIn("members", workbuddy.call(self.db, "get_memory_card", {"name": "张三"}))
 
     def test_update_task_progress_via_commitment_and_crm_review(self):
         tasks = workbuddy.call(self.db, "query_crm", {"view": "tasks"})["items"]

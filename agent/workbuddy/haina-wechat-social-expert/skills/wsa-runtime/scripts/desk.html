@@ -78,6 +78,8 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:8px 14px}dt{color:var(--sub)}
 .unknown{align-items:center}.unknown strong{color:var(--rust)}.media p{background:#f7f5ef;color:var(--sub);font-style:italic}
 .highlight{background:#fff3d6}
 footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#error{color:var(--rust)}
+#notice{margin:0 0 8px;padding:8px 12px;border-radius:8px;background:var(--tint);color:var(--teal);font-size:12px}.hide-wrap{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}.hide-confirm{display:inline-flex;gap:6px}.hide-label{font-size:12px;color:var(--ink)}.hide-msg{font-size:12px;color:var(--rust)}.hide-wrap button{font-size:12px;padding:4px 9px}
+#notice:empty{display:none}
 .back-bar{position:sticky;top:0;z-index:2;background:white;padding:0 0 8px;margin-bottom:8px;border-bottom:1px solid var(--edge)}
 .back-link{border:0;background:none;color:var(--teal);padding:4px 0;font-size:13px;font-weight:600;text-decoration:underline;text-underline-offset:3px}
 .back-link:hover{background:none;color:var(--teal);text-decoration:underline}
@@ -145,7 +147,7 @@ main:not(.focus) #results .entry .copy{min-width:0}
 <body><main id="app">
 <header><div><h1>人脉工作台</h1><small id="stamp">正在读取社交人脉助手…</small></div><div class="tools"><span class="pill good">只读</span><button id="ask-workbuddy" type="button" hidden>在对话中问今日跟进</button><button id="health" type="button">数据健康</button><button id="clear-filters" type="button">清空筛选</button><button id="refresh" type="button">刷新</button></div></header>
 <div class="subbar" hidden><span id="scope"></span><span id="active-line"></span><span id="fc-count"></span></div>
-<p id="error" role="alert"></p>
+<p id="error" role="alert"></p><p id="notice" role="status"></p>
 <p id="compat" hidden></p>
 <div class="tools" id="modes" aria-label="工作台功能"></div>
 <button id="back-mode" hidden>返回</button>
@@ -460,8 +462,40 @@ function backBar(extra){
  const bar=el("div",null,"back-bar"+(extra?" "+extra:"")),link=button(backLabel(),goBack);
  link.className="back-link";bar.append(link);return bar
 }
+let noticeTimer;
+function showNotice(text){
+ const n=$("notice");n.textContent=text;clearTimeout(noticeTimer);
+ noticeTimer=setTimeout(()=>{n.textContent=""},10000);
+}
+function hideContactControl(name){
+ const wrap=el("span",null,"hide-wrap");
+ function initial(){
+  wrap.replaceChildren(button("隐藏此人",ev=>{
+   ev.stopPropagation();
+   if(!window.wsaPanel||!window.wsaPanel.setVisibility){
+    if(navigator.clipboard)navigator.clipboard.writeText("请隐藏联系人「"+name+"」（visible=false，保留资料不删除，隐藏后不再参与专家任何操作），我确认后执行").then(()=>wrap.append(el("span","已复制隐藏指令，请粘贴到对话确认","hide-msg"))).catch(()=>{});
+    else wrap.append(el("span","请在对话中要求隐藏该联系人","hide-msg"));
+    return
+   }
+   const q=el("span",null,"hide-confirm"),msg=el("span","","hide-msg");
+   const cancel=button("取消",e2=>{e2.stopPropagation();initial()});
+   const ok=button("确认隐藏",async e2=>{
+    e2.stopPropagation();ok.disabled=true;cancel.disabled=true;msg.textContent="";
+    try{
+     await window.wsaPanel.setVisibility(name,false);
+     closeDetail(false);await refresh();
+     showNotice("已隐藏「"+name+"」，不再参与联系人、待办、检索和简报。如需恢复可在对话中说「取消隐藏 "+name+"」。");
+    }catch(err){msg.textContent="隐藏失败："+(err.message||"请重试");ok.disabled=false;cancel.disabled=false}
+   });
+   q.append(ok,cancel);
+   wrap.replaceChildren(el("span","确认隐藏「"+name+"」？隐藏后不再参与专家任何操作。","hide-label"),q,msg);
+  }));
+ }
+ initial();return wrap
+}
 function personHeader(name=""){
  const head=el("div",null,"line"),actions=el("div",null,"tools");
+ if(name&&people.has(name))actions.append(hideContactControl(name));
  actions.append(button("返回列表",()=>closeDetail(true)));
  head.append(el("h2",name),actions);return head
 }
@@ -1220,7 +1254,7 @@ async function openMode(key,args={}){
    segmentBar(root,key,args,"section",{meeting:"今天有约",review:"核实进展",task:"我来办",promise:"核实承诺",reply:"待回复",opportunity:"商机跟进",care:"问候"},d.counts);
    for(const x of d.actions){
     const bar=lineItem(root,x.title,x.kind,x.next_step,[x.why,x.due&&x.section!=="meeting"?"截止 "+x.due:""].filter(Boolean).join(" · "));
-    bar.append(evidence(x.name,x.evidence_id));
+    bar.append(evidence(x.name,x.evidence_id),hideContactControl(x.name));
     if(x.draft_available)previewDraft(bar,"写草稿",async()=>{
      const result=await load("/insights",{view:"action_draft",name:x.name,anchor:x.anchor});
      return [["给"+x.name,result.draft]]

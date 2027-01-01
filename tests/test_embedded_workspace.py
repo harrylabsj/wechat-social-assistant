@@ -55,8 +55,8 @@ class EmbeddedWorkspaceTests(unittest.TestCase):
         self.assertEqual(response["id"], self.seq)
         return response["result"]
 
-    def tool(self, name="social_open_workspace", **args):
-        return self.call("tools/call", name=name, arguments=args)
+    def tool(self, tool_name="social_open_workspace", **args):
+        return self.call("tools/call", name=tool_name, arguments=args)
 
     def test_no_init_no_capture(self):
         self.assertTrue(self.tool()["isError"])
@@ -101,7 +101,10 @@ class EmbeddedWorkspaceTests(unittest.TestCase):
         self.link.write_text(str(self.db))
         before = self.db.read_bytes()
         tools = self.call("tools/list")["tools"]
-        self.assertEqual([t["name"] for t in tools], ["social_open_workspace","social_workspace_read"])
+        self.assertEqual([t["name"] for t in tools],
+                         ["social_open_workspace","social_workspace_read","social_set_visibility"])
+        self.assertEqual(tools[2]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertFalse(tools[2]["annotations"]["readOnlyHint"])
         self.assertEqual(tools[1]["_meta"]["ui"]["visibility"], ["app"])
         uri = tools[0]["_meta"]["ui"]["resourceUri"]
         resource, = self.call("resources/read", uri=uri)["contents"]
@@ -130,3 +133,40 @@ class EmbeddedWorkspaceTests(unittest.TestCase):
                        confirmed=True,confirmation_text=crm.VISIBILITY_CONFIRM))
         self.assertEqual(self.tool(read, session=token,path=path)["_meta"]["status"],404)
         self.assertEqual(self.tool(read, session=token,path="/directory")["_meta"]["data"]["crm"]["contacts"],[])
+
+    def test_panel_visibility_write_and_memory_exclusion(self):
+        from wsa import memory_cards
+        ingest_capture(self.db, contact_hint="张三", raw_text="今天聊得不错", source="manual")
+        self.link.parent.mkdir(parents=True)
+        self.link.write_text(str(self.db))
+        with connect(self.db) as conn:
+            memory_cards.install(conn)
+        workbuddy.call(self.db, "update_memory_card", dict(
+            name="张三", action="add", category="other", content="喜欢喝茶",
+            confirmed=True, confirmation_text=memory_cards.CONFIRM))
+        self.assertIn("喜欢喝茶", json.dumps(workbuddy.call(self.db, "get_memory_card", {"name": "张三"}), ensure_ascii=False))
+
+        token = self.tool()["_meta"]["session"]
+        tool = "social_set_visibility"
+        self.assertTrue(self.tool(tool, session="bad", name="张三", visible=False, confirmed=True)["isError"])
+        self.assertTrue(self.tool(tool, session=token, name="张三", visible=False, confirmed=False)["isError"])
+        self.assertTrue(self.tool(tool, session=token, name="张三", visible=False, confirmed=True, extra=1)["isError"])
+
+        hidden = self.tool(tool, session=token, name="张三", visible=False, confirmed=True)
+        self.assertFalse(hidden["isError"], hidden)
+        self.assertFalse(hidden["_meta"]["data"]["visible"])
+        listing = self.tool("social_workspace_read", session=token, path="/directory")["_meta"]["data"]
+        self.assertEqual(listing["crm"]["contacts"], [])
+        with self.assertRaises(ValueError):
+            workbuddy.call(self.db, "get_memory_card", {"name": "张三"})
+        with self.assertRaises(ValueError):
+            workbuddy.call(self.db, "update_memory_card", dict(
+                name="张三", action="add", category="other", content="新的记忆",
+                confirmed=True, confirmation_text=memory_cards.CONFIRM))
+        self.assertEqual(workbuddy.call(self.db, "list_commitments", {})["items"], [])
+
+        restored = self.tool(tool, session=token, name="张三", visible=True, confirmed=True)
+        self.assertFalse(restored["isError"], restored)
+        listing = self.tool("social_workspace_read", session=token, path="/directory")["_meta"]["data"]
+        self.assertEqual([c["name"] for c in listing["crm"]["contacts"]], ["张三"])
+        self.assertIn("喜欢喝茶", json.dumps(workbuddy.call(self.db, "get_memory_card", {"name": "张三"}), ensure_ascii=False))

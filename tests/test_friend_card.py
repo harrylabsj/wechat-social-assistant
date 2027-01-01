@@ -466,7 +466,7 @@ class DeskFriendCardHttpTests(unittest.TestCase):
         self.assertIn('收起全部 ▴',page)
         self.assertNotIn('section("联系人档案")',page)
         detail=page.split("async function detail(name,opt)",1)[1].split("function renderMetrics",1)[0]
-        positions=[detail.index(k) for k in ("root.replaceChildren(card)", "root.append(insight)", "root.append(tasks)", "root.append(conv)")]
+        positions=[detail.index(k) for k in ("root.replaceChildren(backBar(),card)", "root.append(insight)", "root.append(tasks)", "root.append(conv)")]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('if(initialHash==="#friend_cards")', page)
 

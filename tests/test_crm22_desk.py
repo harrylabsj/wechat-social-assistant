@@ -77,6 +77,9 @@ class DeskV22Tests(unittest.TestCase):
         self.assertIn("不要修改资料库", html)
         panel = (BASE / "panel.js").read_text(encoding="utf-8")
         self.assertIn("async ask(text)", panel)
+        self.assertIn("async setVisibility(name, visible)", panel)
+        for token in ("隐藏此人", "确认隐藏", "hideContactControl(x.name)", "window.wsaPanel.setVisibility(name,false)"):
+            self.assertIn(token, html)
 
     def test_care_directory_omits_draft_and_detail_includes_source(self):
         db=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()/"social.db"

@@ -22,6 +22,7 @@ URI = "ui://haina-social/workspace.html"
 MIME = "text/html;profile=mcp-app"
 OPEN = "social_open_workspace"
 READ = "social_workspace_read"
+VISIBILITY = "social_set_visibility"
 ROUTE = r"/(?:directory|care-page|insights|avatar/(?:fc_[a-zA-Z0-9_-]{1,64}|[0-9]+)|person/[a-f0-9]{24})"
 RESOURCE = {"uri": URI, "name": "人脉工作台", "mimeType": MIME}
 ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -35,6 +36,15 @@ TOOLS = [
                      "properties": {"session": {"type": "string"}, "path": {"type": "string", "pattern": "^"+ROUTE+"$"},
                                     "query": {"type": "object"}}},
      "annotations": ANNOTATIONS, "_meta": {"ui": {"visibility": ["app"]}}},
+    {"name": VISIBILITY, "title": "隐藏或恢复联系人",
+     "description": "仅供内嵌面板在用户点击并确认后设置联系人隐藏或恢复，不删除资料。",
+     "inputSchema": {"type": "object", "additionalProperties": False,
+                     "required": ["session", "name", "visible", "confirmed"],
+                     "properties": {"session": {"type": "string"},
+                                    "name": {"type": "string", "minLength": 1, "maxLength": 120},
+                                    "visible": {"type": "boolean"}, "confirmed": {"type": "boolean"}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+     "_meta": {"ui": {"visibility": ["app"]}}},
 ]
 
 
@@ -62,16 +72,20 @@ class Workspace:
         self.sessions.clear()
 
     def tool(self, name, args):
-        if name not in (OPEN, READ) or not isinstance(args, dict):
+        if name not in (OPEN, READ, VISIBILITY) or not isinstance(args, dict):
             raise ValueError
         now = time.monotonic()
         self.sessions = {k: v for k, v in self.sessions.items() if now - v < desk.IDLE}
         if not self.sessions:
             self.close()
-        if name == READ:
+        if name in (READ, VISIBILITY):
             token = args.get("session")
             if not isinstance(token, str) or token not in self.sessions:
                 return reply("面板已失效，请在对话中重新打开人脉工作台。", True)
+            if name == VISIBILITY and (set(args) != {"session", "name", "visible", "confirmed"}
+                    or args.get("confirmed") is not True or type(args.get("visible")) is not bool
+                    or not isinstance(args.get("name"), str) or not args["name"].strip() or len(args["name"]) > 120):
+                return reply("隐藏参数无效或尚未确认。", True)
         elif args:
             raise ValueError
         state, db, _ = bridge.locate()
@@ -90,6 +104,24 @@ class Workspace:
             return reply("已准备内嵌人脉工作台。若面板未显示，可在对话中请求备用入口。", session=token)
         if not self.data:
             return reply("本机绑定有变化，请重新打开工作台。", True)
+        if name == VISIBILITY:
+            from wsa import crm, workbuddy as wb
+            scope = bridge.trusted_session_scope(db)
+            scope_token = wb.SESSION_SCOPE.set(scope) if scope is not None else None
+            try:
+                result = wb.call(db, "set_contact_visibility", dict(
+                    name=args["name"].strip(), visible=args["visible"],
+                    confirmed=True, confirmation_text=crm.VISIBILITY_CONFIRM))
+            except Exception as err:
+                return reply(str(err)[:120] or "更新联系人可见性失败。", True)
+            finally:
+                if scope_token is not None:
+                    wb.SESSION_SCOPE.reset(scope_token)
+            if self.data:
+                self.data.close()
+                self.data = desk.DeskData(db)
+            self.sessions[token] = now
+            return reply("已隐藏联系人。" if not args["visible"] else "已恢复联系人显示。", status=200, data=result)
         path, query = args.get("path"), args.get("query")
         if (set(args) - {"session", "path", "query"} or not isinstance(path, str)
                 or not re.fullmatch(ROUTE, path) or ("query" in args and not isinstance(query, dict))):

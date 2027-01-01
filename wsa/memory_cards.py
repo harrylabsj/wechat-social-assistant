@@ -35,6 +35,14 @@ def _person(conn, name):
                         left join contact_links l on l.member_id=p.id where p.name=?""",(name,)).fetchone()
     if not row:
         raise ValueError("找不到该联系人，请核对完整名称和区分备注。")
+    from . import crm
+    hidden = crm.hidden_names(conn)
+    if hidden:
+        names = {r[0] for r in conn.execute("""select p.name from people p
+                    left join contact_links l on l.member_id=p.id
+                    where coalesce(l.primary_id,p.id)=?""", (row["contact_id"],))} | {name}
+        if names & hidden:
+            raise ValueError("该联系人已隐藏，不再参与专家操作；如需恢复可在对话中取消隐藏。")
     return row
 
 
