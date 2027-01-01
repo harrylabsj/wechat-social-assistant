@@ -64,6 +64,15 @@ class DeskV22Tests(unittest.TestCase):
         self.assertIn('<style nonce="__NONCE__">', html)
         self.assertIn('<script nonce="__NONCE__">', html)
 
+    def test_detail_back_link_contract(self):
+        html = (BASE / "desk.html").read_text(encoding="utf-8")
+        self.assertIn(".back-link{", html)
+        self.assertIn("function backBar(", html)
+        self.assertIn('if(lastMode)return "‹ 返回"+(sections[lastMode]||"上一页");', html)
+        self.assertIn('return "‹ 返回"+(view==="contacts"?"通讯录":views[view]||"通讯录");', html)
+        self.assertIn("openMode(m,a);return}", html)
+        self.assertIn('lastMode="";$("back-mode").hidden=true;', html)
+
     def test_care_directory_omits_draft_and_detail_includes_source(self):
         db=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()/"social.db"
         ingest_capture(db,contact_hint="张三",raw_text="张三：最近在研究经营报表",

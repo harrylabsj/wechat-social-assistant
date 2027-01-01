@@ -74,6 +74,10 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:8px 14px}dt{color:var(--sub)}
 .unknown{align-items:center}.unknown strong{color:var(--rust)}.media p{background:#f7f5ef;color:var(--sub);font-style:italic}
 .highlight{background:#fff3d6}
 footer{margin:16px auto 4px;color:var(--sub);font-size:12px;text-align:center}#error{color:var(--rust)}
+.back-bar{position:sticky;top:0;z-index:2;background:white;padding:0 0 8px;margin-bottom:8px;border-bottom:1px solid var(--edge)}
+.back-link{border:0;background:none;color:var(--teal);padding:4px 0;font-size:13px;font-weight:600;text-decoration:underline;text-underline-offset:3px}
+.back-link:hover{background:none;color:var(--teal);text-decoration:underline}
+.back-bottom{position:static;border-bottom:0;border-top:1px solid var(--edge);margin-top:14px}
 [hidden]{display:none!important}
 @media(max-width:760px){#panes{display:block}#detail{display:none;position:static;max-height:none}main.focus #detail{display:block}main.focus #browse,main.focus #metrics{display:none}main.focus .subbar{display:none}#metrics{gap:6px}.metric{padding:9px 8px}.metric b{font-size:21px}.metric small{font-size:11px}h1{font-size:19px}header{margin-bottom:12px}#browse{padding:0 10px}#search{font-size:16px}.entry{gap:9px}.avatar{width:30px;height:30px}#detail{padding:14px}}
 @media(max-width:385px){#metrics{grid-template-columns:repeat(2,1fr)}}
@@ -200,7 +204,7 @@ function select(items,value,title,change){
  for(const [k,v] of Object.entries(items))n.add(new Option(v,k));n.value=value;n.onchange=()=>{change(n.value);renderList()};return n
 }
 function closeDetail(restore){
- serial++;current="";$("app").classList.remove("focus");$("detail").replaceChildren(empty("选择联系人，查看档案、待办和谈话时间线"));
+ serial++;current="";lastMode="";$("back-mode").hidden=true;$("app").classList.remove("focus");$("detail").replaceChildren(empty("选择联系人，查看档案、待办和谈话时间线"));
  if(restore){window.scrollTo(0,savedScroll);const btn=entryButtons.get(savedTriggerName);if(btn)btn.focus({preventScroll:true})}
 }
 let savedTriggerName="";
@@ -414,6 +418,18 @@ function friendCardTopSection(c,fc,head){
  }
  return sec
 }
+function backLabel(){
+ if(lastMode)return "‹ 返回"+(sections[lastMode]||"上一页");
+ return "‹ 返回"+(view==="contacts"?"通讯录":views[view]||"通讯录");
+}
+function goBack(){
+ if(lastMode){const m=lastMode,a=lastArgs;lastMode="";openMode(m,a);return}
+ closeDetail(true);
+}
+function backBar(extra){
+ const bar=el("div",null,"back-bar"+(extra?" "+extra:"")),link=button(backLabel(),goBack);
+ link.className="back-link";bar.append(link);return bar
+}
 function personHeader(name=""){
  const head=el("div",null,"line"),actions=el("div",null,"tools");
  actions.append(button("返回列表",()=>closeDetail(true)));
@@ -460,8 +476,8 @@ function savedInsight(x){
 function showCardOnlyDetail(c,key){
  ++serial;current=key;savedTriggerName=key;
  const root=$("detail");$("app").classList.add("focus");renderList();
- root.replaceChildren(friendCardTopSection({},c,personHeader()));
- root.append(c.insight?savedInsight(c.insight):personInsight(c,false),section("代办与维护"),section("谈话时间线"));
+ root.replaceChildren(backBar(),friendCardTopSection({},c,personHeader()));
+ root.append(c.insight?savedInsight(c.insight):personInsight(c,false),section("代办与维护"),section("谈话时间线"),backBar("back-bottom"));
  root.scrollTop=0;if(innerWidth<=760)window.scrollTo(0,0);
 }
 let pageStart=0,pageKey="";
@@ -510,6 +526,7 @@ function renderList(){
  for(const row of matches.slice(pageStart,pageStart+pageSize)){
   const key=row.cardKey||row.name;
   const b=button("",()=>{
+   lastMode="";$("back-mode").hidden=true;
    savedTriggerName=key;savedScroll=window.scrollY;
    if(row.cardKey)showCardOnlyDetail(row.friend_card,key);else detail(row.name)
   }),info=el("span",null,"copy");
@@ -526,7 +543,7 @@ function renderList(){
    const timing=m.days_since_last==null?"":(m.action==="verify_date"?"估算约 ":"距上次联系 ")+m.days_since_last+" 天 · ";
    info.append(pills,el("small",timing+(m.cadence_days?"周期 "+m.cadence_days+" 天":"免维护")));
    if(m.next_due_date&&m.action!=="verify_date")info.append(el("small","计划维护日 "+m.next_due_date))
-  }else if(tasks){b.onclick=()=>{savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name,{locate:row})};info.append(taskInfo(row))}
+  }else if(tasks){b.onclick=()=>{lastMode="";$("back-mode").hidden=true;savedTriggerName=row.name;savedScroll=window.scrollY;detail(row.name,{locate:row})};info.append(taskInfo(row))}
   else{
    const pills=el("span",null,"chips");if(row.category)pills.append(pill(row.category,"good"));
    if(row.review_count)pills.append(pill("资料待核对 "+row.review_count,"warn"));
@@ -561,7 +578,7 @@ async function detail(name,opt){
  const person=people.get(name);if(!person)return;
  const job=++serial;current=name;const root=$("detail");$("app").classList.add("focus");renderList();
  const head=personHeader(name);
- root.replaceChildren(head,empty("正在读取档案…"));root.scrollTop=0;
+ root.replaceChildren(backBar(),head,empty("正在读取档案…"));root.scrollTop=0;
  if(innerWidth<=760)window.scrollTo(0,0);
  try{
   const endpoint="/person/"+person.ref;
@@ -570,7 +587,7 @@ async function detail(name,opt){
   if(!c||c.name!==name||c.is_valid_contact!==true)throw Error("no_match");
   const fc=c.friend_card||{};
   const card=friendCardTopSection(c,fc,head);
-  root.replaceChildren(card);
+  root.replaceChildren(backBar(),card);
   if(!c.identity_warning&&!c.alias_candidates?.length&&c.timeline.some(x=>x.direction==="incoming"&&!x.group_name&&x.kind==="text"))head.lastChild.append(button("写草稿",()=>openMode("draft",{name:c.name,scene:"回复"})));
   const incoming=c.window?.incoming??c.timeline.filter(m=>m.direction==="incoming"&&!m.group_name).length;
   const conv=el("details",null,"conversation");
@@ -722,8 +739,9 @@ async function detail(name,opt){
   root.append(tasks);
   if(c.timeline.length){conv.open=c.timeline.length<=4;root.append(conv)}
   else root.append(section("谈话时间线"));
+  root.append(backBar("back-bottom"));
   if(opt&&opt.locate)locate(opt.locate)
- }catch(e){if(job===serial)root.replaceChildren(head,empty(e.code==="no_match"?"无匹配：该联系人已不可见。":"读取失败：档案读取失败，请刷新重试。"))}
+ }catch(e){if(job===serial)root.replaceChildren(backBar(),head,empty(e.code==="no_match"?"无匹配：该联系人已不可见。":"读取失败：档案读取失败，请刷新重试。"))}
 }
 function renderMetrics(data){
  $("metrics").replaceChildren();
@@ -1083,7 +1101,7 @@ function controls(root,key,a){
 async function openMode(key,args={}){
  const ticket=++seq;mode=key;params=args;navModes();
  const home=key==="directory",root=$("insights");
- $("back-mode").hidden=true;$("panes").hidden=!home;$("metrics").hidden=!home;root.hidden=home;
+ lastMode="";$("back-mode").hidden=true;$("panes").hidden=!home;$("metrics").hidden=!home;root.hidden=home;
  $("app").classList.remove("focus");serial++;current="";$("detail").replaceChildren();
  if(home){resetFilters();renderMetrics({});return}
  root.replaceChildren(el("h2",insightViews.includes(key)?sections.profiles:sections[key]||"更正记录"));controls(root,key,args);
