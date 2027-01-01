@@ -202,6 +202,50 @@ class ImportStorageTests(unittest.TestCase):
     def chat(self, name="张三"):
         store.ingest_capture(self.db, raw_text=name+"：已收到资料", contact_hint=name, source="manual")
 
+    def test_common_group_popover_merge_and_replay(self):
+        def scan(*names, count=3, title=3):
+            rows = sample_obs(cg=f"{count}个")
+            if names:
+                rows.append(obs(f"{title}个共同群聊", .722, .66, .054))
+                rows.extend(obs(name, .709, .61-.05*i, .08) for i,name in enumerate(names))
+            rows.append(obs("左栏群名", .05, .61))
+            return friend_card.import_friend_card(self.db, image_file=str(self.img), confirmed=True,
+                confirmation_text=friend_card.IMPORT_CONFIRM, automatic=True, still_allowed=lambda:True,
+                ocr_runner=lambda _: rows)
+        first = scan()
+        self.assertEqual(first["card"]["common_group_names"], [])
+        self.assertFalse(scan("计数冲突", title=2)["updated"])
+        self.assertFalse(scan("省略…")["updated"])
+        self.assertEqual(scan("甲群", "乙群")["card"]["common_group_names"], ["甲群","乙群"])
+        self.assertFalse(scan()["updated"])
+        self.assertEqual(scan("乙群", "丙群")["card"]["common_group_names"], ["甲群","乙群","丙群"])
+        self.assertFalse(scan("乙群", "丙群")["updated"])
+        self.assertEqual(friend_card.list_friend_cards(self.db, query="乙群")["total"], 1)
+        result = scan("新群", count=1, title=1)
+        self.assertEqual(result["card"]["common_groups_count"], 1)
+        self.assertEqual(result["card"]["common_group_names"], ["新群"])
+        self.assertEqual(first["card_id"], result["card_id"])
+
+    def test_separate_popup_requires_recent_same_session_and_unchanged_card(self):
+        from unittest.mock import patch
+        from wsa import watch_service as watch
+        card = self.auto(cg="1个")["card"]
+        cid = card["card_id"]
+        context = ("session", "2027-01-01T12:00:00+08:00", (cid, card["source"]["updated_at"]))
+        popup = [obs("1个共同群聊", .36, .75, .28, .07),
+                 obs("图", .18, .54, .04, .05), obs("项目组", .28, .54, .22, .06)]
+        def read(previous, seconds=5, session="session", rows=popup):
+            with patch("wsa.ocr.ocr_image_observations", return_value=rows):
+                return watch._try_ingest_friend_card(self.db, session, watch._policy(self.db), self.img,
+                    stamp=f"2027-01-01T12:00:{seconds:02d}+08:00", previous_card=previous)
+        self.assertIsNone(read(None))
+        self.assertIsNone(read(context, seconds=25))
+        self.assertIsNone(read(context, session="other"))
+        self.assertIsNone(read(context, rows=[obs("2个共同群聊", .36, .75, .28, .07), *popup[1:]]))
+        self.assertEqual(read(context), "card_updated")
+        self.assertIsNone(read(context))
+        self.assertEqual(friend_card.get_friend_card(self.db, card_id=cid)["card"]["common_group_names"], ["项目组"])
+
     def test_auto_import_links_unique_private_name_and_replays(self):
         self.chat()
         result = self.auto(nickname="张三")

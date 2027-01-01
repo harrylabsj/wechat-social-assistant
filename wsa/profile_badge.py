@@ -12,7 +12,7 @@ from pathlib import Path
 from . import bubble_pixels, ocr
 
 # These are possible OCR artifacts, never unconditional replacements.
-SUFFIX = re.compile(r"[.!！。·•,，、:：&＆上♂♀]+[️]?$")
+SUFFIX = re.compile(r"(?:[.!！。·•,，、:：&＆上♂♀]+[️]?|2)$")
 
 
 def name_key(text):

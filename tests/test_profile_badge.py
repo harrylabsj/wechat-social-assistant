@@ -36,7 +36,8 @@ class BadgeTests(unittest.TestCase):
                 badge.bubble_pixels,"_bmp_planes",return_value=scene((10,170,255))):
             for raw,text,expected in [("Test.","Test","Test"),("Test.","Test.","Test."),
                                       ("Test!！","Test!","Test!"),("Test!","Other","Test!"),
-                                      ("名字上","名字","名字"),("名字上","名字上","名字上")]:
+                                      ("昵称2","昵称","昵称"),("昵称2","昵称2","昵称2"),
+                                      ("昵称22","昵称2","昵称2"),("名字上","名字","名字"),("名字上","名字上","名字上")]:
                 with patch.object(badge,"_read_line",return_value=text):
                     self.assertEqual(badge.read(Path("sample.png"),self.box,raw)["clean"],expected)
 

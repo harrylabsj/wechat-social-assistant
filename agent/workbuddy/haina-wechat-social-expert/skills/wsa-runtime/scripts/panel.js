@@ -15,7 +15,10 @@ window.wsaPanel = (() => {
     pending.set(id, result => {
       clearTimeout(timer);
       if (result.error || result.result?.isError) {
-        reject(Error(result.result?.content?.[0]?.text || 'WorkBuddy 未完成操作，请重试。'));
+        const hint = method === 'tools/call' && params.name === 'social_workspace_read'
+          ? 'WorkBuddy 未返回数据，请点击重试。若仍失败，请在对话中重新打开工作台。'
+          : 'WorkBuddy 未完成操作，请检查当前状态。';
+        reject(Error(result.result?.content?.[0]?.text || hint));
       } else resolve(result.result);
     });
     send({id, method, params});
@@ -40,7 +43,8 @@ window.wsaPanel = (() => {
       callback(msg);
     }
   });
-  const ready = request('ui/initialize', {
+  let connecting;
+  const ready = () => connecting ||= request('ui/initialize', {
     protocolVersion:'2026-01-26',
     appInfo:{name:'人脉工作台', version:'__APP_VERSION__'}, appCapabilities:{}
   }, 10000).then(async hostInfo => {
@@ -53,25 +57,39 @@ window.wsaPanel = (() => {
     new ResizeObserver(size).observe(document.body);
     size();
     await Promise.race([resultReady, new Promise(resolve => setTimeout(resolve,10000))]);
-  });
+  }).catch(error => { connecting = null; throw error; });
   return {
     async read(path,query) {
-      await ready;
+      await ready();
       if (!session) throw Error('未收到打开请求，请在对话中重新打开人脉工作台。');
-      const response = await request('tools/call', {
-        name:'social_workspace_read', arguments:{session,path,...(query ? {query} : {})}
-      });
-      const {status,data} = response?._meta || {};
+      const load = async args => (await request('tools/call', {
+        name:'social_workspace_read', arguments:{session,path,...(args ? {query:args} : {})}
+      }))?._meta || {};
+      let {status, data, chunk, cursor} = await load(query);
+      if (typeof chunk === 'string') {
+        const decoder = new TextDecoder('utf-8',{fatal:true});
+        const parts = [];
+        while (true) {
+          const bytes = Uint8Array.from(atob(chunk), c => c.charCodeAt(0));
+          parts.push(decoder.decode(bytes, {stream:!!cursor}));
+          if (!cursor) break;
+          const next = await load({_cursor:cursor});
+          if (next.status !== status || typeof next.chunk !== 'string')
+            throw Error('数据未完整返回，请重试。');
+          ({chunk, cursor} = next);
+        }
+        data = JSON.parse(parts.join(''));
+      }
       if (status !== 200) throw Object.assign(Error(data?.error || '资料不可用，请刷新。'), {code:data?.code});
       return data;
     },
     async ask(text) {
-      await ready;
+      await ready();
       const body = typeof text === 'string' && text.trim() ? text.trim() : '今天有哪些人值得跟进？请先列出建议，不修改资料。';
       await request('ui/message', {role:'user', content:[{type:'text',text:body}]});
     },
     async setVisibility(name, visible) {
-      await ready;
+      await ready();
       if (!session) throw Error('面板会话未就绪，请重新打开工作台。');
       const response = await request('tools/call', {
         name:'social_set_visibility',

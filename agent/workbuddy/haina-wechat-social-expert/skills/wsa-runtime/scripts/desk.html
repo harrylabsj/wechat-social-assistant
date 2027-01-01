@@ -429,7 +429,11 @@ function friendCardTopSection(c,fc,head){
  if(labels.length>4)add(extra,"其他标签",labels.slice(4).join("、"));
  for(const [key,label] of Object.entries({industry:"行业",context:"认识渠道",next_followup:"下次跟进",notes:"备注"}))add(extra,label,c[key]);
  for(const [key,label] of Object.entries({memo:"备忘",signature:"签名",permission:"权限",source_info:"来源"}))if(!unified||!["memo","source_info"].includes(key))add(extra,label,fc[key]);
- add(extra,"共同群聊",fc.common_groups_count?fc.common_groups_count+" 个":fc.common_groups_text);
+ const groupNames=Array.isArray(fc.common_group_names)?fc.common_group_names:[];
+ const groupCount=fc.common_groups_count;
+ add(main,"共同群聊",groupNames.length
+   ? (groupCount>groupNames.length?"已识别 "+groupNames.length+" / "+groupCount+" 个 · ":groupCount+" 个 · ")+groupNames.join("、")
+   : (groupCount!=null?groupCount+" 个":fc.common_groups_text));
  if(fc.moments_section)add(extra,"朋友圈区域","页面显示");
  add(extra,"来源截图",fc.source?.image_name);add(extra,"首次导入",fc.source?.first_imported_at);add(extra,"最近更新",fc.source?.updated_at);
  for(const [k,v] of Object.entries(fc.extra||{}))add(extra,k,v);
@@ -512,7 +516,7 @@ function personInsight(fc,live){
  }
  return box
 }
-function cardText(c){return [c.name||"",c.nickname||"",c.display_name||"",c.wechat_id||"",c.region||"",c.remark||"",c.relationship||"",c.ai_summary||"",(c.tags||[]).join(" ")].join(" ").toLowerCase()}
+function cardText(c){return [c.name||"",c.nickname||"",c.display_name||"",c.wechat_id||"",c.region||"",c.remark||"",c.relationship||"",c.ai_summary||"",(c.common_group_names||[]).join(" "),(c.tags||[]).join(" ")].join(" ").toLowerCase()}
 function contactRows(contacts,cards){
  // Only the server may establish an identity. Never join on a display name.
  const byId=new Map(cards.map(fc=>[fc.card_id,fc]));
@@ -1388,6 +1392,8 @@ $("back-mode").onclick=()=>openMode(lastMode,lastArgs);
 
 async function refresh(){
  const prevView=view,prevBucket=bucket?bucket.value:null,prevTaskBucket=taskBucket;serial++;$("refresh").disabled=true;
+ $("refresh").textContent="读取中…";$("error").textContent="";
+ let failed=false;
  try{
   let data=await load("/directory",!crm?{first:true}:null);
   if(data.crm.first){
@@ -1423,9 +1429,10 @@ async function refresh(){
   else if(current&&current.indexOf("card:")===0){const row=directoryRows.find(x=>x.cardKey===current||"card:"+x.friend_card?.card_id===current);
    if(row?.cardKey)showCardOnlyDetail(row.friend_card,current);else if(row)await detail(row.name);else closeDetail(false)}
  }catch(e){
+  failed=true;
   $("error").textContent=(e.code==="unbound"?"未绑定：":e.code==="version_too_old"?"版本过旧：":e.code==="forbidden"?"权限不足：":"读取失败：")+(e.message||"请在对话中重新打开工作台。");
   if(!crm)$("metrics").replaceChildren();
- }finally{$("refresh").disabled=false}
+ }finally{$("refresh").disabled=false;$("refresh").textContent=failed?"重试":"刷新"}
 }
 if(window.wsaPanel){
  document.querySelector("header .pill").textContent="内嵌 · 只读";

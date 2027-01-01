@@ -1,6 +1,7 @@
 """WorkBuddy MCP Apps transport for the read-only contact workspace."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,10 @@ VISIBILITY = "social_set_visibility"
 ROUTE = r"/(?:directory|care-page|insights|avatar/(?:fc_[a-zA-Z0-9_-]{1,64}|[0-9]+)|person/[a-f0-9]{24})"
 RESOURCE = {"uri": URI, "name": "人脉工作台", "mimeType": MIME}
 ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+# WorkBuddy validates the entire encoded _meta against a 256 KiB limit.
+# 144 KiB yields 192 KiB of ASCII after base64, with room for the envelope.
+PART_BYTES = 144 * 1024
+INLINE_BYTES = 224 * 1024
 TOOLS = [
     {"name": OPEN, "title": "打开人脉工作台",
      "description": "在当前对话内嵌显示只读人脉工作台。仅在用户要求打开工作台时调用，不启用采集。",
@@ -64,18 +69,43 @@ class Workspace:
     def __init__(self):
         self.data = None
         self.sessions = {}
+        self.transfers = {}
 
     def close(self):
         if self.data:
             self.data.close()
         self.data = None
         self.sessions.clear()
+        self.transfers.clear()
+
+    def _part(self, token, path, status, raw, offset, revision):
+        end = offset + PART_BYTES
+        cursor = None
+        if end < len(raw):
+            cursor = secrets.token_urlsafe(24)
+            while len(self.transfers) >= 16:
+                del self.transfers[next(iter(self.transfers))]
+            self.transfers[cursor] = (token, path, time.monotonic(), status, raw, end, revision)
+        return reply("工作台数据分段读取中。", status=status, cursor=cursor,
+                     chunk=base64.b64encode(raw[offset:end]).decode("ascii"))
+
+    def _continue(self, token, path, cursor):
+        record = self.transfers.get(cursor) if isinstance(cursor, str) else None
+        if not record or record[:2] != (token, path):
+            return reply("读取进度已失效，请刷新工作台。", True)
+        del self.transfers[cursor]
+        _, _, _, status, raw, offset, revision = record
+        if self.data.revision() != revision:
+            return reply("数据已更新，请刷新工作台。", True)
+        return self._part(token, path, status, raw, offset, revision)
 
     def tool(self, name, args):
         if name not in (OPEN, READ, VISIBILITY) or not isinstance(args, dict):
             raise ValueError
         now = time.monotonic()
         self.sessions = {k: v for k, v in self.sessions.items() if now - v < desk.IDLE}
+        self.transfers = {k: v for k, v in self.transfers.items()
+                          if v[0] in self.sessions and now - v[2] < 60}
         if not self.sessions:
             self.close()
         if name in (READ, VISIBILITY):
@@ -118,6 +148,7 @@ class Workspace:
                 if scope_token is not None:
                     wb.SESSION_SCOPE.reset(scope_token)
             if self.data:
+                self.transfers.clear()
                 self.data.close()
                 self.data = desk.DeskData(db)
             self.sessions[token] = now
@@ -126,11 +157,18 @@ class Workspace:
         if (set(args) - {"session", "path", "query"} or not isinstance(path, str)
                 or not re.fullmatch(ROUTE, path) or ("query" in args and not isinstance(query, dict))):
             raise ValueError
+        if query and "_cursor" in query:
+            if set(query) != {"_cursor"}:
+                raise ValueError
+            return self._continue(token, path, query["_cursor"])
         encoded = "" if query is None else quote(json.dumps(query, ensure_ascii=False, separators=(",", ":")), safe="")
         status, data = desk.DeskQuery(path, encoded).read(self.data)
         if isinstance(data, bytes):
             data = json.loads(data)
         self.sessions[token] = time.monotonic()
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        if len(raw) > INLINE_BYTES:
+            return self._part(token, path, status, raw, 0, self.data.generation[1])
         return reply("工作台只读查询完成。", status=status, data=data)
 
     def handle(self, method, params):

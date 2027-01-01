@@ -95,6 +95,43 @@ class EmbeddedWorkspaceTests(unittest.TestCase):
                        confirmed=True, confirmation_text=crm.VISIBILITY_CONFIRM))
         self.assertEqual(self.tool(read, session=token, path=path)["_meta"]["status"], 404)
 
+    def test_large_directory_chunks_are_private_and_invalidated(self):
+        person = ingest_capture(self.db, contact_hint="张三", raw_text="测试", source="manual")
+        self.link.parent.mkdir(parents=True)
+        self.link.write_text(str(self.db))
+        value = "大段中文资料🌿" * 18000
+        with connect(self.db) as conn:
+            for ddl in friend_card.CARD_DDL:
+                conn.execute(ddl)
+            conn.execute("""insert into contact_friend_cards
+                (card_id,dedupe_key,person_id,nickname,display_name,signature,
+                 source_image_sha256,source_image_name,imported_at,updated_at)
+                values('fc_large','test',?,'张三','张三',?,'test','test.png','2026-01-01','2026-01-01')""",
+                (person.person_id, value))
+        token = self.tool()["_meta"]["session"]
+        def read(cursor=None, session=token):
+            result = self.tool("social_workspace_read", session=session, path="/directory",
+                               query={"_cursor": cursor} if cursor else {})
+            self.assertLess(len(json.dumps(result["_meta"]).encode()), 262144)
+            self.assertNotIn("大段中文", str(result["content"]))
+            return result
+        part = read()["_meta"]
+        cursor = part["cursor"]
+        self.assertTrue(read(cursor, self.tool()["_meta"]["session"])["isError"])
+        raw = bytearray()
+        while True:
+            raw.extend(base64.b64decode(part["chunk"], validate=True))
+            if not part["cursor"]:
+                break
+            part = read(part["cursor"])["_meta"]
+        self.assertEqual(json.loads(raw)["crm"]["friend_cards"][0]["signature"], value)
+        self.assertTrue(read(cursor)["isError"])
+        cursor = read()["_meta"]["cursor"]
+        workbuddy.call(self.db, "set_contact_visibility", dict(name="张三",visible=False,
+                       confirmed=True,confirmation_text=crm.VISIBILITY_CONFIRM))
+        self.assertTrue(read(cursor)["isError"])
+        self.assertEqual(read()["_meta"]["data"]["crm"]["contacts"], [])
+
     def test_resource_private_reads_and_refresh(self):
         ingest_capture(self.db, contact_hint="张三", raw_text="内部核对材料", source="manual")
         self.link.parent.mkdir(parents=True)

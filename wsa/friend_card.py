@@ -256,6 +256,123 @@ def _profile_columns(items):
     return sum(r["x"] for r in best)/len(best),None
 
 
+class GroupPopover(ValueError):
+    """An unbound standalone window. Only a consecutive capture can attach it."""
+
+    def __init__(self, count, names):
+        super().__init__("共同群聊窗口缺少联系人，请先打开朋友资料卡。")
+        self.count = count
+        self.names = names
+
+
+def _standalone_groups(items):
+    titles = [r for r in items if re.fullmatch(r"\d+个共同群聊", re.sub(r"\s+", "", r["text"]))]
+    if len(titles) != 1:
+        return
+    title = titles[0]
+    h = title["h"]
+    if not (.024 <= h <= .15 and title["y"] > .68
+            and abs(title["x"] + title["w"]/2 - .5) < .07):
+        return
+    count = int(re.sub(r"\s+", "", title["text"]).split("个")[0])
+    names = []
+    prev = title
+    for r in sorted(items, key=lambda r: -r["y"]):
+        if r is title or r["right"] < .25:  # tiny avatar glyphs
+            continue
+        if not (.25 <= r["x"] <= .34 and .5*h <= r["h"] <= 1.6*h
+                and 1.7*h <= prev["y"]-r["y"] <= 4.8*h):
+            return
+        text = _clean_text(r["text"], 100)
+        if not text or text.endswith(("…", "...")) or _is_ui_label_or_button(text):
+            return
+        names.append(text)
+        prev = r
+    if 0 < len(names) <= count:
+        raise GroupPopover(count, list(dict.fromkeys(names)))
+
+
+def _merge_group_names(previous, names, count):
+    if not names:
+        return previous
+    if len(names) == count:
+        return names
+    combined = list(dict.fromkeys(previous + names))
+    return combined if len(combined) <= count else previous
+
+
+def attach_group_popover(db, context, popup, image_sha, still_allowed):
+    from .store import connect
+    cid, version = context
+    with connect(db) as conn:
+        conn.execute("begin immediate")
+        row = conn.execute("select * from contact_friend_cards where card_id=? and updated_at=?",
+                           (cid, version)).fetchone()
+        if not row or row["common_groups_count"] != popup.count or not still_allowed():
+            return None
+        _automatic_owner(conn, dict(row))
+        extra = json.loads(row["extra_json"] or "{}")
+        old = extra.get("common_group_names", [])
+        names = _merge_group_names(old, popup.names, popup.count)
+        if names == old:
+            return "card_unchanged"
+        extra["common_group_names"] = names
+        stamp = _next_stamp(version)
+        conn.execute("update contact_friend_cards set extra_json=?, updated_at=? where card_id=?",
+                     (json.dumps(extra, ensure_ascii=False), stamp, cid))
+        conn.execute("""insert into contact_friend_card_events
+            (card_id,changed_at,action,changed_fields,before_json,after_json,source_image_sha256)
+            values(?,?,'update',?,?,?,?)""",
+            (cid, stamp, json.dumps(["common_group_names"]),
+             json.dumps({"common_group_names": old}, ensure_ascii=False),
+             json.dumps({"common_group_names": names}, ensure_ascii=False), image_sha))
+        return "card_updated"
+
+
+def _common_group_names(items, left, gap, count):
+    """Read only the aligned rows of a popover attached to this profile."""
+    if not count or gap <= 0:
+        return []
+    labels = [r for r in items if abs(r["x"] - left) < .4 * gap
+              and _norm_label(r["text"]) in ("共同群聊", "共同群聊数")]
+    if len(labels) != 1:
+        return []
+    titles = [r for r in items if re.fullmatch(r"(\d+)个共同群聊", re.sub(r"\s+", "", r["text"]))]
+    if len(titles) != 1:
+        return []
+    title = titles[0]
+    if int(re.sub(r"\s+", "", title["text"]).split("个")[0]) != count:
+        return []
+    h = title["h"]
+    if h <= 0 or not 3.3 <= (title["x"] - left) / gap <= 5.5:
+        return []
+    if abs(title["y"] - labels[0]["y"]) > h * 18:
+        return []
+    # The avatar column is to the left of the group names. Never scan
+    # through the panel into the conversation behind it.
+    candidates = sorted((r for r in items
+                         if -.75 <= (r["x"]-title["x"])/gap <= .25
+                         and r["right"] <= title["x"] + 2.05*gap
+                         and .5*h <= r["h"] <= 1.6*h and r["y"] < title["y"]-h),
+                        key=lambda r: -r["y"])
+    names = []
+    previous = title
+    for row in candidates:
+        if not 1.7 <= (previous["y"]-row["y"])/h <= 4.8:
+            break
+        if names and abs(row["x"]-previous["x"]) > .20*gap:
+            break
+        text = _clean_text(row["text"], 100)
+        if not text or text.endswith(("…", "...")) or _is_ui_label_or_button(text):
+            break
+        if text not in names:
+            names.append(text)
+        if len(names) == count:
+            break
+        previous = row
+    return names
+
+
 def parse_friend_profile_observations(observations, *, source_name: str = "", image_path=None) -> dict:
     """Parse WeChat friend profile fields from full-page or popup-card OCR observations.
 
@@ -274,7 +391,9 @@ def parse_friend_profile_observations(observations, *, source_name: str = "", im
             continue
         items.append(dict(i=idx, text=text, x=x, y=y, w=w, h=h, right=x + w))
 
+    _standalone_groups(items)
     L, header = _profile_columns(items)
+    window_items = items
     panel_left = L - .015
     header_x = header["x"] if header else L + .052
     gap = header_x-L
@@ -501,7 +620,7 @@ def parse_friend_profile_observations(observations, *, source_name: str = "", im
         parts = re.split(r"[：:]", txt, maxsplit=1)
         if len(parts) == 2:
             lname, lval = _clean_text(parts[0], 24), _clean_text(parts[1], 200)
-            if lname and lval and 1 <= len(lname) <= 16 and lname not in LABEL_MAP:
+            if lname and lval and 1 <= len(lname) <= 16 and lname not in LABEL_MAP and lname != "common_group_names":
                 if lname not in extra and lname not in SECTION_HEADERS and lname not in ("称","昵称"):
                     extra[lname] = lval
 
@@ -519,7 +638,12 @@ def parse_friend_profile_observations(observations, *, source_name: str = "", im
         if m_phone:
             phone_extracted = m_phone.group(1)
 
+    names = _common_group_names(window_items, L, gap, common_groups_count) if header else []
+    if names:
+        extra["common_group_names"] = names
+        field_evidence["common_group_names"] = {"label": "共同群聊", "value": names}
     result = dict(
+        common_group_names=names,
         nickname=nickname,
         display_name=display_name,
         wechat_id=_clean_wechat_id(fields.get("wechat_id")),
@@ -630,6 +754,8 @@ def _card_public_dict(row: dict, *, include_photo: bool = True) -> dict:
                     kind=row.get("source_kind"), format_version=row.get("format_version"),
                     first_imported_at=row.get("imported_at"), updated_at=row.get("updated_at")),
     )
+    names = pub["extra"].pop("common_group_names", [])
+    pub["common_group_names"] = names if isinstance(names, list) and all(isinstance(n, str) for n in names) else []
     if include_photo:
         pub["photo_data_url"] = _photo_data_url(row)
     return pub
@@ -766,6 +892,7 @@ def _public_snapshot(parsed: dict) -> dict:
         region=parsed.get("region") or "", phone=parsed.get("phone") or "",
         permission=parsed.get("permission") or "",
         signature=parsed.get("signature") or "", tags=list(parsed.get("tags") or []),
+        common_group_names=parsed.get("common_group_names", []),
         common_groups_count=parsed.get("common_groups_count"),
         common_groups_text=parsed.get("common_groups_text"),
         added_date=parsed.get("added_date") or "", moments_section=bool(parsed.get("moments_section")),
@@ -1166,11 +1293,34 @@ def import_friend_card(db, *, image_file, confirmed: bool = False, confirmation_
                 corrected = _badge_patch(row_d, parsed, prior_changes)
                 if corrected:
                     mapping.update(corrected)
-                if corrected or mapping["person_id"] != row_d.get("person_id"):
+            # A collapsed card must not erase previously observed group names.
+            previous_extra = json.loads(row_d.get("extra_json") or "{}")
+            prior_names = previous_extra.get("common_group_names", [])
+            names = snap["common_group_names"]
+            count = snap["common_groups_count"]
+            if names or prior_names or (automatic and snap["common_groups_count"] is not None
+                                       and row_d.get("common_groups_count") is None):
+                if count is None:
+                    count = row_d.get("common_groups_count")
+                    mapping["common_groups_text"] = row_d.get("common_groups_text")
+                if count != row_d.get("common_groups_count"):
+                    prior_names = []
+                merged = _merge_group_names(prior_names, names, count)
+                extras = json.loads(mapping["extra_json"] or "{}")
+                if merged:
+                    extras["common_group_names"] = merged
+                else:
+                    extras.pop("common_group_names", None)
+                mapping["extra_json"] = json.dumps(extras, ensure_ascii=False)
+                mapping["common_groups_count"] = count
+                if snap["common_groups_count"] is not None:
+                    mapping["common_groups_text"] = snap["common_groups_text"]
+            if automatic:
+                if corrected or mapping["person_id"] != row_d.get("person_id") or mapping["extra_json"] != row_d.get("extra_json"):
                     mapping["updated_at"] = stamp
                 if all(mapping[k] == row_d.get(k) for k in mapping):
                     conn.rollback()
-                    return dict(card_id=card_id, created=False, updated=False, changed_fields=[])
+                    return dict(card_id=card_id, created=False, updated=False, changed_fields=[], version=row_d["updated_at"])
             new_row = dict(row_d, **mapping)
             before_audit = _audit_snapshot(row_d)
             after_audit = _audit_snapshot(new_row)
@@ -1366,7 +1516,8 @@ def list_friend_cards(db, *, query: str = "", region: str = "", tag: str = "", p
         for r in rows:
             pub = _card_public_dict(r)
             if q:
-                hay = " ".join([pub["nickname"], pub["display_name"], pub["remark"], pub["wechat_id"] or "", pub["region"] or "", " ".join(pub["tags"])]).casefold()
+                hay = " ".join([pub["nickname"], pub["display_name"], pub["remark"], pub["wechat_id"] or "", pub["region"] or "", " ".join(pub["tags"]),
+                                " ".join(pub["common_group_names"])]).casefold()
                 if q not in hay:
                     continue
             if region.strip() and pub["region"] != region.strip():

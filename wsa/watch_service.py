@@ -63,7 +63,7 @@ _CARD_EVENTS = ("card_created", "card_updated", "card_unchanged")
 _FRIEND_CARD_FALLBACK_REASONS = frozenset({"missing_divider", "empty_header", "missing_title", "no_wide_match"})
 
 
-def _try_ingest_friend_card(db, session, policy, frame: Path) -> str | None:
+def _try_ingest_friend_card(db, session, policy, frame: Path, *, memo=None, stamp=None, previous_card=None) -> str | None:
     """When a foreground WeChat frame is a contact-profile page, import its right-pane friend card."""
     if not policy.get("capture_friend_cards", True) or not _allowed(db, session, policy):
         return None
@@ -76,6 +76,19 @@ def _try_ingest_friend_card(db, session, policy, frame: Path) -> str | None:
             confirmed=True,
             confirmation_text=friend_card.IMPORT_CONFIRM,
         )
+    except friend_card.GroupPopover as popup:
+        if not previous_card or not stamp:
+            return None
+        prior_session, prior_stamp, context = previous_card
+        gap = (datetime.fromisoformat(stamp) - datetime.fromisoformat(prior_stamp)).total_seconds()
+        if session != prior_session or not 0 < gap <= min(15, policy["interval_seconds"] + 2):
+            return None
+        try:
+            return friend_card.attach_group_popover(
+                db, context, popup, hashlib.sha256(frame.read_bytes()).hexdigest(),
+                lambda: _allowed(db, session, policy))
+        except friend_card.CardConflict:
+            return "filtered:card_conflict"
     except (CaptureError, OSError) as exc:
         raise CaptureError("资料页识别失败", stage="card_ocr", code="card_ocr_failed") from exc
     except friend_card.CardConflict:
@@ -87,6 +100,10 @@ def _try_ingest_friend_card(db, session, policy, frame: Path) -> str | None:
         return "cancelled"
     if res.get("conflict"):
         return "filtered:card_conflict"
+    if memo is not None and stamp and res.get("card_id"):
+        version = res.get("version") or res.get("card", {}).get("source", {}).get("updated_at")
+        if version:
+            memo["last_profile"] = session, stamp, (res["card_id"], version)
     if res.get("created"):
         return "card_created"
     return "card_updated" if res.get("updated") else "card_unchanged"
@@ -718,6 +735,7 @@ def _recognize_saved(db, session, policy, saved, memo=None):
                 shutil.copyfileobj(src, dest)
         if frame_archive.identity(path) != receipt:
             return "cancelled"
+        previous_card = memo.pop("last_profile", None) if memo is not None else None
         # The single OCR worker owns this state. Never skip archiving or a failed read.
         if memo is not None:
             with frame.open("rb") as handle:
@@ -735,7 +753,8 @@ def _recognize_saved(db, session, policy, saved, memo=None):
         if text is None or not str(text).strip():
             reason = reasons[0] if reasons else "empty_body"
             if not header and reason in _FRIEND_CARD_FALLBACK_REASONS:
-                card_outcome = _try_ingest_friend_card(db, session, policy, frame)
+                card_outcome = _try_ingest_friend_card(
+                    db, session, policy, frame, memo=memo, stamp=stamp, previous_card=previous_card)
                 if card_outcome is not None:
                     return card_outcome
             elif not header and reason == "group":
