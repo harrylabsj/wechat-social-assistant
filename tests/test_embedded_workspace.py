@@ -1,5 +1,6 @@
 import _env_guard  # noqa: F401
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,8 @@ import unittest
 import zipfile
 
 from tools.build_haina_expert import build
-from wsa.store import ingest_capture
-from wsa import crm, workbuddy
+from wsa.store import connect, ingest_capture
+from wsa import crm, friend_card, windows_capture, workbuddy
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js required for WorkBuddy MCP launcher")
@@ -62,6 +63,37 @@ class EmbeddedWorkspaceTests(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("social.db")))
         self.assertFalse((self.home / "wrong.db").exists())
         self.assertTrue(self.tool("watch_start", confirmed=True)["isError"])
+
+    def test_avatar_route_accepts_card_ids_but_respects_visibility(self):
+        person = ingest_capture(self.db, contact_hint="张三", raw_text="核对资料", source="manual")
+        self.link.parent.mkdir(parents=True)
+        self.link.write_text(str(self.db))
+        card = "fc_1234567890abcdef1234"
+        photo = windows_capture.encode_png_rgba(1, 1, bytes([20, 104, 94, 255]))
+        with connect(self.db) as conn:
+            for ddl in friend_card.CARD_DDL:
+                conn.execute(ddl)
+            conn.execute("""insert into contact_friend_cards
+                (card_id,dedupe_key,person_id,nickname,display_name,photo_mime,photo_blob,
+                 source_image_sha256,source_image_name,imported_at,updated_at)
+                values(?,?,?,'张三','张三','image/png',?,'sample','sample.png','2026-01-01','2026-01-01')""",
+                (card, card, person.person_id, photo))
+        read = "social_workspace_read"
+        token = self.tool()["_meta"]["session"]
+        listing = self.tool(read, session=token, path="/directory")["_meta"]["data"]
+        self.assertNotIn("base64,", str(listing))
+        path = "/avatar/" + card
+        schema = self.call("tools/list")["tools"][1]["inputSchema"]
+        self.assertRegex(path, schema["properties"]["path"]["pattern"])
+        result = self.tool(read, session=token, path=path)
+        self.assertNotIn("base64,", str(result["content"]))
+        self.assertEqual(result["_meta"]["data"]["photo_data_url"],
+                         "data:image/png;base64," + base64.b64encode(photo).decode())
+        for bad in [path+"/more", path+"?file=1", "/avatar/../directory", "/avatar/fc_"]:
+            self.assertTrue(self.tool(read, session=token, path=bad)["isError"])
+        workbuddy.call(self.db, "set_contact_visibility", dict(name="张三", visible=False,
+                       confirmed=True, confirmation_text=crm.VISIBILITY_CONFIRM))
+        self.assertEqual(self.tool(read, session=token, path=path)["_meta"]["status"], 404)
 
     def test_resource_private_reads_and_refresh(self):
         ingest_capture(self.db, contact_hint="张三", raw_text="内部核对材料", source="manual")

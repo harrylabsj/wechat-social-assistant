@@ -22,7 +22,7 @@ URI = "ui://haina-social/workspace.html"
 MIME = "text/html;profile=mcp-app"
 OPEN = "social_open_workspace"
 READ = "social_workspace_read"
-ROUTE = r"/(?:directory|care-page|insights|avatar/[0-9]+|person/[a-f0-9]{24})"
+ROUTE = r"/(?:directory|care-page|insights|avatar/(?:fc_[a-zA-Z0-9_-]{1,64}|[0-9]+)|person/[a-f0-9]{24})"
 RESOURCE = {"uri": URI, "name": "人脉工作台", "mimeType": MIME}
 ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 TOOLS = [
