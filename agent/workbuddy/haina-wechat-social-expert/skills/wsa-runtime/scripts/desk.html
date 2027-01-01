@@ -68,6 +68,10 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:8px 14px}dt{color:var(--sub)}
 .task:hover{background:#f4f8f6}.task+.task{border-top:1px solid var(--edge)}
 .signal{border-left:3px solid #b57920;background:#fff6e6;color:#684007;padding:9px 12px;border-radius:6px;display:grid;gap:4px}.signal p{margin:0;overflow-wrap:anywhere}.signal small{color:#845a21}
 .task-actions{display:flex;gap:6px;flex-wrap:wrap}
+.task-chat{margin-top:6px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.task-chat-link{color:var(--teal);font-size:13px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.task-chat-link:focus-visible{outline:3px solid #57b89c;outline-offset:2px;border-radius:4px}
+.task-chat-state{font-size:12px;color:var(--sub)}
 .msg{display:flex;flex-direction:column;align-items:flex-start;margin:13px 0;gap:4px;padding:4px;border-radius:8px}
 .msg p{border-radius:3px 12px 12px 12px;background:#f1f3f1;max-width:92%;padding:8px 11px}
 .msg strong{font-size:13px;color:var(--sub)}.outgoing{align-items:flex-end}.outgoing p{background:var(--tint);border-radius:12px 3px 12px 12px}.outgoing strong{color:var(--teal)}
@@ -277,6 +281,31 @@ async function loadCare(snapshot){
  finally{snapshot.loadingCare=false}
 }
 function effActor(t){return t.actor&&t.actor!=="unknown"?t.actor:(t.followup_actor||t.suggested_actor||"unknown")}
+function taskConfirmText(t){
+ const lines=["请在当前对话帮我核实一条人脉工作台里的待办是否还需要继续跟进：",
+  "- 联系人："+t.name,
+  "- 待办ID："+t.task_id+"（revision "+(t.revision||0)+"，当前状态 "+t.status+"）",
+  "- 待办内容："+(t.title||t.evidence||"").trim()];
+ if(t.primary_message)lines.push("- 原话证据编号："+t.primary_message);
+ lines.push("这条待办的原始证据之后我们可能已经聊了很多，事情可能已经办完或不再需要。请先只读查询这条待办的原始证据及其之后的后续聊天，简要说明后续进展，然后让我选择：标记完成（complete）、忽略（ignore，不再需要）或继续保留。在我明确选择并确认前，不要修改资料库。");
+ return lines.join("\n")
+}
+function taskChatBar(t){
+ const row=el("div",null,"task-chat"),link=el("a","去会话确认是否完成 →","task-chat-link"),st=el("span","","task-chat-state");
+ link.href="#";link.title="把这条待办和上下文发到当前对话，核对后续聊天后由你确认";
+ link.onclick=async ev=>{
+  ev.preventDefault();ev.stopPropagation();
+  if(link.dataset.busy==="1")return;
+  link.dataset.busy="1";link.setAttribute("aria-busy","true");st.textContent="";
+  try{
+   if(window.wsaPanel){await window.wsaPanel.ask(taskConfirmText(t));st.textContent="已发到当前对话，请在对话里确认"}
+   else if(navigator.clipboard){await navigator.clipboard.writeText(taskConfirmText(t));st.textContent="已复制，粘贴到对话即可"}
+   else st.textContent="请在对话中打开后确认";
+  }catch(e){st.textContent="发送失败，请重试或在对话中说明待办 #"+t.task_id}
+  link.removeAttribute("aria-busy");delete link.dataset.busy;
+ };
+ row.append(link,st);return row
+}
 function taskInfo(t,onLocate){
  const n=el("div",null,"task"),tags=el("div",null,"chips");
  const label=t.status_label||states[t.stage]||t.status;
@@ -307,9 +336,10 @@ function taskInfo(t,onLocate){
   n.append(box)
  }
  if(t.progress_note)n.append(el("p","进展备注："+t.progress_note));
- if(t.agreement&&onLocate){const bar=el("div",null,"task-actions");bar.append(button("查看安排",()=>onLocate({primary_message:t.agreement.proposal})),button("查看答复",()=>onLocate({primary_message:t.agreement.reply})));n.append(bar);return n}
+ if(t.agreement&&onLocate){const bar=el("div",null,"task-actions");bar.append(button("查看安排",()=>onLocate({primary_message:t.agreement.proposal})),button("查看答复",()=>onLocate({primary_message:t.agreement.reply})));n.append(bar);if(!["done","ignored"].includes(t.status))n.append(taskChatBar(t));return n}
  if(t.evidence&&t.evidence!==t.title)n.append(el("p",t.evidence,"muted"));
  if(onLocate){const act=el("div",null,"task-actions");act.append(button("定位证据",()=>onLocate(t)));if(t.resolution_ref)act.append(button("查看后续",()=>onLocate({primary_message:t.resolution_ref})));if(hint)act.append(button("定位后续消息",()=>onLocate({primary_message:hint.evidence_ref})));n.append(act)}
+ if(!["done","ignored"].includes(t.status))n.append(taskChatBar(t));
  return n
 }
 function matchTask(t,q){

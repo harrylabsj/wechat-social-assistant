@@ -72,6 +72,11 @@ class DeskV22Tests(unittest.TestCase):
         self.assertIn('return "‹ 返回"+(view==="contacts"?"通讯录":views[view]||"通讯录");', html)
         self.assertIn("openMode(m,a);return}", html)
         self.assertIn('lastMode="";$("back-mode").hidden=true;', html)
+        self.assertIn("去会话确认是否完成", html)
+        self.assertIn("window.wsaPanel.ask(taskConfirmText(t))", html)
+        self.assertIn("不要修改资料库", html)
+        panel = (BASE / "panel.js").read_text(encoding="utf-8")
+        self.assertIn("async ask(text)", panel)
 
     def test_care_directory_omits_draft_and_detail_includes_source(self):
         db=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()/"social.db"

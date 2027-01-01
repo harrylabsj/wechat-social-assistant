@@ -65,9 +65,10 @@ window.wsaPanel = (() => {
       if (status !== 200) throw Object.assign(Error(data?.error || '资料不可用，请刷新。'), {code:data?.code});
       return data;
     },
-    async ask() {
+    async ask(text) {
       await ready;
-      await request('ui/message', {role:'user', content:[{type:'text',text:'今天有哪些人值得跟进？请先列出建议，不修改资料。'}]});
+      const body = typeof text === 'string' && text.trim() ? text.trim() : '今天有哪些人值得跟进？请先列出建议，不修改资料。';
+      await request('ui/message', {role:'user', content:[{type:'text',text:body}]});
     }
   };
 })();
